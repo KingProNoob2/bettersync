@@ -1,7 +1,7 @@
 # Local Nextcloud for BetterSync integration tests.
 #
 #   docker compose -f docker/compose.yml up -d --wait
-#   node docker/smoke-test.mjs
+#   BETTERSYNC_TEST_SERVER=http://localhost:8080 cargo test -p nc-api --test server
 #
 # Nextcloud:   http://localhost:8080   (users and passwords: see docker/README.md)
 # notify_push: ws://localhost:7867/ws

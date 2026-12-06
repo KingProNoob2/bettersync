@@ -1,0 +1,545 @@
+//! The commands that talk to a server.
+
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, anyhow, bail};
+use bytes::Bytes;
+use engine::config::{self, Account, Config};
+use nc_api::dav::PutOptions;
+use nc_api::login::{self, LoginFlow};
+use nc_api::push::PushListener;
+use nc_api::upload::{BULK_MAX_FILE_SIZE, BULK_MAX_FILES, BulkFile, FinishOptions};
+use nc_api::{Checksum, Client, Credentials, Entry, PushEvent, RetryPolicy, ServerStatus};
+use sha1::{Digest, Sha1};
+
+use crate::{Command, Ctx, format};
+
+pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> anyhow::Result<()> {
+    match command {
+        Command::Login {
+            server,
+            user,
+            no_browser,
+        } => login(ctx, &server, user.as_deref(), no_browser, out).await,
+        Command::Logout => logout(ctx, out).await,
+        Command::Info => info(ctx, out).await,
+        Command::Ls { path, long } => ls(&client(ctx).await?, &path, long, out).await,
+        Command::Stat { path } => stat(&client(ctx).await?, &path, out).await,
+        Command::Get { remote, local } => get(&client(ctx).await?, &remote, local, out).await,
+        Command::Put { args, chunk_size } => put(&client(ctx).await?, &args, chunk_size, out).await,
+        Command::Mkdir { path } => {
+            client(ctx).await?.mkcol(&path).await?;
+            Ok(())
+        }
+        Command::Rm { path } => {
+            client(ctx).await?.delete(&path, None).await?;
+            Ok(())
+        }
+        Command::Mv { from, to } => {
+            client(ctx)
+                .await?
+                .move_item(&from, &to, false, None)
+                .await?;
+            Ok(())
+        }
+        Command::Watch => watch(&client(ctx).await?, out).await,
+        Command::Accounts | Command::Paths | Command::Version => unreachable!("handled in main"),
+    }
+}
+
+fn load_config(ctx: &Ctx) -> anyhow::Result<Config> {
+    Ok(Config::load(&ctx.dirs.config_file())?)
+}
+
+/// The account selected with `--account`, or the only one there is.
+fn pick_account(ctx: &Ctx, cfg: &Config) -> anyhow::Result<Account> {
+    match (&ctx.account, cfg.accounts.as_slice()) {
+        (Some(id), _) => cfg
+            .account(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("no account with id {id}; see `bsync accounts`")),
+        (None, []) => bail!("not logged in; run `bsync login <server>` first"),
+        (None, [only]) => Ok(only.clone()),
+        (None, _) => bail!(
+            "several accounts are configured; choose one with --account (see `bsync accounts`)"
+        ),
+    }
+}
+
+/// Run a blocking keychain call off the async threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
+    Ok(tokio::task::spawn_blocking(f).await?)
+}
+
+async fn client(ctx: &Ctx) -> anyhow::Result<Client> {
+    let account = pick_account(ctx, &load_config(ctx)?)?;
+    client_for(ctx, &account).await
+}
+
+async fn client_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Client> {
+    let secrets = ctx.secrets.clone();
+    let id = account.id.clone();
+    let password = blocking(move || secrets.get(&id)).await??.ok_or_else(|| {
+        anyhow!(
+            "no app password stored for {}; log in again",
+            account.login_name
+        )
+    })?;
+    let server = nc_api::Url::parse(&account.server).context("server address in config")?;
+    Ok(Client::new(
+        &server,
+        Credentials {
+            login_name: account.login_name.clone(),
+            app_password: password,
+        },
+        &account.user_id,
+    )?)
+}
+
+async fn login(
+    ctx: &Ctx,
+    server: &str,
+    user: Option<&str>,
+    no_browser: bool,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let typed_scheme = server.contains("://");
+    let server = nc_api::client::normalize_server_url(server)?;
+    let status = ServerStatus::fetch(&server).await.with_context(|| {
+        let hint = if typed_scheme {
+            ""
+        } else {
+            " (https was assumed; for a plain-http test server, write http:// in front)"
+        };
+        format!("contacting {server}{hint}")
+    })?;
+    status.check_available()?;
+
+    let (server, creds) = match user {
+        Some(user) => {
+            let password = read_password(user)?;
+            let creds = login::app_password_from_password(&server, user, &password).await?;
+            (server, creds)
+        }
+        None => {
+            let flow = LoginFlow::start(&server).await?;
+            writeln!(out, "Log in with your browser:\n\n  {}\n", flow.login_url)?;
+            if !no_browser && open::that_detached(flow.login_url.as_str()).is_err() {
+                writeln!(
+                    out,
+                    "(Could not open a browser; open the address yourself.)"
+                )?;
+            }
+            writeln!(out, "Waiting for the login to finish…")?;
+            out.flush()?;
+            let done = flow
+                .wait(Duration::from_secs(2), login::FLOW_LIFETIME)
+                .await?;
+            (done.server, done.credentials)
+        }
+    };
+
+    let (client, info) = Client::connect(&server, creds.clone()).await?;
+    let server_str = client.server().to_string();
+    let mut cfg = load_config(ctx)?;
+    let mut account = cfg
+        .find_account(&server_str, &info.user.id)
+        .cloned()
+        .unwrap_or_else(|| Account {
+            id: config::new_id(),
+            server: server_str.clone(),
+            login_name: String::new(),
+            user_id: String::new(),
+            display_name: String::new(),
+            folders: Vec::new(),
+        });
+    let previous = if account.login_name.is_empty() {
+        None
+    } else {
+        client_for(ctx, &account).await.ok()
+    };
+    account.login_name = creds.login_name.clone();
+    account.user_id = info.user.id.clone();
+    account.display_name = info.user.display_name.clone();
+
+    let (secrets, id, pw) = (
+        ctx.secrets.clone(),
+        account.id.clone(),
+        creds.app_password.clone(),
+    );
+    blocking(move || secrets.set(&id, &pw)).await??;
+    cfg.upsert_account(account.clone());
+    cfg.save(&ctx.dirs.config_file())?;
+
+    // Logging in again replaces the old app password; revoke it on the server.
+    if let Some(old) = previous
+        && old.credentials().app_password != creds.app_password
+        && let Err(err) = old.revoke_app_password().await
+    {
+        tracing::warn!(%err, "could not revoke the previous app password");
+    }
+
+    writeln!(
+        out,
+        "Logged in to {server_str} as {} ({}), Nextcloud {}.",
+        info.user.display_name, info.user.id, info.capabilities.version.string
+    )?;
+    writeln!(out, "Account id: {}", account.id)?;
+    Ok(())
+}
+
+fn read_password(user: &str) -> anyhow::Result<String> {
+    if std::io::stdin().is_terminal() {
+        Ok(rpassword::prompt_password(format!(
+            "Password for {user}: "
+        ))?)
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let pw = line.trim_end_matches(['\r', '\n']).to_owned();
+        if pw.is_empty() {
+            bail!("no password on stdin");
+        }
+        Ok(pw)
+    }
+}
+
+async fn logout(ctx: &Ctx, out: &mut impl Write) -> anyhow::Result<()> {
+    let mut cfg = load_config(ctx)?;
+    let account = pick_account(ctx, &cfg)?;
+    match client_for(ctx, &account).await {
+        Ok(client) => {
+            if let Err(err) = client.revoke_app_password().await {
+                writeln!(
+                    out,
+                    "Warning: could not revoke the app password on the server: {err}"
+                )?;
+            }
+        }
+        Err(err) => writeln!(out, "Warning: {err:#}")?,
+    }
+    let (secrets, id) = (ctx.secrets.clone(), account.id.clone());
+    blocking(move || secrets.delete(&id)).await??;
+    cfg.remove_account(&account.id);
+    cfg.save(&ctx.dirs.config_file())?;
+    writeln!(
+        out,
+        "Logged out {} from {}.",
+        account.user_id, account.server
+    )?;
+    Ok(())
+}
+
+pub(crate) fn accounts(ctx: &Ctx, out: &mut impl Write) -> anyhow::Result<()> {
+    let cfg = load_config(ctx)?;
+    if cfg.accounts.is_empty() {
+        writeln!(out, "No accounts. Run `bsync login <server>`.")?;
+    }
+    for a in &cfg.accounts {
+        writeln!(out, "{}  {} on {}", a.id, a.user_id, a.server)?;
+    }
+    Ok(())
+}
+
+async fn info(ctx: &Ctx, out: &mut impl Write) -> anyhow::Result<()> {
+    let client = client(ctx).await?;
+    let caps = client.capabilities().await?;
+    let user = client.user_info().await?;
+    writeln!(out, "Server:     {}", client.server())?;
+    writeln!(out, "Nextcloud:  {}", caps.version.string)?;
+    writeln!(out, "User:       {} ({})", user.display_name, user.id)?;
+    let used = user.quota.used.map_or("?".into(), format::size);
+    let total = user.quota.total.map_or("unlimited".into(), format::size);
+    writeln!(out, "Storage:    {used} used of {total}")?;
+    writeln!(
+        out,
+        "Uploads:    chunking {}, bulk upload {}",
+        caps.chunking.as_deref().unwrap_or("no"),
+        caps.bulk_upload.as_deref().unwrap_or("no")
+    )?;
+    match &caps.notify_push {
+        Some(p) => writeln!(out, "Push:       {}", p.websocket)?,
+        None => writeln!(out, "Push:       not available (changes are polled)")?,
+    }
+    Ok(())
+}
+
+async fn ls(client: &Client, path: &str, long: bool, out: &mut impl Write) -> anyhow::Result<()> {
+    let (me, mut children) = client.list(path).await?;
+    if !me.is_dir() {
+        children = vec![me];
+    }
+    children.sort_by(|a, b| a.name().cmp(b.name()));
+    for e in &children {
+        let name = if e.is_dir() {
+            format!("{}/", e.name())
+        } else {
+            e.name().to_owned()
+        };
+        if long {
+            writeln!(
+                out,
+                "{} {:>10}  {}  {:<8} {name}",
+                if e.is_dir() { 'd' } else { '-' },
+                format::size(e.size),
+                e.mtime.map_or_else(|| "-".repeat(16), format::time),
+                e.permissions.0,
+            )?;
+        } else {
+            writeln!(out, "{name}")?;
+        }
+    }
+    Ok(())
+}
+
+async fn stat(client: &Client, path: &str, out: &mut impl Write) -> anyhow::Result<()> {
+    let e: Entry = client.stat(path).await?;
+    writeln!(out, "path:        /{}", e.path)?;
+    writeln!(out, "kind:        {:?}", e.kind)?;
+    writeln!(out, "size:        {} ({})", e.size, format::size(e.size))?;
+    writeln!(
+        out,
+        "modified:    {}",
+        e.mtime.map_or("-".into(), format::time)
+    )?;
+    writeln!(out, "etag:        {}", e.etag)?;
+    writeln!(out, "file id:     {}", e.file_id.as_deref().unwrap_or("-"))?;
+    writeln!(out, "permissions: {}", e.permissions.0)?;
+    if let Some(t) = &e.content_type {
+        writeln!(out, "type:        {t}")?;
+    }
+    for c in &e.checksums {
+        writeln!(out, "checksum:    {c}")?;
+    }
+    if let Some(l) = &e.lock {
+        writeln!(
+            out,
+            "locked by:   {} ({:?})",
+            l.owner_display_name.as_deref().unwrap_or(&l.owner),
+            l.owner_type
+        )?;
+    }
+    if e.is_encrypted {
+        writeln!(out, "encrypted:   yes")?;
+    }
+    Ok(())
+}
+
+async fn get(
+    client: &Client,
+    remote: &str,
+    local: Option<PathBuf>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let name = remote
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    if name.is_empty() {
+        bail!("give a remote file, not the root");
+    }
+    let target = match local {
+        Some(p) if p.is_dir() => p.join(name),
+        Some(p) => p,
+        None => PathBuf::from(name),
+    };
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let part = dir.join(format!(".{name}.bsync-part"));
+
+    let dl = client.get(remote, None).await?;
+    let mtime = dl.mtime;
+    let mut file = tokio::fs::File::create(&part).await?;
+    let written = match dl.write_to(&mut file).await {
+        Ok(n) => n,
+        Err(err) => {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(err.into());
+        }
+    };
+    file.sync_all().await?;
+    let file = file.into_std().await;
+    if let Some(m) = mtime {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(m).unwrap_or(0));
+        file.set_modified(t)?;
+    }
+    drop(file);
+    tokio::fs::rename(&part, &target).await?;
+    writeln!(out, "{} ({})", target.display(), format::size(written))?;
+    Ok(())
+}
+
+struct LocalFile {
+    path: PathBuf,
+    dest: String,
+    len: u64,
+    mtime: Option<i64>,
+}
+
+async fn put(
+    client: &Client,
+    args: &[String],
+    chunk_mib: u64,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let (remote, locals) = args.split_last().expect("clap requires two or more");
+    let into_dir = locals.len() > 1
+        || remote.ends_with('/')
+        || client.stat(remote).await.is_ok_and(|e| e.is_dir());
+
+    let mut files = Vec::new();
+    for l in locals {
+        let path = PathBuf::from(l);
+        let meta = std::fs::metadata(&path).with_context(|| format!("reading {l}"))?;
+        if !meta.is_file() {
+            bail!("{l} is not a regular file (directories sync in a later version)");
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("{l}: file name is not valid UTF-8"))?;
+        let dest = if into_dir {
+            format!("{}/{name}", remote.trim_end_matches('/'))
+        } else {
+            remote.clone()
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok());
+        files.push(LocalFile {
+            path,
+            dest,
+            len: meta.len(),
+            mtime,
+        });
+    }
+
+    let chunk_size = chunk_mib.max(1) * 1024 * 1024;
+    let (small, rest): (Vec<_>, Vec<_>) = files
+        .into_iter()
+        .partition(|f| f.len <= BULK_MAX_FILE_SIZE && locals.len() > 1);
+
+    for batch in small.chunks(BULK_MAX_FILES) {
+        let mut items = Vec::with_capacity(batch.len());
+        for f in batch {
+            items.push(BulkFile {
+                path: f.dest.clone(),
+                mtime: f.mtime,
+                data: Bytes::from(tokio::fs::read(&f.path).await?),
+            });
+        }
+        for o in client.bulk_upload(&items).await? {
+            match o.result {
+                Ok(_) => writeln!(out, "/{}", o.path)?,
+                Err(msg) => writeln!(out, "/{}: FAILED: {msg}", o.path)?,
+            }
+        }
+    }
+
+    for f in rest {
+        if f.len > chunk_size {
+            put_chunked(client, &f, chunk_size).await?;
+        } else {
+            let data = Bytes::from(tokio::fs::read(&f.path).await?);
+            let opts = PutOptions {
+                mtime: f.mtime,
+                checksum: Some(Checksum::new("SHA1", &Sha1::digest(&data))),
+                ..Default::default()
+            };
+            client.put(&f.dest, data, &opts).await?;
+        }
+        writeln!(
+            out,
+            "/{} ({})",
+            nc_api::client::normalize_path(&f.dest),
+            format::size(f.len)
+        )?;
+    }
+    Ok(())
+}
+
+async fn put_chunked(client: &Client, f: &LocalFile, chunk_size: u64) -> anyhow::Result<()> {
+    let checksum = sha1_file(&f.path).await?;
+    let upload = client.chunked_upload(&f.dest, f.len, chunk_size).await?;
+    let show = std::io::stderr().is_terminal();
+    let total = f.len;
+    let result = upload
+        .send_file(&f.path, &[], RetryPolicy::default(), |done| {
+            if show {
+                let pct = done.saturating_mul(100) / total.max(1);
+                let _ = write!(std::io::stderr(), "\r{pct:>3}% of {}", format::size(total));
+            }
+        })
+        .await;
+    if show {
+        let _ = writeln!(std::io::stderr());
+    }
+    if let Err(err) = result {
+        let _ = upload.abort().await;
+        return Err(err.into());
+    }
+    upload
+        .finish(&FinishOptions {
+            mtime: f.mtime,
+            checksum: Some(checksum),
+            if_match: None,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn sha1_file(path: &Path) -> anyhow::Result<Checksum> {
+    use tokio::io::AsyncReadExt;
+    let mut f = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha1::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Checksum::new("SHA1", &hasher.finalize()))
+}
+
+async fn watch(client: &Client, out: &mut impl Write) -> anyhow::Result<()> {
+    let caps = client.capabilities().await?;
+    let endpoint = caps
+        .notify_push
+        .ok_or_else(|| {
+            anyhow!("this server has no notify_push; BetterSync will poll for changes instead")
+        })?
+        .websocket;
+    writeln!(out, "Listening on {endpoint} (Ctrl-C to stop)")?;
+    out.flush()?;
+    let mut push = PushListener::start(endpoint, client.credentials().clone());
+    while let Some(event) = push.next().await {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+            .unwrap_or(0);
+        let what = match event {
+            PushEvent::Connected => "connected".to_owned(),
+            PushEvent::Disconnected { reason } => format!("disconnected: {reason}"),
+            PushEvent::FilesChanged {
+                file_ids: Some(ids),
+            } => format!("files changed: {ids:?}"),
+            PushEvent::FilesChanged { file_ids: None } => "files changed".to_owned(),
+            PushEvent::Activity => "activity".to_owned(),
+            PushEvent::Notification => "notification".to_owned(),
+            other => format!("{other:?}"),
+        };
+        writeln!(out, "{} UTC  {what}", format::time(now))?;
+        out.flush()?;
+    }
+    Ok(())
+}

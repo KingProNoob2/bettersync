@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// Environment variable that overrides all application directories.
 pub const HOME_ENV: &str = "BETTERSYNC_HOME";
 
-// Reverse-DNS parts. Keep in sync with `identifier` in tauri.conf.json.
+// Reverse-DNS parts. Keep in sync with the bundle identifier used for packaging.
 // TODO(Q5): revisit once the project name and domain are settled.
 const QUALIFIER: &str = "dev";
 const ORGANIZATION: &str = "bettersync";

@@ -10,7 +10,7 @@
   sudo apt-get install pkg-config libxcb1-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev
   ```
   Running the app also needs a Vulkan driver.
-- **Docker** (Docker Desktop, OrbStack or similar) and **Node.js** 22+ for the integration test server and its smoke test. Node is only needed until the smoke test moves to Rust in Phase 1.
+- **Docker** (Docker Desktop, OrbStack or similar) for the integration test server.
 
 > **Working inside a synced folder?** If the repo lives in a folder that a sync client watches, exclude `target/` from syncing. It is large and changes constantly.
 
@@ -50,10 +50,22 @@ The CLI also logs warnings to stderr. Use `-v` for debug and `-vv` for trace.
 
 ```bash
 docker compose -f docker/compose.yml up -d --wait
-node docker/smoke-test.mjs
+BETTERSYNC_TEST_SERVER=http://localhost:8080 cargo test -p nc-api --test server
 ```
 
-See [docker/README.md](docker/README.md) for users, ports and teardown.
+Without `BETTERSYNC_TEST_SERVER` these tests skip themselves, so `cargo test --workspace` works without Docker. `BETTERSYNC_TEST_BIG_MB` sets the size of the interrupted chunked-upload test (default 48; use 2048 for the full Phase 1 check, best with `--release`). See [docker/README.md](docker/README.md) for users, ports and teardown.
+
+### Trying the CLI against the test server
+
+Development builds aren't signed, so on macOS the Keychain would ask for your password after every rebuild. With a development home, keep app passwords in a file instead:
+
+```bash
+export BETTERSYNC_HOME="$PWD/.dev-home" BETTERSYNC_SECRETS=file
+cargo run -p bsync -- login http://localhost:8080 --user alice   # password: see docker/README.md
+cargo run -p bsync -- ls -l
+```
+
+`BETTERSYNC_SECRETS=file` is ignored unless `BETTERSYNC_HOME` is set, so a real installation always uses the OS keychain. Without `--user`, `login` opens the browser (Login Flow v2), which is what real users do.
 
 ## Conventions
 

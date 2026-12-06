@@ -1,6 +1,6 @@
 [package]
 name = "platform"
-description = "OS-specific helpers: app directories, logging, and later keychain, trash and filesystem quirks."
+description = "OS-specific helpers: app directories, logging, the keychain, and later trash and filesystem quirks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 directories.workspace = true
+keyring.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true

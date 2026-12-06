@@ -29,16 +29,21 @@ echo "[bettersync] creating users"
 for entry in alice:Alice bob:Bob; do
     user="${entry%%:*}"
     OC_PASS="bettersync-$user-dev" occ user:add --password-from-env --display-name="${entry#*:}" "$user"
+    # Nextcloud 33 answers 500 when a user's very first login arrives as
+    # several parallel requests (they race to insert login/firstLogin). The
+    # tests log in in parallel, so record a first login up front.
+    now=$(date +%s)
+    occ user:setting "$user" login firstLogin "$now"
+    occ user:setting "$user" login lastLogin "$now"
 done
 
 echo "[bettersync] seeding files for alice"
-# Write through Nextcloud (occ files:*), not into the data directory: a user who
-# never logged in has no home folder yet, so files:scan would see nothing.
+# Works on every maintained server (`occ files:mkdir` only exists in newer
+# ones). A user who never logged in has no home folder, and files:put can't
+# create one. So create the folders on disk (we run as www-data, so
+# ownership is right), let files:scan set up the home and register them, and
+# then write the files through Nextcloud.
 home=/alice/files
-for dir in Documents Photos Nested Nested/a Nested/a/b Nested/a/b/c Unicode \
-           "Spaces and (parens)" "Empty folder"; do
-    occ files:mkdir "$home/$dir"
-done
 put_text() { printf '%b' "$2" | occ files:put - "$home/$1"; }
 put_random() {
     tmp=$(mktemp)
@@ -46,6 +51,11 @@ put_random() {
     occ files:put "$tmp" "$home/$1"
     rm -f "$tmp"
 }
+datadir=$(occ config:system:get datadirectory)
+for dir in Documents Photos Nested/a/b/c Unicode "Spaces and (parens)" "Empty folder"; do
+    mkdir -p "$datadir$home/$dir"
+done
+occ files:scan alice --quiet
 put_text "Documents/readme.txt" 'Hello from the BetterSync test server.\n'
 put_text "Documents/notes.md" '# Notes\n\n- one\n- two\n'
 put_random "Photos/random-1MiB.bin" 1048576
@@ -54,7 +64,7 @@ put_text "Nested/a/b/c/deep.txt" 'deep\n'
 put_text "Unicode/Žluťoučký kůň.txt" 'NFC name\n'
 put_text "Unicode/📁 emoji.txt" 'emoji\n'
 put_text "Spaces and (parens)/file name (1).txt" 'spaces\n'
-occ files:list "$home"
+occ files:scan alice
 
 touch /var/www/html/data/.bettersync-seeded
 echo "[bettersync] done"

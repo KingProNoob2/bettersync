@@ -4,7 +4,8 @@ A throwaway Nextcloud with notify_push for integration tests. It's bound to `127
 
 ```bash
 docker compose -f docker/compose.yml up -d --wait     # first start takes 1–3 minutes
-node docker/smoke-test.mjs                            # checks everything is wired up
+BETTERSYNC_TEST_SERVER=http://localhost:8080 \
+  cargo test -p nc-api --test server                  # protocol tests, incl. notify_push
 docker compose -f docker/compose.yml down -v          # stop and delete all data
 ```
 

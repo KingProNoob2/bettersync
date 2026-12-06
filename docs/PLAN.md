@@ -253,6 +253,23 @@ Each phase ends with something that runs and is tested. Rough durations assume o
 
 **Done when:** integration tests against the docker server pass for every endpoint, including a 2 GB chunked upload that is interrupted and resumed.
 
+**Status (2026-12-06): done.**
+- All Phase 1 integration tests pass against Nextcloud 35 (`crates/nc-api/tests/server.rs`).
+- In the 2 GB test, the transfer was killed mid-chunk after 82 of 205 chunks. It resumed from the chunks the server already had and was verified by SHA1. It took 151 s against the local docker server, sending one chunk at a time.
+- Login Flow v2 is tested without a browser through the server's app-password login form.
+- The Node smoke test is gone. CI is set up to run the Rust tests against Nextcloud 33, 34 and 35. CI hasn't run yet because there's no remote (Q4). All three versions were checked locally on freshly created servers instead.
+- Two test-server fixes came out of the Nextcloud 33 run:
+  - The seed hook no longer uses `occ files:mkdir`, which 33 lacks.
+  - The hook records a first login for the test users. Nextcloud 33 answers 500 when a user's first-ever login arrives as parallel requests, which is a server race and not a client issue.
+- Decisions made along the way:
+  - TLS uses aws-lc-rs, because rustls deprecated ring for lacking post-quantum key exchange.
+  - The user agent stays `BetterSync/…`, with no `mirall` token.
+  - Bulk upload sends `OC-Checksum: SHA1:…` and is used only for new files.
+  - Development secrets can live in a file (`BETTERSYNC_SECRETS=file`, only with `BETTERSYNC_HOME`).
+- Not done yet, and moved to later phases:
+  - Parallel chunk uploads and adaptive chunk size (Phase 4, executor).
+  - A `wiremock` suite for rare server errors (Phase 9).
+
 ### Phase 2: Journal and local layer (≈1.5 weeks)
 1. Journal schema, migrations (`user_version`), and a writer thread with batched transactions.
 2. Path type `SyncPath` (NFC, relative, validated), and per-OS conversion to and from `OsString`.

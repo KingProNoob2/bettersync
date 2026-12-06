@@ -2,12 +2,16 @@
 //!
 //! Every engine feature lands here first, before the desktop UI uses it.
 
+mod commands;
+mod format;
+
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::{ArgAction, Parser, Subcommand};
-use platform::{AppDirs, LogOptions};
+use platform::{AppDirs, LogOptions, Secrets};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,12 +25,92 @@ struct Cli {
     #[arg(short, long, global = true, action = ArgAction::Count)]
     verbose: u8,
 
+    /// Account to use (its id, see `bsync accounts`). Needed only when
+    /// more than one account is configured.
+    #[arg(long, global = true, value_name = "ID")]
+    account: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Log in to a Nextcloud server and save the account.
+    ///
+    /// Opens the server's login page in your browser (Login Flow v2), so
+    /// two-factor and single sign-on work and BetterSync never sees your
+    /// password. With --user, asks for the password instead (or reads it
+    /// from stdin) and exchanges it for an app password.
+    Login {
+        /// Server address, for example cloud.example.com.
+        server: String,
+        /// Log in with this user name and a password instead of the browser.
+        #[arg(long)]
+        user: Option<String>,
+        /// Print the login address instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Log out: revoke the app password on the server and forget the account.
+    Logout,
+    /// List configured accounts.
+    Accounts,
+    /// Show the server, user, quota and capabilities.
+    Info,
+    /// List a remote directory.
+    Ls {
+        /// Remote path (default: the root).
+        #[arg(default_value = "")]
+        path: String,
+        /// Show type, size, modification time and permissions.
+        #[arg(short, long)]
+        long: bool,
+    },
+    /// Show all properties of a remote file or directory.
+    Stat {
+        /// Remote path.
+        path: String,
+    },
+    /// Download a remote file.
+    Get {
+        /// Remote file.
+        remote: String,
+        /// Local destination (default: the file name, in the current directory).
+        local: Option<PathBuf>,
+    },
+    /// Upload local files: `put FILE... REMOTE`.
+    ///
+    /// REMOTE is a directory when it ends in `/`, already is a directory on
+    /// the server, or more than one file is given. Small files are sent
+    /// together with bulk upload, large ones in chunks.
+    Put {
+        /// Local files followed by the remote destination.
+        #[arg(required = true, num_args = 2.., value_name = "FILE... REMOTE")]
+        args: Vec<String>,
+        /// Chunk size for large files, in MiB.
+        #[arg(long, default_value_t = 10, value_name = "MIB")]
+        chunk_size: u64,
+    },
+    /// Create a remote directory.
+    Mkdir {
+        /// Remote path.
+        path: String,
+    },
+    /// Delete a remote file or directory (it goes to the server's trash bin).
+    Rm {
+        /// Remote path.
+        path: String,
+    },
+    /// Move or rename a remote file or directory.
+    Mv {
+        /// Remote source.
+        from: String,
+        /// Remote destination (must not exist).
+        to: String,
+    },
+    /// Print notify_push events as they arrive (Ctrl-C to stop).
+    Watch,
     /// Show where BetterSync keeps its config, data, logs and cache.
     Paths,
     /// Show version and build information.
@@ -38,12 +122,20 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            tracing::error!("{err:#}");
-            // Also print directly, in case logging could not be set up.
             let _ = writeln!(std::io::stderr(), "error: {err:#}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Log target for the final error, which is printed to stderr separately.
+const REPORT_TARGET: &str = "bsync::report";
+
+/// What every command needs: directories, the secret store, the chosen account.
+pub(crate) struct Ctx {
+    pub(crate) dirs: AppDirs,
+    pub(crate) secrets: Secrets,
+    pub(crate) account: Option<String>,
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
@@ -55,23 +147,48 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         _ => "trace",
     };
     let mut log_opts = LogOptions::new(&dirs.logs, "bsync");
-    log_opts.stderr_filter = Some(stderr_filter.into());
+    log_opts.stderr_filter = Some(format!("{stderr_filter},{REPORT_TARGET}=off"));
     let _log_guard = platform::logging::init(&log_opts).context("setting up logging")?;
     tracing::debug!(?dirs, "starting bsync");
 
+    let ctx = Ctx {
+        secrets: Secrets::for_dirs(&dirs),
+        dirs,
+        account: cli.account,
+    };
+    let result = run_command(&ctx, cli.command);
+    if let Err(err) = &result {
+        // Into the log file while the log guard is still alive. The stderr
+        // layer filters this target out; main prints a plain line instead.
+        tracing::error!(target: REPORT_TARGET, "{err:#}");
+    }
+    result
+}
+
+fn run_command(ctx: &Ctx, command: Command) -> anyhow::Result<()> {
     let mut out = std::io::stdout().lock();
-    match cli.command {
+    match command {
         Command::Paths => {
-            writeln!(out, "config: {}", dirs.config_file().display())?;
-            writeln!(out, "data:   {}", dirs.data.display())?;
-            writeln!(out, "logs:   {}", dirs.logs.display())?;
-            writeln!(out, "cache:  {}", dirs.cache.display())?;
+            writeln!(out, "config:  {}", ctx.dirs.config_file().display())?;
+            writeln!(out, "data:    {}", ctx.dirs.data.display())?;
+            writeln!(out, "logs:    {}", ctx.dirs.logs.display())?;
+            writeln!(out, "cache:   {}", ctx.dirs.cache.display())?;
+            writeln!(out, "secrets: {}", ctx.secrets.describe())?;
+            Ok(())
         }
         Command::Version => {
             writeln!(out, "{}", nc_api::user_agent())?;
+            Ok(())
+        }
+        Command::Accounts => commands::accounts(ctx, &mut out),
+        command => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("starting the async runtime")?;
+            rt.block_on(commands::run(ctx, command, &mut out))
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -82,5 +199,12 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn put_needs_a_destination() {
+        assert!(Cli::try_parse_from(["bsync", "put", "a"]).is_err());
+        let cli = Cli::try_parse_from(["bsync", "put", "a", "b", "dir/"]).unwrap();
+        assert!(matches!(cli.command, Command::Put { args, .. } if args.len() == 3));
     }
 }

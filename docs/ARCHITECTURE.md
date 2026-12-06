@@ -41,6 +41,23 @@ RemoteWatcher ┼─► Scheduler ─► Discovery ─► Reconciler ─► Exec
 - **The executor is the only code that changes files or the server.** Each completed op updates the journal in its own transaction, so a crash never loses progress.
 - **Filesystem and server access go through traits**, implemented for real in `engine` and `nc-api`, and as fakes in `testkit`.
 
+## nc-api (protocol client)
+
+- **One `Client` per account.** It's cheap to clone and shares one connection pool. `Client::connect` checks the server version against `MIN_SERVER_MAJOR` and looks up the user id for DAV paths, which can differ from the login name.
+- **Errors say what to do.** Every error has an `ErrorClass` (`Transient`, `Auth`, `Item`, `Fatal`), following §3.4 of the plan. `nc-api` never retries behind the caller's back. `RetryPolicy::run` retries transient errors where the caller decides an operation is safe to repeat.
+- **Listings fail loudly.** PROPFIND responses are parsed while they stream in. A cut-off or malformed response is an error, never a shorter listing, so the engine can't read missing entries as deletions.
+- **Paths** are relative to the user's root, `/`-separated, with no leading or trailing slash. Each segment is percent-encoded on the way out and decoded on the way back. Unicode normalization is the engine's job.
+- **Uploads:** a single `PUT` with `If-Match` or `If-None-Match: *` for normal files. `ChunkedUpload` for large files; it can be resumed from its id after a restart. `bulk_upload` for many small new files; it has no ETag checks, so it's only for files that don't exist on the server yet.
+- **TLS** is rustls with aws-lc-rs, which includes post-quantum key exchange. Certificates are checked by the OS verifier, so a server the user's browser trusts is trusted here. The same config is used for HTTP and for the notify_push WebSocket.
+- **notify_push:** `PushListener` reconnects with backoff (1 s up to 5 min) and pings idle connections. Each `Connected` event means "events may have been missed, check everything once".
+- **User agent:** `BetterSync/<version> (<os>; <arch>)`. It deliberately doesn't imitate the official client's `mirall` token. On the server that token only skips CSRF checks for cookie sessions (BetterSync keeps no cookies), labels file locks "Desktop client" and blocks outdated official clients.
+
+## Accounts and secrets
+
+- **Config:** `engine::config` reads and writes `config.toml` (§2 of the plan). It's saved atomically: write a temporary file, then rename it.
+- **App passwords** live in the OS keychain, with service `BetterSync` and the account id as key (`platform::secrets`). They are never stored in the config.
+- **Development builds** aren't signed, so on macOS the Keychain prompts after every rebuild. With `BETTERSYNC_HOME` set, `BETTERSYNC_SECRETS=file` stores secrets in `<config>/dev-secrets.json` (mode 0600) instead. Without `BETTERSYNC_HOME` that variable is ignored.
+
 ## Application directories
 
 Resolved by `platform::AppDirs`. Use `bsync paths` to see them.

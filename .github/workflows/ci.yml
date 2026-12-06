@@ -81,15 +81,16 @@ jobs:
         nextcloud: ["33", "34", "35"] # maintained server releases; update as they change
     env:
       NEXTCLOUD_VERSION: ${{ matrix.nextcloud }}
+      BETTERSYNC_TEST_SERVER: http://localhost:8080
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7 # smoke test only; becomes a Rust test in Phase 1
-        with:
-          node-version: 24
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
       - name: Start test server
         run: docker compose -f docker/compose.yml up -d --wait --wait-timeout 600
-      - name: Smoke test
-        run: node docker/smoke-test.mjs
+      # Only nc-api and its dependencies are built here, so GPUI's system
+      # libraries are not needed.
+      - name: Protocol tests against the server
+        run: cargo test --locked -p nc-api --test server
       - name: Server logs on failure
         if: failure()
         run: docker compose -f docker/compose.yml logs --no-color

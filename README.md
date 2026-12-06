@@ -3,7 +3,7 @@
 A fast, reliable, cross-platform desktop sync client for [Nextcloud](https://nextcloud.com),
 written entirely in Rust, with a native GPU-rendered interface built on [GPUI](https://crates.io/crates/gpui).
 
-> **Status: early development (Phase 0 of 10).** Nothing syncs yet. See [docs/PLAN.md](docs/PLAN.md).
+> **Status: early development (Phase 1 of 10 done).** Nothing syncs yet. The protocol client works: `bsync` can log in, list, upload and download files, and watch for server changes. See [docs/PLAN.md](docs/PLAN.md).
 >
 > BetterSync is an independent project and is not affiliated with or endorsed by Nextcloud GmbH.
 
