@@ -1,0 +1,315 @@
+use std::time::Instant;
+
+use super::*;
+
+fn p(s: &str) -> SyncPath {
+    SyncPath::new(s).unwrap()
+}
+
+fn file(path: &str, inode: u64) -> Item {
+    Item {
+        path: p(path),
+        kind: Kind::File,
+        local: Some(LocalState {
+            device: 1,
+            inode,
+            mtime_ns: 1_700_000_000_123_456_789,
+            size: 42,
+        }),
+        remote: Some(RemoteState {
+            file_id: format!("{inode}"),
+            etag: format!("e{inode}"),
+            mtime: 1_700_000_000,
+            size: 42,
+            permissions: "RGDNVW".into(),
+        }),
+        checksum: Some("SHA1:abc".into()),
+    }
+}
+
+fn dir(path: &str) -> Item {
+    Item {
+        path: p(path),
+        kind: Kind::Dir,
+        local: None,
+        remote: None,
+        checksum: None,
+    }
+}
+
+fn open() -> (tempfile::TempDir, Journal) {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(&tmp.path().join("journals/f1.db")).unwrap();
+    (tmp, j)
+}
+
+fn paths(items: &[Item]) -> Vec<&str> {
+    items.iter().map(|i| i.path.as_str()).collect()
+}
+
+#[test]
+fn creates_and_migrates() {
+    let (tmp, j) = open();
+    assert_eq!(j.schema_version().unwrap(), schema::current_version());
+    assert_eq!(j.count().unwrap(), 0);
+    drop(j);
+    // Reopening keeps the version and data.
+    let j = Journal::open(&tmp.path().join("journals/f1.db")).unwrap();
+    assert_eq!(j.schema_version().unwrap(), schema::current_version());
+}
+
+#[test]
+fn refuses_newer_schema() {
+    let (tmp, j) = open();
+    let path = j.path().to_owned();
+    drop(j);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", 999).unwrap();
+    drop(conn);
+    assert!(matches!(
+        Journal::open(&path),
+        Err(Error::TooNew { found: 999, .. })
+    ));
+    drop(tmp);
+}
+
+#[test]
+fn put_get_round_trip() {
+    let (_t, j) = open();
+    let mut big = file("Ünï/big.bin", u64::MAX - 1);
+    big.local.as_mut().unwrap().size = u64::MAX;
+    j.write_blocking(vec![Op::Put(dir("Ünï")), Op::Put(big.clone())])
+        .unwrap();
+    assert_eq!(j.get(&p("Ünï/big.bin")).unwrap(), Some(big));
+    assert_eq!(j.get(&p("Ünï")).unwrap(), Some(dir("Ünï")));
+    assert_eq!(j.get(&p("missing")).unwrap(), None);
+    assert_eq!(j.by_inode(1, u64::MAX - 1).unwrap().len(), 1);
+    assert_eq!(j.by_file_id(&(u64::MAX - 1).to_string()).unwrap().len(), 1);
+}
+
+#[test]
+fn children_and_descendants() {
+    let (_t, j) = open();
+    let names = [
+        "a",
+        "a/x",
+        "a/y",
+        "a/y/z",
+        "a b",
+        "a-b",
+        "a!",
+        "ab",
+        "b",
+        "a/y/z/deep",
+    ];
+    j.write_blocking(
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Op::Put(file(n, i as u64)))
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(paths(&j.children(&p("a")).unwrap()), ["a/x", "a/y"]);
+    assert_eq!(
+        paths(&j.descendants(&p("a")).unwrap()),
+        ["a/x", "a/y", "a/y/z", "a/y/z/deep"]
+    );
+    assert_eq!(paths(&j.children(&p("a/y/z")).unwrap()), ["a/y/z/deep"]);
+    assert_eq!(
+        paths(&j.children(&SyncPath::root()).unwrap()),
+        ["a", "a b", "a!", "a-b", "ab", "b"]
+    );
+    assert_eq!(j.all().unwrap().len(), names.len());
+}
+
+#[test]
+fn remove_and_remove_tree() {
+    let (_t, j) = open();
+    j.write_blocking(
+        ["a", "a/x", "a/x/y", "ab", "a!b"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Op::Put(file(n, i as u64)))
+            .collect(),
+    )
+    .unwrap();
+    j.write_blocking(vec![Op::Remove(p("a/x"))]).unwrap();
+    assert_eq!(paths(&j.all().unwrap()), ["a", "a!b", "a/x/y", "ab"]);
+    j.write_blocking(vec![Op::RemoveTree(p("a"))]).unwrap();
+    assert_eq!(paths(&j.all().unwrap()), ["a!b", "ab"]);
+}
+
+#[test]
+fn move_tree() {
+    let (_t, j) = open();
+    j.write_blocking(
+        ["old", "old/1", "old/sub/2", "older", "other"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Op::Put(file(n, i as u64)))
+            .collect(),
+    )
+    .unwrap();
+    j.write_blocking(vec![Op::MoveTree {
+        from: p("old"),
+        to: p("néw/place"),
+    }])
+    .unwrap();
+    assert_eq!(
+        paths(&j.all().unwrap()),
+        [
+            "néw/place",
+            "néw/place/1",
+            "néw/place/sub/2",
+            "older",
+            "other"
+        ]
+    );
+    // inode survives the move
+    assert_eq!(
+        j.get(&p("néw/place/1"))
+            .unwrap()
+            .unwrap()
+            .local
+            .unwrap()
+            .inode,
+        1
+    );
+
+    // Onto an existing path: refused, nothing changes.
+    let err = j
+        .write_blocking(vec![Op::MoveTree {
+            from: p("older"),
+            to: p("other"),
+        }])
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidOp(_)), "{err}");
+    assert!(j.get(&p("older")).unwrap().is_some());
+    // Into itself: refused.
+    assert!(
+        j.write_blocking(vec![Op::MoveTree {
+            from: p("other"),
+            to: p("other/inside"),
+        }])
+        .is_err()
+    );
+}
+
+#[test]
+fn batches_are_atomic_and_isolated() {
+    let (_t, j) = open();
+    j.write_blocking(vec![Op::Put(file("x", 1)), Op::Put(file("y", 2))])
+        .unwrap();
+    // Queue three batches at once; the middle one fails.
+    let good1 = j.write(vec![Op::Put(file("g1", 3))]);
+    let bad = j.write(vec![
+        Op::Put(file("half", 4)),
+        Op::MoveTree {
+            from: p("x"),
+            to: p("y"),
+        },
+    ]);
+    let good2 = j.write(vec![Op::Put(file("g2", 5))]);
+    good1.wait().unwrap();
+    assert!(bad.wait().is_err());
+    good2.wait().unwrap();
+    // The bad batch left nothing behind, the good ones committed.
+    assert_eq!(j.get(&p("half")).unwrap(), None);
+    assert!(j.get(&p("g1")).unwrap().is_some() && j.get(&p("g2")).unwrap().is_some());
+}
+
+#[test]
+fn meta_and_uploads() {
+    let (_t, j) = open();
+    j.write_blocking(vec![Op::SetMeta {
+        key: "root_etag".into(),
+        value: Some("abc".into()),
+    }])
+    .unwrap();
+    assert_eq!(j.meta("root_etag").unwrap().as_deref(), Some("abc"));
+    j.write_blocking(vec![Op::SetMeta {
+        key: "root_etag".into(),
+        value: None,
+    }])
+    .unwrap();
+    assert_eq!(j.meta("root_etag").unwrap(), None);
+
+    let up = Upload {
+        path: p("dir/big.iso"),
+        upload_id: "bsync-1".into(),
+        total_len: 5 << 30,
+        chunk_size: 10 << 20,
+        local_mtime_ns: 1,
+        checksum: Some("SHA1:ff".into()),
+        started_at: 1_700_000_000,
+    };
+    j.write_blocking(vec![Op::PutUpload(up.clone())]).unwrap();
+    assert_eq!(j.upload(&p("dir/big.iso")).unwrap(), Some(up.clone()));
+    // Moving the directory carries the upload along.
+    j.write_blocking(vec![Op::MoveTree {
+        from: p("dir"),
+        to: p("moved"),
+    }])
+    .unwrap();
+    assert_eq!(j.uploads().unwrap()[0].path, p("moved/big.iso"));
+    j.write_blocking(vec![Op::RemoveUpload(p("moved/big.iso"))])
+        .unwrap();
+    assert!(j.uploads().unwrap().is_empty());
+}
+
+#[test]
+fn async_tickets() {
+    let (_t, j) = open();
+    let ticket = j.write(vec![Op::Put(file("a", 1))]);
+    futures::executor::block_on(ticket).unwrap();
+    assert_eq!(j.count().unwrap(), 1);
+}
+
+#[test]
+fn writer_flushes_on_drop() {
+    let (tmp, j) = open();
+    let path = j.path().to_owned();
+    let tickets: Vec<_> = (0..50)
+        .map(|i| j.write(vec![Op::Put(file(&format!("f{i}"), i))]))
+        .collect();
+    drop(tickets);
+    drop(j);
+    let j = Journal::open(&path).unwrap();
+    assert_eq!(j.count().unwrap(), 50);
+    drop(tmp);
+}
+
+/// 100k items in one batch, then reading them all back. Prints timings;
+/// the assertion is generous so slow CI machines pass.
+#[test]
+fn hundred_thousand_items() {
+    let (_t, j) = open();
+    let items: Vec<Op> = (0..100_000u64)
+        .map(|i| {
+            Op::Put(file(
+                &format!("d{:03}/sub{:02}/file-{i:06}.txt", i % 997, i % 13),
+                i,
+            ))
+        })
+        .collect();
+    let t = Instant::now();
+    j.write_blocking(items).unwrap();
+    let write = t.elapsed();
+    let t = Instant::now();
+    let all = j.all().unwrap();
+    let read = t.elapsed();
+    assert_eq!(all.len(), 100_000);
+    let t = Instant::now();
+    for i in (0..100_000u64).step_by(1000) {
+        assert_eq!(j.by_inode(1, i).unwrap().len(), 1);
+    }
+    let lookups = t.elapsed();
+    #[allow(clippy::print_stderr)]
+    {
+        eprintln!(
+            "100k items: write {write:.2?}, read all {read:.2?}, 100 inode lookups {lookups:.2?}"
+        );
+    }
+    assert!(write.as_secs() < 30 && read.as_secs() < 30);
+}

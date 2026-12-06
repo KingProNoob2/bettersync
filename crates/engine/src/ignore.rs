@@ -1,0 +1,375 @@
+//! Ignore rules, in the official client's `sync-exclude.lst` format, so a
+//! list carried over from it means the same thing here.
+//!
+//! - One pattern per line. Empty lines and lines starting with `#` are
+//!   skipped; write `\#` for a pattern that starts with `#`.
+//! - A leading `]` marks the pattern *deletable*: such files don't keep
+//!   their folder alive. When a folder is deleted on the other side and
+//!   contains only deletable ignored files (`.DS_Store`, `Thumbs.db`, …),
+//!   the folder may be deleted along with them.
+//! - A trailing `/` matches directories only.
+//! - A pattern without `/` matches a file or directory *name* at any depth.
+//!   A pattern with `/` matches the *path* from the sync root (a leading `/`
+//!   is optional).
+//! - `*` matches within one name, `?` one character, `[abc]` a class. An
+//!   ignored directory is ignored with everything inside it.
+//! - On macOS and Windows matching ignores case, like their file systems.
+
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use sync_path::SyncPath;
+
+/// What the rules say about an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Sync it.
+    Keep,
+    /// Leave it alone.
+    Ignore {
+        /// Every matching pattern was marked deletable with `]`.
+        deletable: bool,
+    },
+}
+
+/// A pattern that doesn't compile.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("ignore pattern on line {line} ({pattern:?}): {message}")]
+pub struct PatternError {
+    /// 1-based line in the pattern text.
+    pub line: usize,
+    /// The pattern as written.
+    pub pattern: String,
+    /// What's wrong with it.
+    pub message: String,
+}
+
+/// Built-in rules, applied before the user's. Mostly the official client's
+/// defaults: OS metadata, editor and office temp files, partial downloads,
+/// and the state files of sync clients (including the official client's
+/// journal, which sits inside the sync root).
+pub const BUILTIN: &str = r"# OS metadata. Deletable: it never keeps a deleted folder alive.
+].DS_Store
+]._*
+]Icon\r*
+]Thumbs.db
+]photothumb.db
+]desktop.ini
+].directory
+].fuse_hidden*
+].nfs*
+].Trash-*
+].Trashes
+].TemporaryItems
+].DocumentRevisions-V100
+].Spotlight-V100
+].fseventsd
+].apdisk
+]$RECYCLE.BIN
+System Volume Information
+
+# Office, editor and other application temp files
+~$*
+.~lock.*#
+~*.tmp
+]*.~*
+*~
+.*.sw?
+.*.*sw?
+\#*#
+*.kate-swp
+*.gnucash.tmp-*
+*.textClipping
+*.sb-*
+
+# Partial downloads
+*.part
+*.filepart
+*.crdownload
+
+# Sync clients' state: BetterSync's own temp files, the official client's
+# journal and logs, and other tools
+.~bsync-*
+.sync_*.db*
+._sync_*.db*
+.csync_journal.db*
+.owncloudsync.log*
+.nextcloudsync.log*
+.sync-exclude.lst
+.synkron.*
+.sync.ffs_db
+.symform
+.symform-store
+*.unison
+";
+
+#[derive(Debug, Clone, Copy)]
+struct Meta {
+    deletable: bool,
+    dir_only: bool,
+}
+
+/// Compiled rules. Cheap to share between scanner threads.
+#[derive(Debug, Clone)]
+pub struct IgnoreRules {
+    names: GlobSet,
+    name_meta: Vec<Meta>,
+    paths: GlobSet,
+    path_meta: Vec<Meta>,
+}
+
+impl IgnoreRules {
+    /// The built-in rules plus `user` patterns, matching case-insensitively
+    /// where the OS does (macOS, Windows).
+    pub fn new(user: &str) -> Result<Self, PatternError> {
+        Self::with_case(user, cfg!(any(target_os = "macos", target_os = "windows")))
+    }
+
+    /// Like [`new`](Self::new) with explicit case handling.
+    pub fn with_case(user: &str, case_insensitive: bool) -> Result<Self, PatternError> {
+        let mut names = GlobSetBuilder::new();
+        let mut name_meta = Vec::new();
+        let mut paths = GlobSetBuilder::new();
+        let mut path_meta = Vec::new();
+        for (text, is_builtin) in [(BUILTIN, true), (user, false)] {
+            for (i, raw) in text.lines().enumerate() {
+                let Some(p) = parse_line(raw) else { continue };
+                let glob = GlobBuilder::new(&p.glob)
+                    .literal_separator(true)
+                    .backslash_escape(true)
+                    .case_insensitive(case_insensitive)
+                    .build()
+                    .map_err(|e| PatternError {
+                        line: i + 1,
+                        pattern: raw.to_owned(),
+                        message: if is_builtin {
+                            format!("built-in pattern is broken: {e}")
+                        } else {
+                            e.kind().to_string()
+                        },
+                    })?;
+                let meta = Meta {
+                    deletable: p.deletable,
+                    dir_only: p.dir_only,
+                };
+                if p.is_path {
+                    paths.add(glob);
+                    path_meta.push(meta);
+                } else {
+                    names.add(glob);
+                    name_meta.push(meta);
+                }
+            }
+        }
+        let build = |b: GlobSetBuilder| {
+            b.build().map_err(|e| PatternError {
+                line: 0,
+                pattern: String::new(),
+                message: e.to_string(),
+            })
+        };
+        Ok(Self {
+            names: build(names)?,
+            name_meta,
+            paths: build(paths)?,
+            path_meta,
+        })
+    }
+
+    /// The built-in rules only.
+    pub fn builtin() -> Self {
+        Self::new("").expect("built-in ignore patterns compile")
+    }
+
+    /// Check `name` inside `parent`. Takes the raw name, not a `SyncPath`,
+    /// so names that are not valid sync paths (like macOS's `Icon\r`) can
+    /// still be matched and quietly skipped.
+    pub fn check(&self, parent: &SyncPath, name: &str, is_dir: bool) -> Verdict {
+        let mut hit = false;
+        let mut deletable = true;
+        let mut consider = |metas: &[Meta], idx: Vec<usize>| {
+            for i in idx {
+                let m = metas[i];
+                if m.dir_only && !is_dir {
+                    continue;
+                }
+                hit = true;
+                deletable &= m.deletable;
+            }
+        };
+        if self.names.is_match(name) {
+            consider(&self.name_meta, self.names.matches(name));
+        }
+        if !self.paths.is_empty() {
+            let full = if parent.is_root() {
+                name.to_owned()
+            } else {
+                format!("{}/{name}", parent.as_str())
+            };
+            if self.paths.is_match(&full) {
+                consider(&self.path_meta, self.paths.matches(&full));
+            }
+        }
+        if hit {
+            Verdict::Ignore { deletable }
+        } else {
+            Verdict::Keep
+        }
+    }
+}
+
+struct Parsed {
+    glob: String,
+    deletable: bool,
+    dir_only: bool,
+    is_path: bool,
+}
+
+fn parse_line(raw: &str) -> Option<Parsed> {
+    // Only a trailing \n/\r\n is line structure; a \r inside (Icon\r) is
+    // part of the pattern, written as the two characters `\r`.
+    let line = raw.strip_suffix('\r').unwrap_or(raw);
+    if line.trim().is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (deletable, rest) = match line.strip_prefix(']') {
+        Some(r) => (true, r),
+        None => (false, line),
+    };
+    let (dir_only, rest) = match rest.strip_suffix('/') {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
+    let rest = rest.strip_prefix('/').map_or((false, rest), |r| (true, r));
+    let (anchored, body) = rest;
+    if body.is_empty() {
+        return None;
+    }
+    // `\r` in a pattern means a carriage return (the official list writes
+    // macOS's custom-icon file as `Icon\r`).
+    let body = body.replace(r"\r", "\r");
+    let is_path = anchored || body.contains('/');
+    Some(Parsed {
+        glob: body,
+        deletable,
+        dir_only,
+        is_path,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> SyncPath {
+        SyncPath::new(s).unwrap()
+    }
+
+    fn ignored(rules: &IgnoreRules, path: &str, is_dir: bool) -> bool {
+        let sp = p(path);
+        let parent = sp.parent().unwrap();
+        rules.check(&parent, sp.name(), is_dir) != Verdict::Keep
+    }
+
+    #[test]
+    fn builtin_rules() {
+        let r = IgnoreRules::with_case("", false);
+        let r = r.unwrap();
+        for path in [
+            ".DS_Store",
+            "deep/dir/.DS_Store",
+            "Thumbs.db",
+            "docs/~$report.docx",
+            "docs/.~lock.report.odt#",
+            "x/file.part",
+            ".sync_abc123.db",
+            ".sync_abc123.db-wal",
+            "._sync_abc.db",
+            ".~bsync-42.part",
+            ".owncloudsync.log",
+            "notes.txt~",
+            ".notes.txt.swp",
+        ] {
+            assert!(ignored(&r, path, false), "{path} should be ignored");
+        }
+        for path in [
+            "readme.md",
+            "partial.txt",
+            "DS_Store",
+            "my.sync_notes.db",
+            "a/b/c.docx",
+        ] {
+            assert!(!ignored(&r, path, false), "{path} should be kept");
+        }
+        // Names that aren't valid SyncPaths are matched by raw name.
+        assert_ne!(r.check(&SyncPath::root(), "Icon\r", false), Verdict::Keep);
+    }
+
+    #[test]
+    fn deletable_marker() {
+        let r = IgnoreRules::with_case("]*.bak\nkeepme*", false).unwrap();
+        assert_eq!(
+            r.check(&p("d"), ".DS_Store", false),
+            Verdict::Ignore { deletable: true }
+        );
+        assert_eq!(
+            r.check(&p("d"), "x.bak", false),
+            Verdict::Ignore { deletable: true }
+        );
+        assert_eq!(
+            r.check(&p("d"), "keepme.txt", false),
+            Verdict::Ignore { deletable: false }
+        );
+        // A name matched by both a deletable and a non-deletable pattern
+        // is not deletable.
+        let r = IgnoreRules::with_case("]*.tmp\nimportant*", false).unwrap();
+        assert_eq!(
+            r.check(&p(""), "important.tmp", false),
+            Verdict::Ignore { deletable: false }
+        );
+    }
+
+    #[test]
+    fn names_paths_and_dirs() {
+        let r = IgnoreRules::with_case(
+            "build/\n/top-only.txt\nnode_modules\nsrc/*.gen.rs\n\\#hash",
+            false,
+        )
+        .unwrap();
+        // trailing slash: directories only
+        assert!(ignored(&r, "a/build", true));
+        assert!(!ignored(&r, "a/build", false));
+        // leading slash: anchored at the root
+        assert!(ignored(&r, "top-only.txt", false));
+        assert!(!ignored(&r, "sub/top-only.txt", false));
+        // bare name: any depth
+        assert!(ignored(&r, "x/y/node_modules", true));
+        // path pattern: * doesn't cross /
+        assert!(ignored(&r, "src/a.gen.rs", false));
+        assert!(!ignored(&r, "src/sub/a.gen.rs", false));
+        assert!(!ignored(&r, "other/src/a.gen.rs", false));
+        // escaped #
+        assert!(ignored(&r, "#hash", false));
+    }
+
+    #[test]
+    fn comments_and_blank_lines() {
+        let r = IgnoreRules::with_case("# comment\n\n   \n*.log\r\n", false).unwrap();
+        assert!(ignored(&r, "a.log", false));
+        assert!(!ignored(&r, "comment", false));
+    }
+
+    #[test]
+    fn case_handling() {
+        let ci = IgnoreRules::with_case("*.LOG", true).unwrap();
+        assert!(ignored(&ci, "x.log", false));
+        assert!(ignored(&ci, ".ds_store", false));
+        let cs = IgnoreRules::with_case("*.LOG", false).unwrap();
+        assert!(!ignored(&cs, "x.log", false));
+    }
+
+    #[test]
+    fn bad_patterns_report_their_line() {
+        let err = IgnoreRules::with_case("ok\n[unclosed", false).unwrap_err();
+        assert_eq!(err.line, 2);
+        assert_eq!(err.pattern, "[unclosed");
+    }
+}

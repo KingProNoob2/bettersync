@@ -280,6 +280,20 @@ Each phase ends with something that runs and is tested. Rough durations assume o
 
 **Done when:** a scan of 100k files is fast and well under the target on an SSD, with unit tests for path normalisation and ignore rules.
 
+**Status (2026-12-06): done.**
+- New crates: `sync-path` (`SyncPath`) and `journal` (SQLite schema, migrations, writer thread). In `engine`: `local` (the scanner), `ignore` and `hash`. In `platform`: `fs` (file identity, case probe, trash). A new `bsync scan` command runs the whole local layer on a folder.
+- **100k files:** 100,000 files in 1,000 folders are scanned in about 95 ms on an M-series Mac's SSD (10 threads; `cargo test --release -p engine -- --ignored scan_100k`). Reading the same number of items back from the journal takes about 40 ms. That's well under the 3 s budget for a startup with nothing changed. This repository, with 50k files and 12k folders (mostly `target/`), scans in about 0.15 s.
+- Unit tests cover path validation and normalization, ignore rules (built-ins, `]`, directory-only, anchored and path patterns, case, bad patterns), journal migrations, batching, moves and subtree queries, and scanner edge cases (symlinks, FIFOs, invalid and non-NFC names, NFC clashes on Linux, unreadable folders).
+- Checked on Linux (docker, `rust:1.100`): fmt, clippy `-D warnings` and every test pass, including the NFC-clash test, which can only run on a file system that doesn't normalize. The Windows-only code builds and passes clippy for `x86_64-pc-windows-gnu`; it hasn't run on Windows yet.
+- Decisions made along the way:
+  - The journal's conflict, error and activity tables are left for the phases that use them: errors in Phase 4, conflicts in Phase 7, activity with the desktop app in Phase 8. Each will arrive as a schema migration.
+  - The scanner reports symlinks and special files as problems and never follows them. An unreadable folder makes its contents unknown, never deleted.
+  - Trash on macOS uses `NSFileManager`, not Finder. That means no automation permission prompt, but Finder's "Put Back" isn't always offered.
+  - The case-sensitivity probe is per volume, not per OS, because APFS, ext4 and NTFS can each be either.
+- Not done yet, and moved to later phases:
+  - On Windows, file identities currently cost one file open per entry. Reading them in bulk from the directory listing (`FileIdBothDirectoryInformation`) belongs to Phase 9 (hardening and benchmarks). The Windows code hasn't run yet; CI will be the first to run it.
+  - The trash wrapper isn't tested automatically, because that would fill the real Trash. It'll be exercised end to end in Phase 4.
+
 ### Phase 3: Reconciler (≈2.5 weeks, the core of the project)
 1. State and change classification per side.
 2. Move detection (inode / fileid) and type changes.

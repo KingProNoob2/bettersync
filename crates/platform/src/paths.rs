@@ -36,7 +36,7 @@ pub enum AppDirsError {
     #[error("could not determine the user's home directory")]
     NoHome,
     /// Creating a directory failed.
-    #[error("could not create {path}: {source}")]
+    #[error("could not create {path}")]
     Create {
         /// The directory that could not be created.
         path: PathBuf,

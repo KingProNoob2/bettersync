@@ -13,11 +13,13 @@ anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
 engine.workspace = true
+futures.workspace = true
 nc-api.workspace = true
 open.workspace = true
 platform.workspace = true
 rpassword.workspace = true
 sha1.workspace = true
+sync-path.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

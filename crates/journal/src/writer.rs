@@ -1,0 +1,230 @@
+//! The writer thread: applies batches of ops, grouping whatever is queued
+//! into one transaction.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::mpsc;
+use std::task::{Context, Poll};
+use std::thread::JoinHandle;
+
+use futures::channel::oneshot;
+use rusqlite::{Connection, Transaction, params};
+
+use crate::{Error, Op, Result, to_sql_u64};
+
+/// Most batches merged into one transaction.
+const MAX_GROUP: usize = 256;
+
+struct Request {
+    ops: Vec<Op>,
+    reply: oneshot::Sender<Result<()>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Writer {
+    tx: Option<mpsc::Sender<Request>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    pub(crate) fn start(conn: Connection) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("journal-writer".into())
+            .spawn(move || run(conn, rx))
+            .expect("spawning the journal writer thread");
+        Self {
+            tx: Some(tx),
+            thread: Some(thread),
+        }
+    }
+
+    pub(crate) fn submit(&self, ops: Vec<Op>) -> WriteTicket {
+        let (reply, rx) = oneshot::channel();
+        if let Some(tx) = &self.tx {
+            // If the thread is gone, `reply` is dropped and the ticket
+            // resolves to WriterGone.
+            let _ = tx.send(Request { ops, reply });
+        }
+        WriteTicket { rx }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // Closing the channel lets the thread finish what's queued and exit.
+        drop(self.tx.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Resolves when a batch has been committed (or failed).
+#[derive(Debug)]
+#[must_use = "the write may fail; check the result"]
+pub struct WriteTicket {
+    rx: oneshot::Receiver<Result<()>>,
+}
+
+impl WriteTicket {
+    /// Block until the batch is committed.
+    pub fn wait(self) -> Result<()> {
+        futures::executor::block_on(self)
+    }
+}
+
+impl Future for WriteTicket {
+    type Output = Result<()>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.rx)
+            .poll(cx)
+            .map(|r| r.unwrap_or(Err(Error::WriterGone)))
+    }
+}
+
+fn run(mut conn: Connection, rx: mpsc::Receiver<Request>) {
+    while let Ok(first) = rx.recv() {
+        let mut group = vec![first];
+        while group.len() < MAX_GROUP {
+            match rx.try_recv() {
+                Ok(r) => group.push(r),
+                Err(_) => break,
+            }
+        }
+        commit_group(&mut conn, group);
+    }
+}
+
+fn commit_group(conn: &mut Connection, group: Vec<Request>) {
+    if group.len() > 1 {
+        let together = transaction(conn, |tx| {
+            group.iter().try_for_each(|req| apply(tx, &req.ops))
+        });
+        if together.is_ok() {
+            for req in group {
+                let _ = req.reply.send(Ok(()));
+            }
+            return;
+        }
+        // Something failed. Give every batch its own transaction, so the
+        // others still commit and only the bad one reports its error.
+    }
+    for req in group {
+        let result = transaction(conn, |tx| apply(tx, &req.ops));
+        let _ = req.reply.send(result);
+    }
+}
+
+fn transaction(
+    conn: &mut Connection,
+    f: impl FnOnce(&Transaction<'_>) -> Result<()>,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    f(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn apply(tx: &Transaction<'_>, ops: &[Op]) -> Result<()> {
+    for op in ops {
+        match op {
+            Op::Put(item) => {
+                let l = item.local.as_ref();
+                let r = item.remote.as_ref();
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO items (path, kind, device, inode, local_mtime_ns, local_size,
+                        file_id, etag, remote_mtime, remote_size, permissions, checksum)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )?
+                .execute(params![
+                    item.path.as_str(),
+                    match item.kind {
+                        crate::Kind::File => 0,
+                        crate::Kind::Dir => 1,
+                    },
+                    l.map(|l| to_sql_u64(l.device)),
+                    l.map(|l| to_sql_u64(l.inode)),
+                    l.map(|l| l.mtime_ns),
+                    l.map(|l| to_sql_u64(l.size)),
+                    r.map(|r| r.file_id.as_str()),
+                    r.map(|r| r.etag.as_str()),
+                    r.map(|r| r.mtime),
+                    r.map(|r| to_sql_u64(r.size)),
+                    r.map(|r| r.permissions.as_str()),
+                    item.checksum.as_deref(),
+                ])?;
+            }
+            Op::Remove(path) => {
+                tx.prepare_cached("DELETE FROM items WHERE path = ?1")?
+                    .execute([path.as_str()])?;
+            }
+            Op::RemoveTree(path) => {
+                if path.is_root() {
+                    tx.prepare_cached("DELETE FROM items")?.execute([])?;
+                } else {
+                    tx.prepare_cached(
+                        "DELETE FROM items WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+                    )?
+                    .execute([path.as_str()])?;
+                }
+            }
+            Op::MoveTree { from, to } => {
+                if from.is_root() || to.is_root() || from.is_ancestor_of(to) {
+                    return Err(Error::InvalidOp(format!("can't move {from} to {to}")));
+                }
+                let taken: i64 = tx
+                    .prepare_cached(
+                        "SELECT count(*) FROM items WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+                    )?
+                    .query_row([to.as_str()], |r| r.get(0))?;
+                if taken > 0 {
+                    return Err(Error::InvalidOp(format!(
+                        "can't move {from} to {to}: destination exists"
+                    )));
+                }
+                // substr/length count characters, consistently.
+                tx.prepare_cached(
+                    "UPDATE items SET path = ?2 || substr(path, length(?1) + 1)
+                     WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+                )?
+                .execute([from.as_str(), to.as_str()])?;
+                tx.prepare_cached(
+                    "UPDATE uploads SET path = ?2 || substr(path, length(?1) + 1)
+                     WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+                )?
+                .execute([from.as_str(), to.as_str()])?;
+            }
+            Op::SetMeta { key, value } => match value {
+                Some(v) => {
+                    tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?
+                        .execute([key, v])?;
+                }
+                None => {
+                    tx.prepare_cached("DELETE FROM meta WHERE key = ?1")?
+                        .execute([key])?;
+                }
+            },
+            Op::PutUpload(u) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO uploads (path, upload_id, total_len, chunk_size, local_mtime_ns, checksum, started_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?
+                .execute(params![
+                    u.path.as_str(),
+                    u.upload_id,
+                    to_sql_u64(u.total_len),
+                    to_sql_u64(u.chunk_size),
+                    u.local_mtime_ns,
+                    u.checksum.as_deref(),
+                    u.started_at,
+                ])?;
+            }
+            Op::RemoveUpload(path) => {
+                tx.prepare_cached("DELETE FROM uploads WHERE path = ?1")?
+                    .execute([path.as_str()])?;
+            }
+        }
+    }
+    Ok(())
+}

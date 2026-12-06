@@ -45,7 +45,9 @@ pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> an
             Ok(())
         }
         Command::Watch => watch(&client(ctx).await?, out).await,
-        Command::Accounts | Command::Paths | Command::Version => unreachable!("handled in main"),
+        Command::Accounts | Command::Paths | Command::Version | Command::Scan { .. } => {
+            unreachable!("handled in main")
+        }
     }
 }
 

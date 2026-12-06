@@ -14,8 +14,9 @@ Because the UI depends only on `EngineHandle`, the engine can later move into a 
 
 ```
 apps/desktop ──┐
-               ├──► engine ──► journal
-apps/cli ──────┘      │   └──► nc-api
+               ├──► engine ──► journal ──► sync-path
+apps/cli ──────┘      │   ├──► nc-api
+                      │   └──► sync-path
                       └──► platform
 testkit ──► (implements engine's traits; dev-dependency only)
 ```
@@ -23,6 +24,7 @@ testkit ──► (implements engine's traits; dev-dependency only)
 | Crate | Responsibility | Must not |
 |---|---|---|
 | `nc-api` | Speak the Nextcloud protocol: Login Flow v2, OCS, WebDAV, chunked and bulk upload, notify_push | Know about sync, journals or local files |
+| `sync-path` | The `SyncPath` type: relative, validated, NFC paths shared by every layer | Touch the file system |
 | `journal` | SQLite schema, migrations, typed queries for one sync folder | Do network I/O or make sync decisions |
 | `engine` | Discovery, reconciler, executor, watchers, scheduler, `EngineHandle` | Depend on GPUI or any UI |
 | `platform` | OS specifics behind small APIs: directories, logging, keychain, trash, FS probes, power and network events | Contain sync logic |
@@ -40,6 +42,30 @@ RemoteWatcher ┼─► Scheduler ─► Discovery ─► Reconciler ─► Exec
 - **The reconciler is pure.** `(base, local, remote) -> Plan`, with no I/O, no clock and no randomness. That's what allows exhaustive table tests and property-based tests.
 - **The executor is the only code that changes files or the server.** Each completed op updates the journal in its own transaction, so a crash never loses progress.
 - **Filesystem and server access go through traits**, implemented for real in `engine` and `nc-api`, and as fakes in `testkit`.
+
+## Paths (`sync-path`)
+
+- **`SyncPath`** is how the engine names an item: relative to the sync root, `/`-separated, no leading or trailing slash, `""` for the root. Every segment is checked (no empty, `.`/`..` or control characters) and normalized to NFC, the form the server and macOS use.
+- **Ordering is byte order**, which is what SQLite's `BINARY` collation uses. A sorted list of paths and a journal range query therefore agree, and a subtree is the range `[dir/, dir0)`, since `0` is the byte after `/`.
+- **Local names that aren't NFC** (common on Linux, where file systems don't normalize) are kept beside the `SyncPath` (`LocalEntry::local_rel`), so the file can be found again under its real name.
+- `portable_name_problem` reports names Windows can't store (reserved characters and names, a trailing dot or space). The reconciler will use it for downloads to Windows.
+
+## Journal
+
+One SQLite database per sync folder, in the data directory (`journal` crate).
+
+- **Schema** is versioned with `PRAGMA user_version`. Migrations run in order when a journal is opened. A journal from a newer BetterSync is refused rather than misread. Tables: `items` (path, kind, the local state, the remote state and the checksum from when both sides last agreed), `uploads` (chunked uploads to resume) and `meta`. Conflicts, errors and activity get their own tables in later migrations, when the phases that need them arrive.
+- **One writer thread.** All writes go through `Journal::write(ops)`, which queues a batch and returns a ticket that can be awaited or waited for. The thread commits queued batches together in one transaction, and if that fails it replays them one by one, so a bad batch never takes good ones down with it. Reads use their own connection (WAL mode) and never wait for the writer.
+- `items` is a `WITHOUT ROWID` table keyed by path, with partial indexes on `(device, inode)` and `file_id` for move detection. 64-bit unsigned values (inodes, sizes) are stored as their `i64` bit pattern.
+- Measured on an M-series Mac: 100k items written in one batch in about 0.3 s and read back in about 40 ms.
+
+## Local layer
+
+- **Scanner** (`engine::local::scan`): walks a sync folder, or one directory in it, on a pool of threads (one task per directory, `rayon::scope`). It records path, kind, size, mtime (ns), and device and inode. It never follows symlinks. Symlinks, special files, invalid names, names that clash after NFC normalization, and unreadable directories become `Problem`s, not entries. An unreadable directory's contents are *unknown*, never "deleted". A missing or unreadable start directory is an error, never an empty snapshot. Entries come back sorted by path. 100k files in 1,000 folders take about 0.1 s on an M-series Mac.
+- **Ignore rules** (`engine::ignore`): the official client's `sync-exclude.lst` format (`]` deletable, trailing `/` for directories only, `/` in a pattern to match the path, otherwise the name at any depth). They're compiled once into two `globset`s, one for names and one for paths. Built-in defaults cover OS metadata, office and editor temp files, partial downloads, and the state files of sync clients, including the official client's journal. Matching ignores case on macOS and Windows. The scanner checks the raw name before building a `SyncPath` and doesn't enter ignored directories.
+- **Hasher** (`engine::hash`): SHA-1 on a small thread pool, returning a future. Size, mtime and inode are compared before and after, and a file that changed while it was read is reported as `Changed`, not given a checksum. The result is the `SHA1:<hex>` form that Nextcloud stores.
+- **Platform** (`platform::fs`): `file_identity` (inode on Unix; the volume serial and file index on Windows, through `file-id`), `is_case_sensitive(dir)` (creates and looks up a probe file named `.~bsync-case-probe-…`, which the built-in rules ignore) and `move_to_trash` (`NSFileManager` on macOS, so there's no Finder automation prompt; the Recycle Bin on Windows; the freedesktop trash on Linux).
+- `bsync scan <dir> [--list] [--hash] [--exclude FILE]` runs all of this on a folder and prints counts, problems and timings.
 
 ## nc-api (protocol client)
 

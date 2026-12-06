@@ -11,10 +11,12 @@ repository = "https://github.com/OWNER/bettersync" # TODO(Q4): set once hosting 
 publish = false
 
 [workspace.dependencies]
-# Internal crates (journal and testkit get entries once something depends on them)
+# Internal crates (testkit gets an entry once something depends on it)
 engine = { path = "crates/engine" }
+journal = { path = "crates/journal" }
 nc-api = { path = "crates/nc-api" }
 platform = { path = "crates/platform" }
+sync-path = { path = "crates/sync-path" }
 
 # External crates (add here first, then `dep.workspace = true` in the crate)
 anyhow = "1"
@@ -23,7 +25,10 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 directories = "6"
 fastrand = "2"
+# Windows file ids for move detection (std's file_index is unstable).
+file-id = "0.2"
 futures = "0.3"
+globset = "0.4"
 # GPUI is pre-1.0 and makes breaking changes between minor releases: pin exactly
 # and upgrade deliberately.
 gpui = "=0.2.2"
@@ -35,12 +40,14 @@ keyring = "4"
 open = "5"
 percent-encoding = "2"
 quick-xml = { version = "0.41", features = ["async-tokio"] }
+rayon = "1"
 # TLS: rustls with the aws-lc-rs provider (post-quantum key exchange,
 # X25519MLKEM768; rustls deprecated ring for lacking it) and the OS trust
 # store via rustls-platform-verifier. nc-api builds the rustls config itself
 # and hands it to reqwest and to the WebSocket client.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "stream", "json", "query", "system-proxy"] }
 rpassword = "7"
+rusqlite = { version = "0.43", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
@@ -55,12 +62,16 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "1"
+# Moving deleted files to the OS trash. Only the backends are needed, not the
+# trash-listing timestamps (jiff).
+trash = { version = "5", default-features = false, features = ["freedesktop", "coinit_apartmentthreaded"] }
 # ksni: D-Bus StatusNotifierItem tray on Linux, so no GTK main loop is needed
 # next to GPUI. The feature does nothing on macOS and Windows.
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 wiremock = "0.6"

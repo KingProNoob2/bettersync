@@ -1,0 +1,16 @@
+[package]
+name = "sync-path"
+description = "SyncPath: the normalized, validated relative path used by the journal and the engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+unicode-normalization.workspace = true
+
+[lints]
+workspace = true

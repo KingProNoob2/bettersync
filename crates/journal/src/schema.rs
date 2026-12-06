@@ -1,0 +1,90 @@
+//! Connection setup and schema migrations.
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::Connection;
+
+use crate::{Error, Result};
+
+/// Migration scripts, in order. Script `i` takes the schema from version
+/// `i` to `i + 1`. Never edit a script that has shipped; add a new one.
+///
+/// Tables for conflicts, per-path errors and the activity log arrive with
+/// the phases that use them (4 and 7), as new migrations.
+const MIGRATIONS: &[&str] = &[
+    // 1: the base, unfinished uploads, and key/value metadata.
+    "CREATE TABLE items (
+        path           TEXT PRIMARY KEY NOT NULL,  -- SyncPath: NFC, '/'-separated, relative
+        kind           INTEGER NOT NULL,           -- 0 file, 1 directory
+        device         INTEGER,                    -- local identity (all four set, or none)
+        inode          INTEGER,
+        local_mtime_ns INTEGER,
+        local_size     INTEGER,
+        file_id        TEXT,                       -- remote identity (all five set, or none)
+        etag           TEXT,
+        remote_mtime   INTEGER,
+        remote_size    INTEGER,
+        permissions    TEXT,
+        checksum       TEXT                        -- 'SHA1:…', the content both sides agreed on
+    ) WITHOUT ROWID;
+    CREATE INDEX items_inode ON items(device, inode) WHERE inode IS NOT NULL;
+    CREATE INDEX items_file_id ON items(file_id) WHERE file_id IS NOT NULL;
+
+    CREATE TABLE uploads (
+        path           TEXT PRIMARY KEY NOT NULL,
+        upload_id      TEXT NOT NULL,
+        total_len      INTEGER NOT NULL,
+        chunk_size     INTEGER NOT NULL,
+        local_mtime_ns INTEGER NOT NULL,
+        checksum       TEXT,
+        started_at     INTEGER NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE TABLE meta (
+        key   TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+    ) WITHOUT ROWID;",
+];
+
+/// The schema version this build writes.
+pub(crate) fn current_version() -> u32 {
+    u32::try_from(MIGRATIONS.len()).expect("fewer than 2^32 migrations")
+}
+
+pub(crate) fn connect(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(10))?;
+    // WAL: readers don't block the writer. synchronous=NORMAL is durable
+    // across app crashes; after a power cut the last commits may be lost,
+    // which the engine survives (it re-detects "both sides already equal").
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(conn)
+}
+
+pub(crate) fn user_version(conn: &Connection) -> Result<u32> {
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(u32::try_from(v).unwrap_or(u32::MAX))
+}
+
+pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
+    let found = user_version(conn)?;
+    let supported = current_version();
+    if found > supported {
+        return Err(Error::TooNew { found, supported });
+    }
+    for (i, script) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(script)?;
+        tx.pragma_update(
+            None,
+            "user_version",
+            i64::try_from(i + 1).unwrap_or(i64::MAX),
+        )?;
+        tx.commit()?;
+        tracing::info!(version = i + 1, "journal migrated");
+    }
+    Ok(())
+}

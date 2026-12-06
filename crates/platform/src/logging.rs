@@ -56,7 +56,7 @@ pub struct LogGuard {
 #[derive(Debug, thiserror::Error)]
 pub enum LoggingError {
     /// The log directory could not be created.
-    #[error("could not create log directory {path}: {source}")]
+    #[error("could not create log directory {path}")]
     CreateDir {
         /// The directory.
         path: PathBuf,
@@ -67,7 +67,7 @@ pub enum LoggingError {
     #[error("could not open log file: {0}")]
     Appender(#[from] tracing_appender::rolling::InitError),
     /// A filter string was invalid.
-    #[error("invalid log filter {filter:?}: {source}")]
+    #[error("invalid log filter {filter:?}")]
     Filter {
         /// The offending filter.
         filter: String,

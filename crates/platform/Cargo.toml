@@ -1,6 +1,6 @@
 [package]
 name = "platform"
-description = "OS-specific helpers: app directories, logging, the keychain, and later trash and filesystem quirks."
+description = "OS-specific helpers: app directories, logging, the keychain, the trash and filesystem probes."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,8 +14,12 @@ keyring.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+trash.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+file-id.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

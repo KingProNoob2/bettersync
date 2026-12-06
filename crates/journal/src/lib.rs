@@ -1,6 +1,452 @@
 //! Per-folder SQLite sync journal.
 //!
-//! The journal stores the *base*: the last state both the local folder and the
-//! server agreed on. It lives outside the sync root. See `docs/PLAN.md` §2.
+//! The journal stores the *base*: the last state the local folder and the
+//! server agreed on, one row per item. It lives outside the sync root (see
+//! `docs/PLAN.md` §2), so it never syncs and sync can never corrupt it.
 //!
-//! Implemented in Phase 2.
+//! - **Reads** go through a connection guarded by a mutex. WAL mode lets them
+//!   run while the writer commits.
+//! - **Writes** go to a dedicated writer thread as batches of [`Op`]s. The
+//!   thread takes every batch that is waiting and commits them in one
+//!   transaction, which is what makes 100k small updates cheap. If that
+//!   combined transaction fails, each batch is retried on its own, so one bad
+//!   batch can't fail the others. A batch is atomic: all of its ops apply, or
+//!   none.
+//! - **Migrations** are numbered SQL scripts tracked in `PRAGMA
+//!   user_version`. A journal written by a newer BetterSync is refused rather
+//!   than misread.
+
+mod schema;
+mod writer;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use sync_path::SyncPath;
+
+pub use writer::WriteTicket;
+
+/// Errors from the journal.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// SQLite reported an error.
+    #[error("journal database: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// The journal was written by a newer version of BetterSync.
+    #[error(
+        "journal schema version {found} is newer than this BetterSync supports ({supported}); update BetterSync"
+    )]
+    TooNew {
+        /// The version in the file.
+        found: u32,
+        /// The newest version this build knows.
+        supported: u32,
+    },
+    /// The writer thread has stopped (the journal is closing, or it panicked).
+    #[error("the journal writer has stopped")]
+    WriterGone,
+    /// A row holds something that isn't a valid item.
+    #[error("corrupt journal row for {path:?}: {reason}")]
+    Corrupt {
+        /// The row's path.
+        path: String,
+        /// What is wrong.
+        reason: String,
+    },
+    /// Creating the journal's directory failed.
+    #[error("creating {path}")]
+    Io {
+        /// The directory.
+        path: PathBuf,
+        /// The I/O error.
+        source: std::io::Error,
+    },
+    /// A write that can't be applied (for example a move onto an existing path).
+    #[error("invalid journal operation: {0}")]
+    InvalidOp(String),
+}
+
+/// Result alias for this crate.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// File or directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Dir,
+}
+
+/// What the local side looked like when both sides last agreed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalState {
+    /// Device (volume) id on Unix; volume serial number on Windows.
+    pub device: u64,
+    /// Inode on Unix; file index on Windows. Used for local move detection.
+    pub inode: u64,
+    /// Modification time, nanoseconds since the Unix epoch.
+    pub mtime_ns: i64,
+    /// Size in bytes (0 for directories).
+    pub size: u64,
+}
+
+/// What the server side looked like when both sides last agreed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteState {
+    /// `oc:fileid`, stable across renames. Used for remote move detection.
+    pub file_id: String,
+    /// ETag without quotes.
+    pub etag: String,
+    /// Modification time, Unix seconds.
+    pub mtime: i64,
+    /// Size in bytes.
+    pub size: u64,
+    /// `oc:permissions`.
+    pub permissions: String,
+}
+
+/// One row of the base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// Path relative to the sync root.
+    pub path: SyncPath,
+    /// File or directory.
+    pub kind: Kind,
+    /// Local identity and metadata, if known.
+    pub local: Option<LocalState>,
+    /// Remote identity and metadata, if known.
+    pub remote: Option<RemoteState>,
+    /// Checksum of the content both sides agreed on, like `SHA1:2fd4…`.
+    pub checksum: Option<String>,
+}
+
+/// An unfinished chunked upload, kept so it can resume after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upload {
+    /// The local file being uploaded.
+    pub path: SyncPath,
+    /// The server's upload session id.
+    pub upload_id: String,
+    /// Total size in bytes.
+    pub total_len: u64,
+    /// Chunk size the session was started with.
+    pub chunk_size: u64,
+    /// Local mtime when the upload started; a different mtime means the
+    /// file changed and the session must be thrown away.
+    pub local_mtime_ns: i64,
+    /// Checksum of the file being uploaded.
+    pub checksum: Option<String>,
+    /// When the session started, Unix seconds.
+    pub started_at: i64,
+}
+
+/// One change to the journal. A batch of ops is applied atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    /// Insert or replace an item.
+    Put(Item),
+    /// Remove one item (not its children).
+    Remove(SyncPath),
+    /// Remove an item and everything below it.
+    RemoveTree(SyncPath),
+    /// Move an item and everything below it. Fails if anything exists at
+    /// the destination.
+    MoveTree {
+        /// The old path.
+        from: SyncPath,
+        /// The new path.
+        to: SyncPath,
+    },
+    /// Set (`Some`) or clear (`None`) a value in the `meta` table.
+    SetMeta {
+        /// The key.
+        key: String,
+        /// The value.
+        value: Option<String>,
+    },
+    /// Record or update an unfinished upload.
+    PutUpload(Upload),
+    /// Forget an upload (finished or abandoned).
+    RemoveUpload(SyncPath),
+}
+
+/// An open journal.
+#[derive(Debug)]
+pub struct Journal {
+    path: PathBuf,
+    reader: Mutex<Connection>,
+    writer: writer::Writer,
+}
+
+impl Journal {
+    /// Open or create the journal at `path`, migrating it to the current schema.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|source| Error::Io {
+                path: dir.to_owned(),
+                source,
+            })?;
+        }
+        let mut conn = schema::connect(path)?;
+        schema::migrate(&mut conn)?;
+        let writer = writer::Writer::start(schema::connect(path)?);
+        Ok(Self {
+            path: path.to_owned(),
+            reader: Mutex::new(conn),
+            writer,
+        })
+    }
+
+    /// The database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        // A panic while holding the lock leaves the connection usable;
+        // SQLite rolls back any open statement.
+        self.reader.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue a batch of ops. The returned ticket resolves once the batch is
+    /// committed; await it, or call [`WriteTicket::wait`] from sync code.
+    pub fn write(&self, ops: Vec<Op>) -> WriteTicket {
+        self.writer.submit(ops)
+    }
+
+    /// Queue a batch and block until it is committed.
+    pub fn write_blocking(&self, ops: Vec<Op>) -> Result<()> {
+        self.write(ops).wait()
+    }
+
+    /// The item at `path`.
+    pub fn get(&self, path: &SyncPath) -> Result<Option<Item>> {
+        self.conn()
+            .prepare_cached(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE path = ?1"))?
+            .query_row([path.as_str()], read_item)
+            .optional()?
+            .transpose()
+    }
+
+    /// Direct children of `dir`, in path order.
+    pub fn children(&self, dir: &SyncPath) -> Result<Vec<Item>> {
+        let (lo, hi) = subtree_range(dir);
+        let prefix_chars = if dir.is_root() {
+            0
+        } else {
+            dir.as_str().chars().count() as i64 + 1
+        };
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items
+             WHERE path >= ?1 AND (?2 IS NULL OR path < ?2) AND path != ''
+               AND instr(substr(path, ?3 + 1), '/') = 0
+             ORDER BY path"
+        ))?;
+        let rows = stmt.query_map(params![lo, hi, prefix_chars], read_item)?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// Everything strictly below `dir`, in path order.
+    pub fn descendants(&self, dir: &SyncPath) -> Result<Vec<Item>> {
+        let (lo, hi) = subtree_range(dir);
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items
+             WHERE path >= ?1 AND (?2 IS NULL OR path < ?2) AND path != ''
+             ORDER BY path"
+        ))?;
+        let rows = stmt.query_map(params![lo, hi], read_item)?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// Every item, in path order.
+    pub fn all(&self) -> Result<Vec<Item>> {
+        self.descendants(&SyncPath::root())
+    }
+
+    /// Number of items.
+    pub fn count(&self) -> Result<u64> {
+        let n: i64 = self
+            .conn()
+            .query_row("SELECT count(*) FROM items", [], |r| r.get(0))?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// Items with this local identity (normally at most one).
+    pub fn by_inode(&self, device: u64, inode: u64) -> Result<Vec<Item>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items WHERE device = ?1 AND inode = ?2 ORDER BY path"
+        ))?;
+        let rows = stmt.query_map(params![to_sql_u64(device), to_sql_u64(inode)], read_item)?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// Items with this server file id (normally at most one).
+    pub fn by_file_id(&self, file_id: &str) -> Result<Vec<Item>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items WHERE file_id = ?1 ORDER BY path"
+        ))?;
+        let rows = stmt.query_map([file_id], read_item)?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// A value from the `meta` table.
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+            .query_row([key], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The unfinished upload of `path`, if any.
+    pub fn upload(&self, path: &SyncPath) -> Result<Option<Upload>> {
+        self.conn()
+            .prepare_cached(&format!(
+                "SELECT {UPLOAD_COLUMNS} FROM uploads WHERE path = ?1"
+            ))?
+            .query_row([path.as_str()], read_upload)
+            .optional()?
+            .transpose()
+    }
+
+    /// All unfinished uploads.
+    pub fn uploads(&self) -> Result<Vec<Upload>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {UPLOAD_COLUMNS} FROM uploads ORDER BY path"
+        ))?;
+        let rows = stmt.query_map([], read_upload)?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// The schema version of the open journal.
+    pub fn schema_version(&self) -> Result<u32> {
+        schema::user_version(&self.conn())
+    }
+}
+
+/// `[lo, hi)` bounds of the paths strictly below `dir` in BINARY order:
+/// `dir/` up to `dir0` (`'0'` is the byte after `'/'`). `hi` is `None` for
+/// the root (everything).
+fn subtree_range(dir: &SyncPath) -> (String, Option<String>) {
+    if dir.is_root() {
+        (String::new(), None)
+    } else {
+        (
+            format!("{}/", dir.as_str()),
+            Some(format!("{}0", dir.as_str())),
+        )
+    }
+}
+
+const ITEM_COLUMNS: &str = "path, kind, device, inode, local_mtime_ns, local_size, \
+     file_id, etag, remote_mtime, remote_size, permissions, checksum";
+
+const UPLOAD_COLUMNS: &str =
+    "path, upload_id, total_len, chunk_size, local_mtime_ns, checksum, started_at";
+
+/// SQLite integers are signed; store the bit pattern of a u64.
+pub(crate) fn to_sql_u64(v: u64) -> i64 {
+    i64::from_ne_bytes(v.to_ne_bytes())
+}
+
+fn from_sql_u64(v: i64) -> u64 {
+    u64::from_ne_bytes(v.to_ne_bytes())
+}
+
+fn corrupt(path: &str, reason: impl Into<String>) -> Error {
+    Error::Corrupt {
+        path: path.to_owned(),
+        reason: reason.into(),
+    }
+}
+
+/// Row → item. The outer `Result` is SQLite's; the inner one is ours.
+fn read_item(r: &Row<'_>) -> rusqlite::Result<Result<Item>> {
+    let path: String = r.get(0)?;
+    let kind: i64 = r.get(1)?;
+    let device: Option<i64> = r.get(2)?;
+    let inode: Option<i64> = r.get(3)?;
+    let local_mtime_ns: Option<i64> = r.get(4)?;
+    let local_size: Option<i64> = r.get(5)?;
+    let file_id: Option<String> = r.get(6)?;
+    let etag: Option<String> = r.get(7)?;
+    let remote_mtime: Option<i64> = r.get(8)?;
+    let remote_size: Option<i64> = r.get(9)?;
+    let permissions: Option<String> = r.get(10)?;
+    let checksum: Option<String> = r.get(11)?;
+
+    let build = || -> Result<Item> {
+        let sync_path = SyncPath::new(&path).map_err(|e| corrupt(&path, e.to_string()))?;
+        if sync_path.as_str() != path {
+            return Err(corrupt(&path, "path is not normalized"));
+        }
+        let kind = match kind {
+            0 => Kind::File,
+            1 => Kind::Dir,
+            k => return Err(corrupt(&path, format!("unknown kind {k}"))),
+        };
+        let local = match (device, inode, local_mtime_ns, local_size) {
+            (Some(d), Some(i), Some(m), Some(s)) => Some(LocalState {
+                device: from_sql_u64(d),
+                inode: from_sql_u64(i),
+                mtime_ns: m,
+                size: from_sql_u64(s),
+            }),
+            (None, None, None, None) => None,
+            _ => return Err(corrupt(&path, "partial local state")),
+        };
+        let remote = match (file_id, etag, remote_mtime, remote_size, permissions) {
+            (Some(file_id), Some(etag), Some(mtime), Some(size), Some(permissions)) => {
+                Some(RemoteState {
+                    file_id,
+                    etag,
+                    mtime,
+                    size: from_sql_u64(size),
+                    permissions,
+                })
+            }
+            (None, None, None, None, None) => None,
+            _ => return Err(corrupt(&path, "partial remote state")),
+        };
+        Ok(Item {
+            path: sync_path,
+            kind,
+            local,
+            remote,
+            checksum,
+        })
+    };
+    Ok(build())
+}
+
+fn read_upload(r: &Row<'_>) -> rusqlite::Result<Result<Upload>> {
+    let path: String = r.get(0)?;
+    let upload_id: String = r.get(1)?;
+    let total_len: i64 = r.get(2)?;
+    let chunk_size: i64 = r.get(3)?;
+    let local_mtime_ns: i64 = r.get(4)?;
+    let checksum: Option<String> = r.get(5)?;
+    let started_at: i64 = r.get(6)?;
+    Ok(SyncPath::new(&path)
+        .map_err(|e| corrupt(&path, e.to_string()))
+        .map(|path| Upload {
+            path,
+            upload_id,
+            total_len: from_sql_u64(total_len),
+            chunk_size: from_sql_u64(chunk_size),
+            local_mtime_ns,
+            checksum,
+            started_at,
+        }))
+}
+
+#[cfg(test)]
+mod tests;

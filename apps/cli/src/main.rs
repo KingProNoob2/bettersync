@@ -4,6 +4,7 @@
 
 mod commands;
 mod format;
+mod scan;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -111,6 +112,24 @@ enum Command {
     },
     /// Print notify_push events as they arrive (Ctrl-C to stop).
     Watch,
+    /// Scan a local folder like the sync engine does: count files, show
+    /// what the ignore rules skip and what can't be synced, and time it.
+    Scan {
+        /// The folder.
+        dir: PathBuf,
+        /// Extra ignore patterns, one per line (sync-exclude.lst format).
+        #[arg(long, value_name = "FILE")]
+        exclude: Option<PathBuf>,
+        /// List every file and folder.
+        #[arg(short, long)]
+        list: bool,
+        /// Also compute every file's SHA-1 checksum.
+        #[arg(long)]
+        hash: bool,
+        /// Scanner threads (default: the number of cores, 2 to 16).
+        #[arg(long)]
+        threads: Option<usize>,
+    },
     /// Show where BetterSync keeps its config, data, logs and cache.
     Paths,
     /// Show version and build information.
@@ -181,6 +200,22 @@ fn run_command(ctx: &Ctx, command: Command) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Accounts => commands::accounts(ctx, &mut out),
+        Command::Scan {
+            dir,
+            exclude,
+            list,
+            hash,
+            threads,
+        } => scan::run(
+            &scan::ScanArgs {
+                dir: &dir,
+                exclude: exclude.as_deref(),
+                list,
+                hash,
+                threads,
+            },
+            &mut out,
+        ),
         command => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
