@@ -1,0 +1,410 @@
+# BetterSync — Implementation Plan
+
+A fast, reliable, cross-platform desktop sync client for Nextcloud.
+Rust sync engine + native Rust UI with GPUI. License: GPL-3.0-or-later.
+
+---
+
+## 0. Decisions so far
+
+| Topic | Decision |
+|---|---|
+| Language / UI | Rust everywhere: sync engine plus a [GPUI](https://crates.io/crates/gpui) interface (`gpui` pinned exactly, `gpui-component` for widgets), `tray-icon` for the tray. Switched from Tauri + Svelte on 2026-12-06: one language, no webview, and the UI calls the engine directly |
+| License | GPL-3.0-or-later (porting logic from the official client is allowed, with attribution) |
+| Sync mode (v1) | Classic full two-way sync. Virtual files come later, on top of the same engine |
+| Platform order | macOS first. Windows and Linux are built and tested in CI from day one and polished later |
+| v1 features | Two-way sync, **selective sync**, **adopting folders already synced by the official client** |
+| Accounts | v1 UI handles one account. The data model supports N accounts from day one (cheap now, expensive to add later) |
+| Conflicts | **Ask before syncing.** A conflicted file is paused and left untouched until the user decides |
+| Server support | Only Nextcloud server versions that are still maintained. Chunked upload v2 and bulk upload are assumed, with no legacy fallbacks |
+| Out of scope for v1 | E2EE, virtual files, Finder/Explorer badges and context menus, multi-account UI, Flatpak |
+
+### Design principles
+
+1. **Never lose data.** If in doubt, pause and ask. Deletions go to the OS trash. A partial or failed remote listing is never read as "deleted".
+2. **Do no work when nothing changed.** Use event-driven change detection on both sides, discovery pruned by ETag, stat-only local scans, and hash only when metadata changed.
+3. **Parallel by default.** Discovery, transfers and hashing run concurrently with bounded limits.
+4. **The reconciler is a pure function.** `(base, local, remote) -> plan` has no I/O, so it can be tested exhaustively, including with property-based tests.
+5. **Headless first.** Everything works from a CLI before any UI exists. The UI is a thin client of the engine.
+
+---
+
+## 1. Architecture
+
+```
+┌──────────────────────── BetterSync.app (one process) ────────────────────────┐
+│                                                                               │
+│  ┌────────────────────── apps/desktop (GPUI) ──────────────────────────┐      │
+│  │ windows (created on demand, removed when closed), tray (tray-icon), │      │
+│  │ notifications, autostart, single-instance                           │      │
+│  └─────┬───────────────────────────────────────────────────────────────┘      │
+│        │ EngineHandle (async API + broadcast event stream)                    │
+│  ┌─────▼──────────────── crates/engine ────────────────────────────────┐      │
+│  │ Supervisor ─ per sync folder: FolderRunner                          │      │
+│  │   LocalWatcher ─┐                                                   │      │
+│  │   RemoteWatcher ┼─► Scheduler ─► Discovery ─► Reconciler ─► Executor│      │
+│  │   (notify_push/ │      (debounce,   (local scan,   (pure)    (parallel│     │
+│  │    ETag poll)   ┘       coalesce)    remote walk)            transfers)│    │
+│  │                         Journal (SQLite, per folder)                │      │
+│  └─────┬───────────────────────────────────────────────────────────────┘      │
+│  ┌─────▼──────── crates/nc-api ────────┐  ┌──── crates/platform ─────┐        │
+│  │ Login Flow v2, OCS, WebDAV, chunked │  │ keychain, paths, trash,  │        │
+│  │ v2, bulk upload, notify_push client │  │ FS quirks, power events  │        │
+│  └─────────────────────────────────────┘  └──────────────────────────┘        │
+└───────────────────────────────────────────────────────────────────────────────┘
+          apps/cli (bsync) links the same engine, for development, tests and headless use
+```
+
+**One process, not a daemon plus UI.** The engine runs inside the app process behind an `EngineHandle` (a channel-based API). That keeps v1 free of IPC. Because the UI only talks to `EngineHandle`, the engine can move into a separate daemon later. That will be needed anyway when the macOS File Provider extension arrives.
+
+### Repository layout
+
+```
+bettersync/
+├── Cargo.toml                  # workspace
+├── crates/
+│   ├── nc-api/                 # Nextcloud protocol client (no sync logic)
+│   ├── journal/                # SQLite schema, migrations, typed queries
+│   ├── engine/                 # discovery, reconciler, executor, watchers, scheduler
+│   ├── platform/               # OS-specific helpers behind traits
+│   └── testkit/                # in-memory fake FS + fake server, scenario DSL
+├── apps/
+│   ├── cli/                    # `bsync` binary
+│   └── desktop/                # GPUI app (`bettersync` binary)
+├── docker/                     # Nextcloud + notify_push + Redis for integration tests
+├── docs/
+└── .github/workflows/
+```
+
+### Main crates
+
+| Purpose | Crate |
+|---|---|
+| Async runtime | `tokio` |
+| HTTP | `reqwest` (rustls, HTTP/2, connection pooling) |
+| WebDAV XML | `quick-xml` + `serde` |
+| WebSocket (notify_push) | `tokio-tungstenite` |
+| Database | `rusqlite` (bundled, WAL) on a dedicated writer thread |
+| File watching | `notify` to start. Direct FSEvents (`fsevent-sys`) later, for replay since the last event ID |
+| Secrets | `keyring` (Keychain, Credential Manager, Secret Service) |
+| Paths and config | `directories`, `toml`, `serde` |
+| Ignore rules | `globset` |
+| Unicode | `unicode-normalization` |
+| Hashing | `sha1`, `md-5`, `sha2` (whichever checksum types the server advertises) |
+| Trash | `trash` |
+| Logging | `tracing`, `tracing-subscriber`, `tracing-appender` |
+| Errors | `thiserror` in libraries, `anyhow` in binaries |
+| Tests | `proptest`, `insta`, `wiremock`, `tempfile` |
+| UI | `gpui` (pinned exactly: pre-1.0 with breaking changes), `gpui-component` (inputs, lists, trees, tables) |
+| Tray | `tray-icon` (AppKit on macOS, Win32 on Windows, D-Bus StatusNotifierItem on Linux, so no GTK) |
+| Desktop integration | Small crates per need: notifications, start at login, single instance (chosen in Phase 8) |
+| Packaging and updates | `cargo-packager` and its updater (DMG, MSI/NSIS, AppImage, deb, rpm) |
+
+---
+
+## 2. Data model
+
+### Config (`<config_dir>/BetterSync/config.toml`)
+
+```toml
+[[account]]
+id = "a1"                       # local UUID
+server = "https://cloud.example.com"
+user_id = "erik"                # DAV user id (may differ from login name)
+display_name = "Erik"
+# app password lives in the OS keychain under service "BetterSync", key = account id
+
+[[account.folder]]
+id = "f1"
+local_path = "/Users/erik/Nextcloud"
+remote_path = "/"
+paused = false
+excluded_remote = ["/Photos/Archive", "/Videos"]   # selective sync
+```
+
+### Journal (one SQLite DB per sync folder, in `<data_dir>/BetterSync/journals/<folder_id>.db`)
+
+Journals are kept **outside** the sync root, so they never get synced and can't be corrupted by sync.
+
+```sql
+-- The "base": last state both sides agreed on.
+CREATE TABLE items (
+  path          TEXT PRIMARY KEY,      -- NFC, '/'-separated, relative to sync root
+  kind          INTEGER NOT NULL,      -- 0 file, 1 dir
+  -- local identity
+  inode         INTEGER,               -- (dev, inode) on unix, file ID on Windows
+  local_mtime   INTEGER,               -- ns
+  local_size    INTEGER,
+  -- remote identity
+  file_id       TEXT,                  -- oc:fileid, stable across renames
+  etag          TEXT,
+  remote_mtime  INTEGER,
+  remote_size   INTEGER,
+  permissions   TEXT,                  -- oc:permissions (RGDNVWCK…)
+  checksum      TEXT                   -- "SHA1:abcd…", content both sides agreed on
+);
+CREATE INDEX items_inode   ON items(inode);
+CREATE INDEX items_file_id ON items(file_id);
+
+CREATE TABLE conflicts   (...);  -- paused items awaiting a user decision (see §7)
+CREATE TABLE uploads     (...);  -- in-progress chunked uploads, for resuming
+CREATE TABLE errors      (...);  -- per-path errors with retry count and backoff
+CREATE TABLE activity    (...);  -- recent operations, shown in the UI (capped)
+CREATE TABLE meta        (key TEXT PRIMARY KEY, value TEXT); -- schema version, root etag, fsevents id, …
+```
+
+---
+
+## 3. Sync algorithm
+
+### 3.1 Change detection
+
+**Local side**
+- **Startup:** a parallel stat-only walk (`jwalk`-style), compared with the journal on (inode, mtime, size). Files are hashed only when size or mtime changed and the content needs confirming.
+- **Running:** `notify` events, debounced (~1 s) and coalesced into a set of dirty paths. Rescan only those subtrees.
+- A file is uploaded only when it is **stable**: mtime and size unchanged for about 2 s, and on Windows it can be opened without a sharing violation.
+- **Later optimisation:** keep the FSEvents event ID so changes made while the app was off can be replayed on macOS without a full walk.
+
+**Remote side**
+- **Primary:** `notify_push` over WebSocket, if the server advertises it in capabilities. Authenticate with the app password and listen for `notify_file`.
+- **Fallback:** `PROPFIND Depth:0` on the sync root every 30 s and compare the ETag. Polling slows down when idle or on battery.
+- **Discovery:** start at the root. For each directory whose ETag differs from the journal, run `PROPFIND Depth:1` and recurse only into children whose ETags changed. Up to 8 directories are listed concurrently. Unchanged subtrees cost nothing.
+- **If any listing fails, that subtree is marked "unknown"** and the reconciler leaves it alone. It is never treated as deleted.
+
+### 3.2 Reconciliation (pure)
+
+Inputs: the base (journal), the local snapshot and the remote snapshot for the affected subtrees. Each side is compared with the base, which classifies each item as unchanged, new, modified, deleted, moved or type-changed.
+
+- **Move detection:** locally by inode, remotely by `oc:fileid`. A local move becomes a server `MOVE`, and a remote move becomes a local rename. Nothing is re-transferred.
+- **Content equality short-circuit:** if both sides changed but end up with the same size and checksum, no transfer is needed. Only the journal is updated. This is also how adoption works (§6).
+- **Server permissions** are respected. Local edits inside read-only shares are not uploaded. The file is reported, and the user chooses "revert to server version".
+- **Selective sync:** excluded remote paths are invisible to the reconciler.
+- **Ignore rules:** built-in defaults (`.DS_Store`, `Thumbs.db`, `~$*`, `*.part`, `.~lock.*`, the official client's `.sync_*.db*`, `.owncloudsync.log`, …) plus a user list in the same wildcard format as `sync-exclude.lst`.
+- **Output:** a plan, which is a list of ops (`Mkdir`, `Upload`, `Download`, `MoveLocal`, `MoveRemote`, `DeleteLocal`, `DeleteRemote`, `UpdateMetadata`, `Conflict`) plus dependencies between them. Parents are created before children. Moves come before deletes. A delete of a directory waits until everything inside it is resolved.
+
+### 3.3 Safety guards in the reconciler
+
+- **Mass-delete guard:** if a run would delete more than 25 % of the items (or more than 500) on either side, stop and ask in the UI.
+- **Lost-root guard:** if the local root or the remote root is missing or empty while the journal is not, stop. Common causes are an unmounted drive or a changed server path.
+- **Case clashes:** on case-insensitive filesystems (APFS default, NTFS), two remote names that differ only by case are flagged, and the second is not synced.
+- **Unicode:** paths are stored in NFC. Local names in NFD (common on macOS) are mapped and are not seen as new files.
+- **Invalid local names** (Windows reserved names and characters, trailing dots or spaces, overlong paths) are flagged and not synced. Long paths use `\\?\`.
+- **Symlinks** are not followed and not synced. They are reported once.
+
+### 3.4 Execution
+
+- **Op scheduler** walks the dependency graph with bounded concurrency. Defaults: 6 transfers, 4 metadata ops, and CPU-count hashing workers.
+- **Downloads:** `GET` into `<dir>/.~bsync-<id>.part`, verifying `OC-Checksum` if the server sends one. Before the atomic rename, re-check that the local target hasn't changed since discovery. If it has, abort the op and requeue it. After the rename, set mtime, fsync the directory and update the journal in one transaction.
+- **Uploads:**
+  - Files ≤ 1 MiB are batched through **bulk upload** (`POST /remote.php/dav/bulk`, multipart, with `X-File-Path`, `X-File-MD5` and `X-File-Mtime` per part).
+  - Medium files use a single `PUT` with `X-OC-Mtime` and `OC-Checksum`, and `If-Match: <etag>` when overwriting so a newer server version is never clobbered silently.
+  - Large files use **chunked upload v2**: `MKCOL /remote.php/dav/uploads/<user>/<id>` with `Destination`, chunk `PUT`s (default 10 MiB, adaptive up to 100 MiB based on throughput), then `MOVE .file` with `OC-Total-Length` and `X-OC-Mtime`. Progress is stored in the `uploads` table, so after a restart an upload resumes from the last confirmed chunk.
+  - The file is hashed while being read, and it is checked again after upload that it didn't change mid-transfer.
+- **Deletes:** local deletes go to the OS trash. Remote deletes go to the Nextcloud trashbin, which is server-side behaviour.
+- **Errors** are classified as transient (network, 5xx, 423 Locked, 429), auth (401), fatal-for-item (403, 507 quota, invalid name) or fatal-for-run. Transient errors back off exponentially per path. Auth errors pause the account and ask the user to log in again.
+- **Journal updates** happen per completed op, so a crash mid-run loses no progress and the next run continues where this one stopped.
+
+### 3.5 Scheduling
+
+- One sync run per folder at a time. Events that arrive during a run mark paths dirty for the next run.
+- A run is a **targeted** sync of dirty subtrees. A full sync happens on startup, after wake from sleep, after a network change, and as a safety net every 6 h.
+- Power awareness: pause on low battery or metered network, which is configurable later.
+
+---
+
+## 4. Performance targets
+
+These go into a benchmark suite run in CI (with a dockerised server) and before every release. Results are compared with the official client on the same machine and data.
+
+| Scenario | Target |
+|---|---|
+| Idle CPU | ~0 %, no periodic wakeups apart from the poll fallback |
+| Idle RAM (window closed) | < 30 MB with 100k files tracked |
+| Startup with nothing changed, 100k files | < 3 s to "up to date" |
+| Remote change notification to download started | < 2 s with notify_push |
+| Initial sync of 10k small files | Limited by bandwidth and server, not by the client. Ideally ≥ 5× faster than the official client thanks to bulk upload and parallelism |
+| 10 GB single file | Line-rate, resumable, constant memory |
+
+**Baseline (Phase 0, empty GPUI shell, macOS arm64 release build, 2026-12-06):** tray only 17 MB and 0 % CPU; window open 41 MB and about 0.4 % CPU; binary 5.3 MB. Memory is the physical footprint as `top` reports it. RSS, which also counts shared system libraries, is about 100 MB with the window open. The Tauri dev build tried earlier had about 140 MB RSS in its main process, plus WebKit's separate processes. That was a debug build, so it's only a rough comparison.
+
+---
+
+## 5. Phases and milestones
+
+Each phase ends with something that runs and is tested. Rough durations assume one person part-time and are only estimates.
+
+### Phase 0: Foundations (≈1 week)
+1. Create the git repo, Cargo workspace, `rust-toolchain.toml`, `rustfmt` and `clippy` config, a GPL-3.0 `LICENSE`, and a `.gitignore` with `target/`. The repo sits inside the developer's Nextcloud folder, so `target` must be on the official client's ignore list if that client runs (see §8).
+2. Set up GitHub Actions: fmt, clippy (`-D warnings`) and tests on macOS, Windows and Linux. Build the GPUI desktop app on all three.
+3. Add `docker/compose.yml` with Nextcloud (a maintained release), Redis, MariaDB and notify_push, plus a seed script that creates test users and files.
+4. Set up `tracing` with daily rolling log files.
+5. Write `CONTRIBUTING.md` and `docs/ARCHITECTURE.md`, starting from this plan.
+
+**Done when:** CI is green on 3 OSes and `docker compose up` gives a working test server with notify_push.
+
+### Phase 1: `nc-api` protocol client (≈2 weeks)
+1. **Login Flow v2:** `POST /index.php/login/v2`, open the browser, poll the endpoint, receive `server`, `loginName` and `appPassword`. Store the password in the keychain.
+2. **Capabilities** (`/ocs/v2.php/cloud/capabilities`, header `OCS-APIRequest: true`), plus `user_id` from `/ocs/v2.php/cloud/user`. Refuse servers older than the minimum supported version.
+3. **WebDAV:** `PROPFIND` with Depth 0 and 1, requesting `getetag`, `getlastmodified`, `getcontentlength`, `resourcetype`, `oc:fileid`, `oc:permissions`, `oc:size`, `oc:checksums`, `nc:lock*` and `nc:is-encrypted`, parsed in a streaming way. Plus `GET` (with Range), `PUT`, `MKCOL`, `MOVE`, `DELETE`.
+4. Chunked upload v2 and bulk upload.
+5. notify_push client with reconnects and backoff.
+6. A typed error enum, retry policy, and user agent `BetterSync/<ver> (<os>)`.
+7. CLI: `bsync login <url>`, `bsync ls <path>`, `bsync get` and `bsync put`.
+
+**Done when:** integration tests against the docker server pass for every endpoint, including a 2 GB chunked upload that is interrupted and resumed.
+
+### Phase 2: Journal and local layer (≈1.5 weeks)
+1. Journal schema, migrations (`user_version`), and a writer thread with batched transactions.
+2. Path type `SyncPath` (NFC, relative, validated), and per-OS conversion to and from `OsString`.
+3. Parallel local scanner that produces a snapshot (inode, mtime, size, kind).
+4. Ignore engine (built-in defaults plus user patterns).
+5. Hasher pool.
+6. `platform` crate: case-sensitivity probe per volume, trash, keychain wrapper, and file IDs on Windows.
+
+**Done when:** a scan of 100k files is fast and well under the target on an SSD, with unit tests for path normalisation and ignore rules.
+
+### Phase 3: Reconciler (≈2.5 weeks, the core of the project)
+1. State and change classification per side.
+2. Move detection (inode / fileid) and type changes.
+3. A full decision table for every (local change × remote change) pair. Every cell is documented in `docs/RECONCILER.md` and has a named test.
+4. Conflict detection (§7), safety guards (§3.3) and selective-sync filtering.
+5. Op planning with a dependency graph.
+6. `testkit`: an in-memory FS and an in-memory server implementing the same traits as the real ones.
+7. **Property tests:** generate random histories of local and remote edits, renames and deletes, then run sync to quiescence. Check that (a) both sides converge, (b) no content that existed is lost without a user decision or going to the trash, and (c) a second sync is a no-op.
+
+**Done when:** the decision table is fully covered and the property tests run thousands of cases clean.
+
+### Phase 4: Executor and one-shot sync (≈2 weeks)
+1. Op runner with a concurrency limit, cancellation and progress events.
+2. Atomic downloads, guarded uploads (`If-Match`), bulk and chunked routing, and resumable uploads.
+3. Error classification and per-path backoff.
+4. `bsync sync <local> <remote>` for a one-shot run with a progress bar.
+5. Integration tests: real server plus a temp dir, scripted scenarios, and fault injection through a proxy that drops connections and returns 5xx, 423 or 507.
+
+**Done when:** the CLI can do an initial sync of a real account and then incremental runs. Killing the process at any point and rerunning finishes correctly.
+
+### Phase 5: Continuous sync (≈1.5 weeks)
+1. `FolderRunner`: local watcher, remote watcher (notify_push or ETag poll), and the debouncing scheduler.
+2. Targeted sync of dirty subtrees, and full sync on startup, wake and network change.
+3. Network reachability and sleep/wake hooks (via `platform`).
+4. `bsync daemon` runs the engine in the foreground with live logs.
+
+**Done when:** a soak test (24 h, with random edits on both sides from a script) ends converged with no errors and idle CPU near zero between events.
+
+### Phase 6: Selective sync and adoption (≈2 weeks)
+1. **Remote tree browsing API** (lazy `PROPFIND`, with folder sizes from `oc:size`) for the selection UI.
+2. **Excluding a folder that is already synced:** if nothing local is unsynced, move the local copy to the trash. Otherwise ask.
+3. **Including a folder:** download it on the next run.
+4. **New-remote-folder rule:** new remote folders larger than a threshold (default 500 MB) need confirmation before they are downloaded. This is configurable.
+5. **Adoption of an existing folder:**
+   - If an official-client journal (`.sync_*.db`) exists in the folder, read its `metadata` table (path, inode, mtime, size, etag, fileid, checksum) to seed BetterSync's journal. No hashing and no transfers are needed.
+   - Otherwise, match by path, size and mtime against a full remote listing. Where the server provides checksums, verify by hash. Where they match, write a base entry. Anything that differs becomes a normal change or a conflict.
+   - The official client must be quit first (detect it and warn), because two clients on one folder will corrupt each other.
+6. **Import from the official client's config** (`nextcloud.cfg`, an INI file): server URLs, folder pairs and selective-sync lists. The user logs in again through Login Flow v2, since its app password isn't reused. Where the config lives:
+   - **macOS, current (sandboxed) builds:** `~/Library/Containers/com.nextcloud.desktopclient/Data/Library/Preferences/Nextcloud/`. macOS protects this folder (App Data protection), so other apps get "Operation not permitted". BetterSync has to trigger the system consent prompt, or ask the user to pick the file in an open panel. Older builds used `~/Library/Preferences/Nextcloud/`, so check both.
+   - **Windows:** `%APPDATA%\Nextcloud\`
+   - **Linux:** `~/.config/Nextcloud/`
+
+   The journal `.sync_*.db` is in the sync root itself and isn't protected. A read-only *copy* of a real one (the developer's own `~/Nextcloud/.sync_*.db`) is a good test fixture for the adoption importer.
+
+**Done when:** adopting a 50k-file folder synced by the official client finishes with zero transfers, and selective-sync changes behave correctly in integration tests.
+
+### Phase 7: Conflict handling, "ask" mode (≈1 week)
+See §7 for the policy. Build the conflict store, the staging of server versions, and the resolution ops (`KeepLocal`, `KeepServer`, `KeepBoth`), exposed through `EngineHandle` and the CLI (`bsync conflicts`, `bsync resolve`).
+
+**Done when:** every conflict cell in the decision table has an integration test that also covers each resolution.
+
+### Phase 8: Desktop app (GPUI) (≈3.5 weeks)
+Phase 0 already has the shell: a GPUI window that is removed when closed, a tray icon whose menu drives the app through a channel (no polling), and `secondary-q` / `secondary-w` shortcuts.
+1. App shell:
+   - Tray icon with a status-dependent icon (synced, syncing, paused, error, conflict).
+   - A tray popover window: borderless, positioned under the tray icon using the icon's screen rectangle from `tray-icon`'s click events.
+   - Single instance, start at login and OS notifications, each via a small crate or a little platform code.
+   - Windows are created on demand and removed when closed (already the case).
+   - Pick a theme and widgets: `gpui-component`, with light and dark themes that follow the system.
+2. The UI holds an `EngineHandle` directly. Engine events go into GPUI entities, which call `cx.notify()` to re-render. No serialisation layer.
+3. Screens:
+   - **Popover:** overall status, current transfers, recent activity, a conflicts banner, pause/resume, "Open folder", "Open in browser" and Quit.
+   - **Setup wizard:** server URL, Login Flow v2 in the browser, then pick a local folder. If the folder looks like one synced by the official client, offer adoption. Then the selective-sync tree.
+   - **Settings:**
+     - Account: user, quota, log out.
+     - Folders: add or remove, pause, selective-sync tree.
+     - Network: bandwidth limits, proxy.
+     - General: start at login, notifications.
+     - Advanced: ignore patterns, mass-delete threshold, export a debug bundle (logs plus anonymised journal stats).
+   - **Conflicts:** a list. Each entry shows local and server metadata side by side, "Show in Finder" for both versions, and Keep mine, Keep server or Keep both.
+   - **Errors:** per-path errors with reason and retry.
+4. macOS details: `LSUIElement`, so there's no Dock icon while only the tray is shown; template tray icons for light and dark menu bars (already in Phase 0); Login Items via `SMAppService`.
+5. Accessibility: check what GPUI offers for screen readers and keyboard navigation at that time, and fill gaps where we can. GPUI is weaker here than a webview.
+
+**Done when:** a new user can go from install to a synced folder without the CLI, and memory with the window closed is within the target.
+
+### Phase 9: Hardening (≈2 weeks, continuing after)
+1. Fuzz the WebDAV XML parser and the path conversion (`cargo-fuzz`).
+2. Platform edge cases: case clashes, NFD names, Windows reserved names and long paths, read-only shares, files locked by other apps, disk full, quota exceeded, server in maintenance mode (503), expired or revoked app password.
+3. A benchmark suite (§4) and a comparison against the official client.
+4. A dogfooding period on your own account.
+
+### Phase 10: Packaging and release (≈1.5 weeks)
+1. **macOS:** universal binary (arm64 + x86_64), Developer ID signing, notarization, DMG.
+2. **Windows:** NSIS or MSI installer and code signing (for example Azure Trusted Signing).
+3. **Linux:** AppImage, `.deb` and `.rpm`. Document that GNOME needs the AppIndicator extension to show the tray icon, and that GPUI needs Vulkan, which can be missing in VMs or on old GPUs.
+4. **Bundling and updates:** `cargo-packager` builds all installers, and its updater installs signed updates from GitHub Releases.
+5. User docs: install, migrating from the official client, troubleshooting.
+6. **Public beta.**
+
+### After v1 (roughly in priority order)
+1. Multi-account UI (the data model already supports it).
+2. Windows virtual files through the Cloud Files API (`cfapi`, through `windows` or `cloud-filter`).
+3. macOS virtual files through a File Provider extension in Swift, bridged to the engine with UniFFI. This requires moving the engine into a separate daemon or XPC service.
+4. Finder Sync badges and context menus, and Explorer overlay icons and context menu: share link, open in browser, versions.
+5. FSEvents replay since the last event ID, and the NTFS USN journal, for near-instant startup.
+6. Linux: Flatpak, then maybe FUSE-based on-demand files.
+7. E2EE folders.
+
+**Total to public beta: roughly 5 months** part-time (sum of the phase estimates, about 20 weeks, before slippage). Phases 3–4 are the riskiest and most important, so it's best not to rush them.
+
+---
+
+## 6. Testing strategy
+
+| Layer | How |
+|---|---|
+| `nc-api` | `wiremock` unit tests for parsing and edge cases, plus integration tests against the docker Nextcloud |
+| Reconciler | Table-driven tests (one per decision-table cell), `insta` snapshots of plans, `proptest` convergence and no-loss properties |
+| Executor | `testkit` fakes for deterministic failures, plus real server and temp dir, plus a fault-injecting proxy |
+| End to end | Scripted scenarios with two "devices" (two engine instances on two dirs, same account) to test real multi-device behaviour |
+| Soak | 24 h random-edit runs in CI, nightly |
+| Benchmarks | Fixed datasets (100k small files, deep tree, 10 GB file), results tracked over time |
+
+---
+
+## 7. Conflict policy: "ask before syncing"
+
+A conflicted path goes into the `conflicts` table and is **paused**. The local file is left exactly as it is. The rest of the folder keeps syncing. Where a server version exists, it is downloaded into a staging area (`<data_dir>/conflicts/<id>/`), so the user can open both versions before deciding.
+
+| Local | Remote | Default behaviour |
+|---|---|---|
+| Modified | Modified, **same content** | Not a conflict. Only the journal is updated |
+| Modified | Modified, different content | **Ask:** Keep mine (upload with `If-Match`), Keep server (local copy goes to the trash), or Keep both (local renamed to `name (conflict <device> <date>).ext` and uploaded) |
+| Created | Created at the same path, different content | **Ask**, same choices |
+| Modified | Deleted | **Ask:** Re-upload mine, or Delete (local copy goes to the trash) |
+| Deleted | Modified | Proposed: **restore the server version automatically** and notify, because it's safe and loses nothing. *(Open question Q1)* |
+| File | Became a directory, or the other way round | **Ask** |
+| Renamed to A | Renamed to B | Proposed: **apply the server name** and notify. *(Open question Q2)* |
+| Edited | Renamed | Not a conflict: apply both (rename, then upload) |
+| Edited inside a folder | Folder deleted | **Ask** for the edited files. The folder is kept until that is resolved |
+
+Notifications: one OS notification per sync run that produced conflicts (not one per file), and a persistent badge on the tray icon.
+
+---
+
+## 8. Open questions
+
+- **Q1:** For "deleted locally, modified on the server", is automatic restore with a notification OK, or should this also ask?
+- **Q2:** For "renamed differently on both sides", is "server name wins, notify" OK, or should this ask?
+- **Q3:** For distribution, do you have, or plan to get, an Apple Developer account (needed for signing and notarization) and a Windows code-signing certificate? Without them users get Gatekeeper and SmartScreen warnings.
+- **Q4:** Where will the repo be hosted (GitHub? Codeberg?), and is it public from day one?
+- **Q5:** Should the project name and bundle identifier stay `BetterSync` / `…bettersync`? The name should not suggest it's an official Nextcloud product.
+- **Q6:** Should telemetry stay off entirely? (Proposed: none at all; debug bundles are exported only manually.)
+- ~~Q7 (dev environment)~~ **Decided:** the project stays in `~/Nextcloud/Projects/BetterSync`. The build directory `target` is added to the official client's ignore list through its settings UI (Settings → General → Edit Ignored Files), because its config can't be edited from outside its sandbox. The repo's `.gitignore` lists them as well. *Status (2026-12-06):* the official client isn't running (it crashed and wasn't restarted). So nothing syncs this folder for now, and the patterns are only needed if it's started again. While it's off, the code is backed up only by a git remote (see Q4). When dogfooding BetterSync on `~/Nextcloud`, add `target/` to BetterSync's own ignore list. Adopting this folder will also be a real-world test: the official journal is stale, and local changes made since then were never uploaded.

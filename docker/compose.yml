@@ -1,0 +1,105 @@
+# Local Nextcloud for BetterSync integration tests.
+#
+#   docker compose -f docker/compose.yml up -d --wait
+#   node docker/smoke-test.mjs
+#
+# Nextcloud:   http://localhost:8080   (users and passwords: see docker/README.md)
+# notify_push: ws://localhost:7867/ws
+#
+# NEXTCLOUD_VERSION picks the server major (default: newest maintained).
+# Throwaway test credentials only. Never expose these ports beyond localhost.
+
+name: bettersync-test
+
+x-db-env: &db-env
+  MYSQL_DATABASE: nextcloud
+  MYSQL_USER: nextcloud
+  MYSQL_PASSWORD: nextcloud-test
+
+services:
+  db:
+    image: mariadb:lts
+    command: --transaction-isolation=READ-COMMITTED --log-bin=binlog --binlog-format=ROW
+    environment:
+      <<: *db-env
+      MARIADB_ROOT_PASSWORD: root-test
+      MARIADB_DATABASE: nextcloud
+      MARIADB_USER: nextcloud
+      MARIADB_PASSWORD: nextcloud-test
+    volumes:
+      - db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  nextcloud:
+    image: nextcloud:${NEXTCLOUD_VERSION:-35}-apache
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:8080:80"
+    environment:
+      <<: *db-env
+      MYSQL_HOST: db
+      REDIS_HOST: redis
+      NEXTCLOUD_ADMIN_USER: admin
+      NEXTCLOUD_ADMIN_PASSWORD: bettersync-admin-dev
+      NEXTCLOUD_TRUSTED_DOMAINS: "localhost nextcloud"
+      # Push server address as seen by clients on the host.
+      NOTIFY_PUSH_PUBLIC_URL: http://localhost:7867
+    volumes:
+      - nextcloud:/var/www/html
+      - ./hooks/post-installation:/docker-entrypoint-hooks.d/post-installation:ro
+    healthcheck:
+      # Healthy only once the post-installation hook has finished seeding.
+      test: ["CMD-SHELL", "test -f /var/www/html/data/.bettersync-seeded && php -r 'exit(json_decode(file_get_contents(\"http://localhost/status.php\"))->installed ? 0 : 1);'"]
+      interval: 5s
+      timeout: 5s
+      retries: 120
+      start_period: 30s
+
+  notify_push:
+    # The push server binary ships inside the notify_push app; run it from the
+    # shared volume once the post-installation hook has installed the app.
+    image: alpine:3
+    depends_on:
+      nextcloud: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:7867:7867"
+    environment:
+      PORT: "7867"
+      NEXTCLOUD_URL: http://nextcloud
+      # Nextcloud's config stores the host as "tcp://redis", which notify_push
+      # can't resolve, so give it a proper URL (overrides config.php).
+      REDIS_URL: redis://redis:6379
+      LOG: notify_push=info
+    volumes:
+      - nextcloud:/var/www/html:ro
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        bin="/var/www/html/custom_apps/notify_push/bin/$$(uname -m)/notify_push"
+        until [ -x "$$bin" ]; do echo "waiting for $$bin"; sleep 2; done
+        exec "$$bin" /var/www/html/config/config.php
+    healthcheck:
+      # Any HTTP response means the server is listening.
+      test: ["CMD-SHELL", "wget -qS -O /dev/null http://localhost:7867/ 2>&1 | grep -q HTTP/"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  db:
+  nextcloud:

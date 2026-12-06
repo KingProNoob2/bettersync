@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Placeholder app icon (Q5: name/branding not final). Source for `tauri icon`. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2563eb"/>
+      <stop offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+  <g fill="#ffffff">
+    <circle cx="400" cy="560" r="170"/>
+    <circle cx="600" cy="470" r="210"/>
+    <circle cx="760" cy="600" r="140"/>
+    <rect x="260" y="560" width="520" height="180" rx="90"/>
+  </g>
+  <g fill="none" stroke="#2563eb" stroke-width="36" stroke-linecap="round">
+    <path d="M 436.6 572.4 A 110 110 0 0 1 643.4 572.4"/>
+    <path d="M 643.4 647.6 A 110 110 0 0 1 436.6 647.6"/>
+  </g>
+  <g fill="#2563eb">
+    <polygon points="658.8,614.7 681,558.7 605.8,586.1"/>
+    <polygon points="421.2,605.3 474.2,633.9 399,661.3"/>
+  </g>
+</svg>

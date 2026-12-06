@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # System libraries GPUI needs on Linux (X11, Wayland, fonts, Vulkan).
+  LINUX_DEPS: >-
+    pkg-config libxcb1-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev
+    libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y $LINUX_DEPS
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2 # reads rust-toolchain.toml
+        with:
+          components: rustfmt, clippy
+
+      - name: rustfmt
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: tests
+        run: cargo test --workspace --locked
+
+  desktop-release-build:
+    name: Desktop release build (${{ matrix.os }})
+    # Release builds are slow; run them on main and on demand only.
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y $LINUX_DEPS
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Build (unsigned; installers come in Phase 10)
+        run: cargo build --release --locked -p bettersync-desktop -p bsync
+
+  integration:
+    name: Integration (Nextcloud ${{ matrix.nextcloud }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        nextcloud: ["33", "34", "35"] # maintained server releases; update as they change
+    env:
+      NEXTCLOUD_VERSION: ${{ matrix.nextcloud }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7 # smoke test only; becomes a Rust test in Phase 1
+        with:
+          node-version: 24
+      - name: Start test server
+        run: docker compose -f docker/compose.yml up -d --wait --wait-timeout 600
+      - name: Smoke test
+        run: node docker/smoke-test.mjs
+      - name: Server logs on failure
+        if: failure()
+        run: docker compose -f docker/compose.yml logs --no-color
+      - name: Stop test server
+        if: always()
+        run: docker compose -f docker/compose.yml down -v

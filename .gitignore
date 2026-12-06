@@ -1,0 +1,12 @@
+# Rust
+/target/
+
+# Local dev state (BETTERSYNC_HOME pointing inside the repo)
+/.dev-home/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp

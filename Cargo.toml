@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/cli", "apps/desktop"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/OWNER/bettersync" # TODO(Q4): set once hosting is decided
+publish = false
+
+[workspace.dependencies]
+# Internal crates (journal, engine and testkit get entries once something depends on them)
+nc-api = { path = "crates/nc-api" }
+platform = { path = "crates/platform" }
+
+# External crates (add here first, then `dep.workspace = true` in the crate)
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+futures = "0.3"
+# GPUI is pre-1.0 and makes breaking changes between minor releases: pin exactly
+# and upgrade deliberately.
+gpui = "=0.2.2"
+tempfile = "3"
+thiserror = "2"
+# ksni: D-Bus StatusNotifierItem tray on Linux, so no GTK main loop is needed
+# next to GPUI. The feature does nothing on macOS and Windows.
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny" # platform FFI must opt in with a local #[allow] and a SAFETY comment
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn" # use tracing; CLI output goes through an explicit writer
+print_stderr = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

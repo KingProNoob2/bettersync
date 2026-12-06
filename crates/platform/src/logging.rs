@@ -1,0 +1,131 @@
+//! Logging setup shared by the CLI and the desktop app.
+//!
+//! Logs go to daily-rotated files (`<prefix>.YYYY-MM-DD.log`, the last
+//! [`LogOptions::max_files`] kept) and optionally to stderr. The level filter
+//! comes from `BETTERSYNC_LOG` (same syntax as `RUST_LOG`, for example
+//! `info,nc_api=debug`), falling back to [`LogOptions::default_filter`].
+
+use std::path::PathBuf;
+
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer, fmt};
+
+/// Environment variable holding the log filter.
+pub const FILTER_ENV: &str = "BETTERSYNC_LOG";
+
+/// How to set up logging.
+#[derive(Debug, Clone)]
+pub struct LogOptions {
+    /// Directory for log files. Created if missing.
+    pub dir: PathBuf,
+    /// File name prefix, for example `"bettersync"` or `"bsync"`.
+    pub file_prefix: String,
+    /// Filter used when `BETTERSYNC_LOG` is not set.
+    pub default_filter: String,
+    /// Also log to stderr, with this filter (independent of the file filter).
+    pub stderr_filter: Option<String>,
+    /// Number of daily log files to keep.
+    pub max_files: usize,
+}
+
+impl LogOptions {
+    /// File logging at `info` into `dir`, keeping 14 days, no stderr.
+    pub fn new(dir: impl Into<PathBuf>, file_prefix: impl Into<String>) -> Self {
+        Self {
+            dir: dir.into(),
+            file_prefix: file_prefix.into(),
+            default_filter: "info".into(),
+            stderr_filter: None,
+            max_files: 14,
+        }
+    }
+}
+
+/// Keeps the background log writer alive. Hold it until the process exits;
+/// dropping it flushes and stops file logging.
+#[must_use = "dropping the guard stops file logging"]
+#[derive(Debug)]
+pub struct LogGuard {
+    _file: WorkerGuard,
+}
+
+/// Errors from [`init`].
+#[derive(Debug, thiserror::Error)]
+pub enum LoggingError {
+    /// The log directory could not be created.
+    #[error("could not create log directory {path}: {source}")]
+    CreateDir {
+        /// The directory.
+        path: PathBuf,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+    /// The rolling file appender could not be set up.
+    #[error("could not open log file: {0}")]
+    Appender(#[from] tracing_appender::rolling::InitError),
+    /// A filter string was invalid.
+    #[error("invalid log filter {filter:?}: {source}")]
+    Filter {
+        /// The offending filter.
+        filter: String,
+        /// The parse error.
+        source: tracing_subscriber::filter::ParseError,
+    },
+    /// A global subscriber was already installed.
+    #[error("logging was already initialised: {0}")]
+    AlreadyInitialised(#[from] tracing_subscriber::util::TryInitError),
+}
+
+fn parse_filter(filter: &str) -> Result<EnvFilter, LoggingError> {
+    EnvFilter::try_new(filter).map_err(|source| LoggingError::Filter {
+        filter: filter.to_owned(),
+        source,
+    })
+}
+
+/// Install the global `tracing` subscriber. Call once, early in `main`.
+pub fn init(opts: &LogOptions) -> Result<LogGuard, LoggingError> {
+    std::fs::create_dir_all(&opts.dir).map_err(|source| LoggingError::CreateDir {
+        path: opts.dir.clone(),
+        source,
+    })?;
+
+    let appender = RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix(&opts.file_prefix)
+        .filename_suffix("log")
+        .max_log_files(opts.max_files)
+        .build(&opts.dir)?;
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+
+    let file_filter = match std::env::var(FILTER_ENV) {
+        Ok(f) if !f.trim().is_empty() => f,
+        _ => opts.default_filter.clone(),
+    };
+    let file_layer = fmt::layer()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_target(true)
+        .with_filter(parse_filter(&file_filter)?);
+
+    let stderr_layer = match &opts.stderr_filter {
+        Some(f) => Some(
+            fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_target(false)
+                .without_time()
+                .with_filter(parse_filter(f)?),
+        ),
+        None => None,
+    };
+
+    tracing_subscriber::registry()
+        .with(file_layer)
+        .with(stderr_layer)
+        .try_init()?;
+
+    Ok(LogGuard { _file: guard })
+}

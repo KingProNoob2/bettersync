@@ -1,0 +1,14 @@
+[package]
+name = "journal"
+description = "Per-folder SQLite sync journal: schema, migrations and typed queries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
