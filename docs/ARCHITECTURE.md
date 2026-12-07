@@ -40,7 +40,7 @@ RemoteWatcher ┼─► Scheduler ─► Discovery ─► Reconciler ─► Exec
 ```
 
 - **The reconciler is pure.** `(base, local, remote) -> Plan`, with no I/O, no clock and no randomness. That's what allows exhaustive table tests and property-based tests.
-- **The executor is the only code that changes files or the server.** The one exception: leaving a folder out of the sync moves its local copy to the trash (`engine::selective::exclude`), after the sync has stopped seeing it. Each completed op updates the journal in its own transaction, so a crash never loses progress.
+- **The executor is the only code that changes files or the server.** The exceptions are local only: leaving a folder out of the sync moves its local copy to the trash (`engine::selective::exclude`), after the sync has stopped seeing it, and resolving a conflict may trash or rename the local item (`engine::conflicts::resolve`). Each completed op updates the journal in its own transaction, so a crash never loses progress.
 - **Server access goes through the `Remote` trait** (`engine::remote`): `DavRemote` over `nc-api` for real, `testkit::MemRemote` in memory, and `testkit::Faulty` around either one to inject faults. The local disk is used directly; tests use temporary folders.
 
 ## Paths (`sync-path`)
@@ -54,7 +54,7 @@ RemoteWatcher ┼─► Scheduler ─► Discovery ─► Reconciler ─► Exec
 
 One SQLite database per sync folder, in the data directory (`journal` crate).
 
-- **Schema** is versioned with `PRAGMA user_version`. Migrations run in order when a journal is opened. A journal from a newer BetterSync is refused rather than misread. Tables: `items` (path, kind, the local state, the remote state and the checksum from when both sides last agreed), `uploads` (chunked uploads to resume) and `meta`. Migration 2 adds `pending_downloads` (downloads about to be put in place, for crash recovery) and `errors` (per-path failures and when to retry). Migration 3 adds `selective` (selective-sync choices, see below). Conflicts and activity get their own tables later, when the phases that need them arrive.
+- **Schema** is versioned with `PRAGMA user_version`. Migrations run in order when a journal is opened. A journal from a newer BetterSync is refused rather than misread. Tables: `items` (path, kind, the local state, the remote state and the checksum from when both sides last agreed), `uploads` (chunked uploads to resume) and `meta`. Migration 2 adds `pending_downloads` (downloads about to be put in place, for crash recovery) and `errors` (per-path failures and when to retry). Migration 3 adds `selective` (selective-sync choices, see below), and migration 4 adds `conflicts` (see [Conflicts](#conflicts)). Activity gets its own table with the desktop app.
 - **One writer thread.** All writes go through `Journal::write(ops)`, which queues a batch and returns a ticket that can be awaited or waited for. The thread commits queued batches together in one transaction, and if that fails it replays them one by one, so a bad batch never takes good ones down with it. Reads use their own connection (WAL mode) and never wait for the writer.
 - `items` is a `WITHOUT ROWID` table keyed by path, with partial indexes on `(device, inode)` and `file_id` for move detection. 64-bit unsigned values (inodes, sizes) are stored as their `i64` bit pattern.
 - Measured on an M-series Mac: 100k items written in one batch in about 0.3 s and read back in about 40 ms.
@@ -146,6 +146,28 @@ Taking over a folder that already has the files, without transferring them (`eng
 - **Its config** (`nextcloud.cfg`, a Qt INI file) is read by `engine::official_config` for accounts and folder pairs. On macOS, current builds keep it in their sandbox container, which other apps can't read without the user's consent; `bsync official` says so and takes `--config`.
 - Measured: 50,000 files in memory: import 0.14 s, first sync 0.7 s, nothing transferred or hashed. A real official journal (117k items) imports in 1.1 s.
 - CLI: `bsync adopt LOCAL REMOTE [--journal FILE | --no-journal] [--dry-run]`, `bsync official [--config FILE]`.
+
+## Conflicts
+
+`engine::conflicts`, "ask" mode (PLAN §7). A conflicted item is paused: the reconciler leaves it as it is on both sides, and the rest of the folder keeps syncing.
+
+- **Recorded** after every run that isn't a dry run, in the journal's `conflicts` table: path, kind, each side's kind, size, modification time and ETag, when it was found, and where the server's version is staged. A conflict that comes up again keeps its `found_at`. A conflict that went away (resolved, or fixed by hand) is removed, along with its staged copy.
+- **Staged:** with `SyncOptions::conflict_stage` set, the server's version of a conflicted file (up to 1 GiB) is downloaded to `<stage>/<id>/<name>`, so the user can compare the two versions. It's downloaded again only when the server's ETag changes. The CLI stages under `<data>/conflicts/<journal name>/`.
+- **Resolved** by `resolve(folder, remote, opts, path, choice)`. It looks at the current state first (a dry run), so the choice applies to what is there now. It changes no file on the server: it edits the base, and at most moves the local item to the trash (after checking it is unchanged) or renames it with `rename_noreplace`. The next ordinary run then sees a one-sided change and carries it out with all the executor's checks. To make that work, a base row may lack one side's state, which means "not on that side yet": the run creates the item there instead of reading the absence as a deletion.
+
+| Conflict | Keep mine | Keep the server's | Keep both |
+|---|---|---|---|
+| both edited, both created | the server's state becomes the base: mine uploads with `If-Match` | mine to the trash, base dropped: theirs downloads | mine renamed to a conflict copy, base dropped: both sync |
+| edited here, deleted on the server | the base forgets the server side (and of deleted folders above): mine uploads | mine to the trash | mine renamed and uploaded |
+| deleted here, changed on the server | the base says it's gone here, for everything on the server now: deleted on the server (trash bin) | the base forgets the local side (and of deleted folders above): downloads | refused |
+| my folder, their file | the server file is deleted (`If-Match`) and my folder uploaded | mine to the trash | mine renamed |
+| my file, their folder | refused | mine to the trash | mine renamed |
+| renamed differently | the base moves to the server's name: mine reads as the only rename | the base moves to my name | refused |
+| two items want one name | refused | refused | mine renamed |
+| move cycle | refused: rename or move one item by hand | | |
+
+- A conflict copy is named `name (conflict <device> <YYYY-MM-DD HHMMSS>).ext` (UTC; the device name comes from `platform::device_name`).
+- CLI: `bsync conflicts LOCAL REMOTE` (from the journal, no network) and `bsync resolve LOCAL REMOTE PATH --keep local|server|both` (resolves, then syncs). Resolving from the desktop app goes through `EngineHandle` in Phase 8.
 
 ## nc-api (protocol client)
 

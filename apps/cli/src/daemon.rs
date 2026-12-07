@@ -62,6 +62,7 @@ pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> an
             exec: ExecOptions::default(),
             confirmed: args.yes,
             new_folder_limit: args.new_folder_limit,
+            conflict_stage: crate::conflicts::stage_dir(&setup.journal),
             ..SyncOptions::default()
         },
         ..RunnerOptions::default()

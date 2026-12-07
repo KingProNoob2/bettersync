@@ -199,6 +199,49 @@ pub struct SelectiveEntry {
     pub size: Option<u64>,
 }
 
+/// One side's columns of a `conflicts` row: path, kind, size, mtime, ETag.
+type SideColumns = (
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+);
+
+/// One side of a conflict, as it was when found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictSide {
+    /// Where the item is on this side.
+    pub path: SyncPath,
+    /// File or directory.
+    pub kind: Kind,
+    /// Size in bytes.
+    pub size: u64,
+    /// Modification time, Unix seconds.
+    pub mtime: i64,
+    /// The server's ETag (remote side only).
+    pub etag: Option<String>,
+}
+
+/// A conflict waiting for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictRecord {
+    /// The path it is known by.
+    pub path: SyncPath,
+    /// What kind of conflict (`both-modified`, `deleted-here`, …).
+    pub kind: String,
+    /// The local item, if there is one.
+    pub local: Option<ConflictSide>,
+    /// The server item, if there is one.
+    pub remote: Option<ConflictSide>,
+    /// When it was first found, Unix seconds.
+    pub found_at: i64,
+    /// The server version, downloaded so the user can look at it.
+    pub staged: Option<PathBuf>,
+    /// The ETag of the staged version.
+    pub staged_etag: Option<String>,
+}
+
 /// One change to the journal. A batch of ops is applied atomically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
@@ -239,6 +282,10 @@ pub enum Op {
     PutSelective(SelectiveEntry),
     /// Forget a folder's selective-sync state (it is synced normally).
     RemoveSelective(SyncPath),
+    /// Record or update a conflict.
+    PutConflict(ConflictRecord),
+    /// Forget a conflict (resolved, or gone).
+    RemoveConflict(SyncPath),
 }
 
 /// An open journal.
@@ -467,6 +514,59 @@ impl Journal {
                 path: p,
                 selection,
                 size: size.map(from_sql_u64),
+            })
+        })
+        .collect()
+    }
+
+    /// Conflicts waiting for the user, in path order.
+    pub fn conflicts(&self) -> Result<Vec<ConflictRecord>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT path, kind, local_path, local_kind, local_size, local_mtime,
+                    remote_path, remote_kind, remote_size, remote_mtime, remote_etag,
+                    found_at, staged, staged_etag
+             FROM conflicts ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let side = |o: usize, etag: Option<String>| -> rusqlite::Result<_> {
+                let path: Option<String> = r.get(o)?;
+                let kind: Option<i64> = r.get(o + 1)?;
+                let size: Option<i64> = r.get(o + 2)?;
+                let mtime: Option<i64> = r.get(o + 3)?;
+                Ok((path, kind, size, mtime, etag))
+            };
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                side(2, None)?,
+                side(6, r.get(10)?)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (path, kind, local, remote, found_at, staged, staged_etag) = row?;
+            let p = SyncPath::new(&path).map_err(|e| corrupt(&path, e.to_string()))?;
+            let side = |(sp, k, size, mtime, etag): SideColumns| -> Result<Option<ConflictSide>> {
+                let Some(sp) = sp else { return Ok(None) };
+                Ok(Some(ConflictSide {
+                    path: SyncPath::new(&sp).map_err(|e| corrupt(&sp, e.to_string()))?,
+                    kind: if k == Some(1) { Kind::Dir } else { Kind::File },
+                    size: size.map_or(0, from_sql_u64),
+                    mtime: mtime.unwrap_or(0),
+                    etag,
+                }))
+            };
+            Ok(ConflictRecord {
+                path: p,
+                kind,
+                local: side(local)?,
+                remote: side(remote)?,
+                found_at,
+                staged: staged.map(PathBuf::from),
+                staged_etag,
             })
         })
         .collect()

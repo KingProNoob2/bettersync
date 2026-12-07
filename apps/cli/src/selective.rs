@@ -16,7 +16,11 @@ use crate::sync::{absolute, journal_path};
 use crate::{Ctx, format};
 
 /// The journal of a folder synced before, and the folder (absolute).
-fn open_journal(ctx: &Ctx, local: &Path, remote: &str) -> anyhow::Result<(Journal, PathBuf)> {
+pub(crate) fn open_journal(
+    ctx: &Ctx,
+    local: &Path,
+    remote: &str,
+) -> anyhow::Result<(Journal, PathBuf)> {
     let cfg = crate::commands::load_config(ctx)?;
     let account = crate::commands::pick_account(ctx, &cfg)?;
     let root = absolute(local)?;

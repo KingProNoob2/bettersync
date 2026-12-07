@@ -4,8 +4,10 @@
 //! store for app passwords ([`secrets`]) and filesystem helpers ([`fs`]):
 //! file identities, the case-sensitivity probe and the trash. Waking from
 //! sleep and network changes ([`events`]). The official Nextcloud client:
-//! whether it runs, where its config is ([`official`]).
+//! whether it runs, where its config is ([`official`]). The computer's name
+//! ([`device`]).
 
+pub mod device;
 pub mod events;
 pub mod fs;
 pub mod logging;
@@ -13,6 +15,7 @@ pub mod official;
 pub mod paths;
 pub mod secrets;
 
+pub use device::device_name;
 pub use events::{SystemEvent, SystemWatch};
 pub use fs::{
     FileIdentity, TrashError, file_identity, is_case_sensitive, move_to_trash, rename_noreplace,

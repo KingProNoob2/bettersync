@@ -90,6 +90,9 @@ struct Decider<'g, 'a> {
     problem: Vec<Option<ProblemKind>>,
     /// Frozen without a conflict or problem of its own.
     silent: Vec<bool>,
+    /// For a type-changed conflict: the node holding the new item, whose
+    /// side the conflict reports along with its own.
+    partner: Vec<Option<NodeId>>,
 }
 
 fn side_index(s: Side) -> usize {
@@ -126,6 +129,7 @@ pub(super) fn decide(g: &Graph<'_>, input: &Input<'_>, opts: &Options<'_>) -> De
         conflict: g.nodes.iter().map(|node| node.conflict.clone()).collect(),
         problem: vec![None; n],
         silent: g.nodes.iter().map(|node| node.unknown).collect(),
+        partner: vec![None; n],
     };
 
     let mut fate = d.fates();
@@ -155,18 +159,33 @@ impl Decider<'_, '_> {
                 fate[n] = Fate::Dead;
                 continue;
             }
-            if node.base.is_none() {
+            let Some(base) = node.base else {
                 continue;
-            }
-            fate[n] = match (node.local.is_some(), node.remote.is_some()) {
-                (true, true) => Fate::Live,
-                (true, false) if self.deletable(n, Side::Remote) => {
-                    Fate::Delete { on: Side::Local }
+            };
+            // A side the base has no state for wasn't synced there yet (a
+            // resolved conflict leaves rows like that): missing there is
+            // not a deletion.
+            let gone_local = node.local.is_none() && base.local.is_some();
+            let gone_remote = node.remote.is_none() && base.remote.is_some();
+            let present = node.local.is_some() || node.remote.is_some();
+            fate[n] = match (gone_local, gone_remote) {
+                (false, false) if present => Fate::Live,
+                (false, false) => Fate::Gone,
+                (false, true) if self.deletable(n, Side::Remote) => {
+                    if node.local.is_some() {
+                        Fate::Delete { on: Side::Local }
+                    } else {
+                        Fate::Gone
+                    }
                 }
-                (false, true) if self.deletable(n, Side::Local) => {
-                    Fate::Delete { on: Side::Remote }
+                (true, false) if self.deletable(n, Side::Local) => {
+                    if node.remote.is_some() {
+                        Fate::Delete { on: Side::Remote }
+                    } else {
+                        Fate::Gone
+                    }
                 }
-                (false, false)
+                (true, true)
                     if self.deletable(n, Side::Local) && self.deletable(n, Side::Remote) =>
                 {
                     Fate::Gone
@@ -221,8 +240,9 @@ impl Decider<'_, '_> {
             if child.place.is_none() {
                 continue;
             }
-            if child.base.is_none() {
-                // Created inside something deleted on the other side.
+            if child.base.is_none() || !child.known_on(gone_on) {
+                // Created inside something deleted on the other side (or
+                // not synced to that side yet).
                 self.set_conflict(
                     c,
                     ConflictKind::DeletedChanged {
@@ -362,6 +382,7 @@ impl Decider<'_, '_> {
                 {
                     self.conflict[old] = Some(ConflictKind::TypeChanged);
                     self.silent[new] = true;
+                    self.partner[old] = Some(new);
                     return;
                 }
             }
@@ -508,6 +529,15 @@ impl Decider<'_, '_> {
                     Kind::File => Content::Download,
                     Kind::Dir => Content::Mkdir(Side::Local),
                 },
+                // Known on one side only: create it on the other.
+                (Some(base), Some(l), None) if base.remote.is_none() => match l.kind {
+                    Kind::File => Content::Upload,
+                    Kind::Dir => Content::Mkdir(Side::Remote),
+                },
+                (Some(base), None, Some(r)) if base.local.is_none() => match r.kind {
+                    Kind::File => Content::Download,
+                    Kind::Dir => Content::Mkdir(Side::Local),
+                },
                 _ => Content::Nothing,
             };
         }
@@ -582,12 +612,13 @@ impl Decider<'_, '_> {
         for id in 1..n {
             let node = &g.nodes[id];
             if let Some(kind) = &self.conflict[id] {
+                let partner = self.partner[id].map(|p| &g.nodes[p]);
                 conflicts.push(Conflict {
                     path: node.any_path().cloned().unwrap_or_default(),
                     kind: kind.clone(),
                     base: node.base.cloned(),
-                    local: node.local.cloned(),
-                    remote: node.remote.cloned(),
+                    local: node.local.or(partner.and_then(|p| p.local)).cloned(),
+                    remote: node.remote.or(partner.and_then(|p| p.remote)).cloned(),
                 });
             }
             if let Some(kind) = &self.problem[id] {

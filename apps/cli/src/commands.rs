@@ -109,6 +109,25 @@ pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> an
             remote,
             path,
         } => crate::selective::include(ctx, &local, &remote, &path, out).await,
+        Command::Conflicts { local, remote } => crate::conflicts::list(ctx, &local, &remote, out),
+        Command::Resolve {
+            local,
+            remote,
+            path,
+            keep,
+            exclude,
+        } => {
+            crate::conflicts::resolve(
+                ctx,
+                &local,
+                &remote,
+                &path,
+                keep.into(),
+                exclude.as_deref(),
+                out,
+            )
+            .await
+        }
         Command::Adopt {
             local,
             remote,

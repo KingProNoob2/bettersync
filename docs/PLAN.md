@@ -453,6 +453,41 @@ See §7 for the policy. Build the conflict store, the staging of server versions
 
 **Done when:** every conflict cell in the decision table has an integration test that also covers each resolution.
 
+**Status (2026-12-07): done.**
+- New in `engine`:
+  - `conflicts`: recording conflicts after every run, staging the server's version, and `resolve(folder, remote, opts, path, KeepLocal | KeepServer | KeepBoth)`.
+  - `sync`: a new `conflict_stage` option (where server versions are staged).
+  - `reconcile`: a base row may be missing one side's state, which means "not on that side yet". The run creates the item there; it isn't read as a deletion.
+- New in `journal`: migration 4 (the `conflicts` table), `Journal::conflicts()`.
+- New in `platform`: `device_name()`, used in the names of conflict copies.
+- New CLI commands:
+  - `bsync conflicts LOCAL REMOTE` lists conflicts from the journal, with no network needed.
+  - `bsync resolve LOCAL REMOTE PATH --keep local|server|both` resolves one, then syncs.
+  - `sync` and `daemon` stage server versions under `<data>/conflicts/`.
+- How it works: [ARCHITECTURE.md](ARCHITECTURE.md#conflicts).
+- **Tests:**
+  - `crates/engine/tests/conflicts.rs` has 34 tests. Each one creates the conflict, checks that it's recorded and that the item is paused while the rest keeps syncing, resolves it, syncs, and checks that both sides agree with nothing left over. Cells covered:
+    - both edited
+    - both created (file/file and file/folder)
+    - edited here and deleted on the server, including inside a deleted folder
+    - deleted here and edited on the server, including inside a deleted folder, and a folder moved on the server
+    - type changed, both ways
+    - renamed differently
+    - name clash
+  - Each cell is tested with every choice, or with the refusal where a choice makes no sense. The tests also cover staging (the copy follows new server edits, and is removed once resolved), a conflict fixed by hand being forgotten, and resolving acting on the latest local edit.
+  - End to end with `bsync` against the docker server: a both-edited conflict was listed with its staged copy, then resolved with `--keep both` (the copy reached the server) and with `--keep local`.
+- Decisions made along the way:
+  - Resolving transfers nothing itself. It edits the base, and at most trashes or renames the local item, so the next ordinary run does the work, with all the executor's checks (If-Match, unchanged-file guards, trash).
+  - "Keep both" renames this computer's version to `name (conflict <device> <YYYY-MM-DD HHMMSS>).ext` (UTC) and keeps the server's version under the original name.
+  - Choices that make no sense are refused with a reason:
+    - keep both for an item deleted here, or for one item renamed two ways
+    - keep mine for a local file where the server has a folder (that would delete server files this computer never saw)
+    - anything but keep both for a name clash
+  - A move cycle is resolved by hand, by renaming or moving one of the items.
+  - Server versions over 1 GiB aren't staged.
+- Not done, and moved to Phase 8:
+  - `EngineHandle` (resolving from the desktop app) and conflict notifications.
+
 ### Phase 8: Desktop app (GPUI) (≈3.5 weeks)
 Phase 0 already has the shell: a GPUI window that is removed when closed, a tray icon whose menu drives the app through a channel (no polling), and `secondary-q` / `secondary-w` shortcuts.
 1. App shell:

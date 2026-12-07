@@ -178,6 +178,7 @@ pub(crate) async fn run_folder(
         retry_now: args.retry_now,
         new_folder_limit: args.new_folder_limit,
         adopt,
+        conflict_stage: crate::conflicts::stage_dir(folder.journal),
         ..SyncOptions::default()
     };
     let mut report = run_once(folder, remote, &opts, &cancel).await?;
@@ -408,9 +409,15 @@ fn print_report(r: &Report, dry_run: bool, out: &mut impl Write) -> anyhow::Resu
     for c in &r.plan.conflicts {
         writeln!(
             out,
-            "conflict: {} ({:?}); left as it is on both sides",
+            "conflict: {} ({}); left as it is on both sides",
             p(&c.path),
-            c.kind
+            engine::conflicts::kind_name(&c.kind)
+        )?;
+    }
+    if !r.plan.conflicts.is_empty() && !dry_run {
+        writeln!(
+            out,
+            "`bsync conflicts` shows them, `bsync resolve` settles one."
         )?;
     }
     for pr in &r.plan.problems {

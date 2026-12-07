@@ -9,11 +9,14 @@
 //!   and the per-folder scheduler ([`runner`]).
 //! - Choosing what to sync ([`selective`]), and taking over a folder from
 //!   the official client ([`adopt`], [`official_config`]).
+//! - Conflicts the user decides: recorded, staged and resolved
+//!   ([`conflicts`]).
 //!
 //! See `docs/ARCHITECTURE.md` and `docs/RECONCILER.md`.
 
 pub mod adopt;
 pub mod config;
+pub mod conflicts;
 pub mod discovery;
 pub mod exec;
 pub mod hash;

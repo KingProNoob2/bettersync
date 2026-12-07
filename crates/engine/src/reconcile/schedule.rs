@@ -331,7 +331,8 @@ impl Scheduler<'_, '_> {
                         Content::Nothing => {}
                         Content::Mkdir(_) | Content::RecordDir => creates.push(Act::Create(n)),
                         Content::Upload | Content::Download | Content::Record => {
-                            if node.base.is_some() {
+                            if node.base.is_some() && node.local.is_some() && node.remote.is_some()
+                            {
                                 transfers.push(Act::Transfer(n));
                             } else {
                                 creates.push(Act::Create(n));

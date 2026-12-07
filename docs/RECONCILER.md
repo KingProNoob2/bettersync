@@ -70,6 +70,8 @@ Each node gets a final parent and name. A node moved on one side takes that side
 
 "Nothing changed on the other side" is checked recursively. For the node itself, it means not moved and (for files) same content. For a folder, every child of the base and every child the folder ends up with must be deletable too. A file created in the folder on the other side, or moved into it there, makes it not deletable. A child moved *out* on the side where the folder is gone is fine: it moves out on the other side before the folder is deleted.
 
+**Partial base rows.** A base row may have only one side's state (conflict resolutions write them, see [ARCHITECTURE.md](ARCHITECTURE.md#conflicts)). It means the item isn't on the other side yet. Missing there is not a deletion: the node is `Live`, its content step creates it on that side (upload or mkdir, download or mkdir), and a folder with such a child is not deletable on that side. Only a side the base knows can be "gone".
+
 A remote delete needs the `D` permission on the top-most deleted item; otherwise it's a `ReadOnly { action: "delete" }` problem.
 
 ### 4. Names and permissions

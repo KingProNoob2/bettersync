@@ -318,6 +318,40 @@ fn apply(tx: &Transaction<'_>, ops: &[Op]) -> Result<()> {
                 tx.prepare_cached("DELETE FROM selective WHERE path = ?1")?
                     .execute([path.as_str()])?;
             }
+            Op::PutConflict(c) => {
+                let kind = |k: crate::Kind| match k {
+                    crate::Kind::File => 0,
+                    crate::Kind::Dir => 1,
+                };
+                let l = c.local.as_ref();
+                let r = c.remote.as_ref();
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO conflicts (path, kind, local_path, local_kind,
+                        local_size, local_mtime, remote_path, remote_kind, remote_size,
+                        remote_mtime, remote_etag, found_at, staged, staged_etag)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                )?
+                .execute(params![
+                    c.path.as_str(),
+                    c.kind,
+                    l.map(|s| s.path.as_str()),
+                    l.map(|s| kind(s.kind)),
+                    l.map(|s| to_sql_u64(s.size)),
+                    l.map(|s| s.mtime),
+                    r.map(|s| s.path.as_str()),
+                    r.map(|s| kind(s.kind)),
+                    r.map(|s| to_sql_u64(s.size)),
+                    r.map(|s| s.mtime),
+                    r.and_then(|s| s.etag.as_deref()),
+                    c.found_at,
+                    c.staged.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    c.staged_etag.as_deref(),
+                ])?;
+            }
+            Op::RemoveConflict(path) => {
+                tx.prepare_cached("DELETE FROM conflicts WHERE path = ?1")?
+                    .execute([path.as_str()])?;
+            }
         }
     }
     Ok(())

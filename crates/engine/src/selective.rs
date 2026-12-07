@@ -299,7 +299,7 @@ pub async fn include(journal: &Journal, path: &SyncPath) -> Result<(), Selective
 
 /// Move `path` to the trash. Unlike the executor's deletes, never deletes
 /// instead: the user may still want the local copy.
-fn move_to_trash(path: &Path, trash: &Trash) -> Result<(), String> {
+pub(crate) fn move_to_trash(path: &Path, trash: &Trash) -> Result<(), String> {
     match trash {
         Trash::System => platform::move_to_trash(path).map_err(|e| e.to_string()),
         Trash::Folder(dir) => {

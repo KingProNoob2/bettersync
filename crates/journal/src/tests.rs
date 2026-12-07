@@ -306,6 +306,7 @@ fn migrates_a_version_1_journal() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "DROP TABLE pending_downloads; DROP TABLE errors; DROP TABLE selective;
+         DROP TABLE conflicts;
          PRAGMA user_version = 1;",
     )
     .unwrap();
@@ -405,4 +406,48 @@ fn selective_states() {
     ])
     .unwrap();
     assert_eq!(j.selective().unwrap(), vec![approved]);
+}
+
+#[test]
+fn conflict_records() {
+    use crate::{ConflictRecord, ConflictSide};
+    let (_d, j) = open();
+    let c = ConflictRecord {
+        path: p("a/b.txt"),
+        kind: "both-modified".into(),
+        local: Some(ConflictSide {
+            path: p("a/b.txt"),
+            kind: Kind::File,
+            size: 3,
+            mtime: 1_700_000_000,
+            etag: None,
+        }),
+        remote: Some(ConflictSide {
+            path: p("a/b.txt"),
+            kind: Kind::File,
+            size: 5,
+            mtime: 1_700_000_100,
+            etag: Some("e7".into()),
+        }),
+        found_at: 1_700_000_200,
+        staged: Some("/tmp/stage/b.txt".into()),
+        staged_etag: Some("e7".into()),
+    };
+    let gone = ConflictRecord {
+        path: p("z"),
+        kind: "deleted-on-server".into(),
+        remote: None,
+        staged: None,
+        staged_etag: None,
+        ..c.clone()
+    };
+    j.write_blocking(vec![
+        Op::PutConflict(c.clone()),
+        Op::PutConflict(gone.clone()),
+    ])
+    .unwrap();
+    assert_eq!(j.conflicts().unwrap(), vec![c, gone]);
+    j.write_blocking(vec![Op::RemoveConflict(p("a/b.txt"))])
+        .unwrap();
+    assert_eq!(j.conflicts().unwrap().len(), 1);
 }

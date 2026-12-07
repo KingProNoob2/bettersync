@@ -63,6 +63,9 @@ pub struct SyncOptions {
     /// client, or copied): a file on both sides with the same size and
     /// modification time is the same file when no checksum says otherwise.
     pub adopt: bool,
+    /// Download the server version of conflicted files into this folder,
+    /// so the user can compare (see [`crate::conflicts`]). `None`: don't.
+    pub conflict_stage: Option<PathBuf>,
 }
 
 impl Default for SyncOptions {
@@ -77,6 +80,7 @@ impl Default for SyncOptions {
             case_sensitive: None,
             new_folder_limit: Some(DEFAULT_NEW_FOLDER_LIMIT),
             adopt: false,
+            conflict_stage: None,
         }
     }
 }
@@ -357,7 +361,12 @@ pub async fn sync_once<R: Remote>(
         new_large_folders,
         elapsed: Duration::ZERO,
     };
-    if opts.dry_run || (report.plan.guard.is_some() && !opts.confirmed) {
+    if opts.dry_run {
+        report.elapsed = began.elapsed();
+        return Ok(report);
+    }
+    let conflicts = crate::conflicts::record(journal, &report.plan, unix_now()).await?;
+    if report.plan.guard.is_some() && !opts.confirmed {
         report.elapsed = began.elapsed();
         return Ok(report);
     }
@@ -402,6 +411,9 @@ pub async fn sync_once<R: Remote>(
     }
     let outcome = executor.run(&report.plan, &held, cancel).await;
     record_errors(journal, &report.plan, &outcome, &errors, now)?;
+    if let Some(dir) = &opts.conflict_stage {
+        crate::conflicts::stage(journal, remote, dir, conflicts, cancel).await;
+    }
     report.outcome = Some(outcome);
     report.elapsed = began.elapsed();
     Ok(report)

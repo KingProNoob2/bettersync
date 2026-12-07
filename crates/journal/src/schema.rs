@@ -77,6 +77,24 @@ const MIGRATIONS: &[&str] = &[
         state  INTEGER NOT NULL,                   -- 0 excluded, 1 undecided, 2 approved
         size   INTEGER                             -- bytes, when it was found (undecided)
     ) WITHOUT ROWID;",
+    // 4: conflicts waiting for the user, with the server copy staged for
+    // looking at.
+    "CREATE TABLE conflicts (
+        path          TEXT PRIMARY KEY NOT NULL,   -- as the reconciler reports it
+        kind          TEXT NOT NULL,               -- 'both-modified', 'deleted-here', ...
+        local_path    TEXT,                        -- where it is here, if anywhere
+        local_kind    INTEGER,                     -- 0 file, 1 directory
+        local_size    INTEGER,
+        local_mtime   INTEGER,                     -- Unix seconds
+        remote_path   TEXT,                        -- where it is on the server, if anywhere
+        remote_kind   INTEGER,
+        remote_size   INTEGER,
+        remote_mtime  INTEGER,
+        remote_etag   TEXT,
+        found_at      INTEGER NOT NULL,            -- Unix seconds
+        staged        TEXT,                        -- the server copy, downloaded to look at
+        staged_etag   TEXT                         -- the version staged
+    ) WITHOUT ROWID;",
 ];
 
 /// The schema version this build writes.

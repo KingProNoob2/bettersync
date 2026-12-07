@@ -43,6 +43,14 @@ impl Node<'_> {
         }
     }
 
+    /// The base has a state for `side`: it was synced there.
+    pub(super) fn known_on(&self, side: Side) -> bool {
+        self.base.is_some_and(|b| match side {
+            Side::Local => b.local.is_some(),
+            Side::Remote => b.remote.is_some(),
+        })
+    }
+
     pub(super) fn side_place(&self, side: Side) -> Option<&Place> {
         match side {
             Side::Local => self.local_place.as_ref(),

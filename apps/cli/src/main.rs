@@ -4,6 +4,7 @@
 
 mod adopt;
 mod commands;
+mod conflicts;
 mod daemon;
 mod format;
 mod scan;
@@ -209,6 +210,36 @@ enum Command {
         /// The folder, relative to the sync folder.
         path: String,
     },
+    /// List the conflicts the last sync run left: items changed on both
+    /// sides, kept as they are until you choose. No network needed.
+    Conflicts {
+        /// The local folder.
+        local: PathBuf,
+        /// The server folder it syncs with.
+        remote: String,
+    },
+    /// Settle a conflict, then sync to carry it out.
+    ///
+    /// `--keep local` keeps this computer's version (the server's goes to
+    /// its trash bin or is overwritten as a new version), `--keep server`
+    /// keeps the server's (yours goes to the trash), `--keep both` renames
+    /// yours to a conflict copy next to it and keeps both.
+    Resolve {
+        /// The local folder.
+        local: PathBuf,
+        /// The server folder it syncs with.
+        remote: String,
+        /// The item in conflict, as `bsync conflicts` lists it (or where it
+        /// is now on either side).
+        path: String,
+        /// Whose version to keep.
+        #[arg(long, value_enum)]
+        keep: Keep,
+        /// Extra ignore patterns, one per line (sync-exclude.lst format):
+        /// the same as for `bsync sync`.
+        #[arg(long, value_name = "FILE")]
+        exclude: Option<PathBuf>,
+    },
     /// Take over a folder that already has the files, without downloading
     /// them again: one synced by the official Nextcloud client (its journal
     /// is read), or a copy.
@@ -284,6 +315,27 @@ fn main() -> ExitCode {
 const REPORT_TARGET: &str = "bsync::report";
 
 /// What every command needs: directories, the secret store, the chosen account.
+/// `bsync resolve --keep`.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum Keep {
+    /// This computer's version.
+    Local,
+    /// The server's version.
+    Server,
+    /// Both: yours becomes a conflict copy.
+    Both,
+}
+
+impl From<Keep> for engine::conflicts::Resolution {
+    fn from(k: Keep) -> Self {
+        match k {
+            Keep::Local => Self::KeepLocal,
+            Keep::Server => Self::KeepServer,
+            Keep::Both => Self::KeepBoth,
+        }
+    }
+}
+
 pub(crate) struct Ctx {
     pub(crate) dirs: AppDirs,
     pub(crate) secrets: Secrets,
