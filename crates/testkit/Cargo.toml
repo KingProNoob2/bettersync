@@ -9,6 +9,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+engine.workspace = true
+hex.workspace = true
+sha1.workspace = true
+sync-path.workspace = true
 
 [lints]
 workspace = true

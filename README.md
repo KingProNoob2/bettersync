@@ -3,7 +3,7 @@
 A fast, reliable, cross-platform desktop sync client for [Nextcloud](https://nextcloud.com),
 written entirely in Rust, with a native GPU-rendered interface built on [GPUI](https://crates.io/crates/gpui).
 
-> **Status: early development (Phase 2 of 10 done).** Nothing syncs yet. The protocol client works: `bsync` can log in, list, upload and download files, and watch for server changes. The local layer is in place: the journal, the parallel scanner (`bsync scan`), ignore rules and the hasher. See [docs/PLAN.md](docs/PLAN.md).
+> **Status: early development (Phase 3 of 10 done).** Nothing syncs yet. The protocol client works: `bsync` can log in, list, upload and download files, and watch for server changes. The local layer is in place: the journal, the parallel scanner (`bsync scan`), ignore rules and the hasher. The reconciler decides what a sync does and is tested cell by cell and with random histories ([docs/RECONCILER.md](docs/RECONCILER.md)); the executor that carries its plans out is next. See [docs/PLAN.md](docs/PLAN.md).
 >
 > BetterSync is an independent project and is not affiliated with or endorsed by Nextcloud GmbH.
 
@@ -27,7 +27,7 @@ written entirely in Rust, with a native GPU-rendered interface built on [GPUI](h
 | `apps/cli` | `bsync` command-line client |
 | `apps/desktop` | Desktop app: GPUI window and tray icon (`bettersync` binary) |
 | `docker/` | Local Nextcloud with notify_push for integration tests |
-| `docs/` | Plan and architecture |
+| `docs/` | Plan, architecture and the reconciler's decision table |
 
 ## Building
 

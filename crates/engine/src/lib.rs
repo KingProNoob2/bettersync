@@ -10,5 +10,6 @@ pub mod config;
 pub mod hash;
 pub mod ignore;
 pub mod local;
+pub mod reconcile;
 
 pub use config::{Account, Config, ConfigError, FolderConfig};

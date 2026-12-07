@@ -18,7 +18,7 @@ apps/desktop ──┐
 apps/cli ──────┘      │   ├──► nc-api
                       │   └──► sync-path
                       └──► platform
-testkit ──► (implements engine's traits; dev-dependency only)
+testkit ──► engine, sync-path (in-memory fakes; dev-dependency only)
 ```
 
 | Crate | Responsibility | Must not |
@@ -28,10 +28,10 @@ testkit ──► (implements engine's traits; dev-dependency only)
 | `journal` | SQLite schema, migrations, typed queries for one sync folder | Do network I/O or make sync decisions |
 | `engine` | Discovery, reconciler, executor, watchers, scheduler, `EngineHandle` | Depend on GPUI or any UI |
 | `platform` | OS specifics behind small APIs: directories, logging, keychain, trash, FS probes, power and network events | Contain sync logic |
-| `testkit` | In-memory filesystem and server fakes, scenario DSL | Be a normal dependency (dev-dependency only) |
+| `testkit` | In-memory file system, server and journal, and a model executor for reconciler tests | Be a normal dependency (dev-dependency only) |
 | `apps/*` | Wiring, argument parsing, presentation | Contain sync logic |
 
-### Engine internals (planned)
+### Engine internals (the reconciler exists; the rest is planned)
 
 ```
 LocalWatcher ─┐
@@ -66,6 +66,17 @@ One SQLite database per sync folder, in the data directory (`journal` crate).
 - **Hasher** (`engine::hash`): SHA-1 on a small thread pool, returning a future. Size, mtime and inode are compared before and after, and a file that changed while it was read is reported as `Changed`, not given a checksum. The result is the `SHA1:<hex>` form that Nextcloud stores.
 - **Platform** (`platform::fs`): `file_identity` (inode on Unix; the volume serial and file index on Windows, through `file-id`), `is_case_sensitive(dir)` (creates and looks up a probe file named `.~bsync-case-probe-…`, which the built-in rules ignore) and `move_to_trash` (`NSFileManager` on macOS, so there's no Finder automation prompt; the Recycle Bin on Windows; the freedesktop trash on Linux).
 - `bsync scan <dir> [--list] [--hash] [--exclude FILE]` runs all of this on a folder and prints counts, problems and timings.
+
+## Reconciler
+
+`engine::reconcile` decides what a sync run does: `reconcile(input, options) -> Plan`. It is pure, with no I/O, no clock and no randomness. The full description and the decision table are in [RECONCILER.md](RECONCILER.md). In short:
+
+- **Files:** `mod.rs` (types and entry points), `build.rs` (matching items to nodes, placement, move cycles), `decide.rs` (deletions, clashes, permissions, content, conflicts), `schedule.rs` (ordering against simulated trees, dependencies, swaps, folder ETags).
+- **Identity:** local items match the journal by `(device, inode)`, remote items by `oc:fileid`, then by path. That's how moves are found and executed as moves.
+- **Nothing is deleted unless nothing changed on the other side**, checked recursively through folders. Anything else is a conflict, and conflicts are left exactly as they are.
+- **The plan is executable as given.** Every op's paths are where things are when it runs, every op lists the ops it depends on, and swaps go through a temporary name. `testkit::World` applies plans with strict checks to prove it.
+- **Two passes with checksums.** `hash_candidates()` lists the local files whose checksum could change the plan. The engine hashes only those, then reconciles again.
+- **Tests:** a named test per decision-table cell (`engine/tests/decision_table.rs`) and proptest properties over random histories (`engine/tests/convergence.rs`).
 
 ## nc-api (protocol client)
 

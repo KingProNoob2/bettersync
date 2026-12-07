@@ -305,6 +305,23 @@ Each phase ends with something that runs and is tested. Rough durations assume o
 
 **Done when:** the decision table is fully covered and the property tests run thousands of cases clean.
 
+**Status (2026-12-07): done.**
+- `engine::reconcile` is the reconciler: a pure `reconcile(input, options) -> Plan`, plus `hash_candidates()` for the files worth hashing before a second, exact pass. How it works, and the full decision table, is in [RECONCILER.md](RECONCILER.md).
+- New crate `testkit` (dev-dependency only): an in-memory file system, server and journal, and `World`, which scans, plans and applies plans with strict precondition checks.
+- **Decision table:** 59 named tests, one per cell (`crates/engine/tests/decision_table.rs`). Each one also runs the plan to quiescence and checks that both sides agree.
+- **Property tests:** random histories of edits on both sides, on case-sensitive and case-insensitive disks, plus edits made while a plan runs. Checked: no refused op, quiescence, a second run that plans nothing, convergence, completeness and no lost content. 100,000 cases per property pass in about 50 s (release build); the default run is 512.
+- **Speed:** reconciling 101k items takes about 0.17 s when nothing changed and 0.36 s when everything is new (M-series Mac, release build).
+- Checked on Linux (docker, `rust:1.100`): fmt, clippy `-D warnings` and every test pass.
+- Decisions made along the way:
+  - Q1 and Q2 ask (§7, §8). So does every other "deleted on one side, changed or moved on the other" case, including a file moved into a folder the other side deleted. A move counts as a change.
+  - A plan never deletes what it can't see: subtrees that couldn't be read are left alone and make the plan incomplete, and a remote folder delete carries the folder's ETag (`If-Match`). When the plan's own earlier ops changed something inside that folder, the ETag is unknown in advance, so the executor lists the folder again before deleting it.
+  - The mass-delete guard (§3.3) trips at more than 500 deletions, or more than 25 % of the journal **and at least 10**. Without the minimum, deleting 2 of 5 files would trip it.
+  - A guard doesn't empty the plan: the full plan comes back with the guard set, so the UI can show what would happen.
+  - Items blocked by a conflict or problem elsewhere are listed as `held`, so the UI can say what they wait for.
+- Not done, and why:
+  - The executor traits that `testkit` will implement arrive with the executor in Phase 4. Until then `testkit` has its own model executor, which the real one must match.
+  - `insta` snapshots of plans (§6) were skipped: the table tests assert the ops directly, which reads better and doesn't go stale silently.
+
 ### Phase 4: Executor and one-shot sync (≈2 weeks)
 1. Op runner with a concurrency limit, cancellation and progress events.
 2. Atomic downloads, guarded uploads (`If-Match`), bulk and chunked routing, and resumable uploads.
@@ -420,9 +437,9 @@ A conflicted path goes into the `conflicts` table and is **paused**. The local f
 | Modified | Modified, different content | **Ask:** Keep mine (upload with `If-Match`), Keep server (local copy goes to the trash), or Keep both (local renamed to `name (conflict <device> <date>).ext` and uploaded) |
 | Created | Created at the same path, different content | **Ask**, same choices |
 | Modified | Deleted | **Ask:** Re-upload mine, or Delete (local copy goes to the trash) |
-| Deleted | Modified | Proposed: **restore the server version automatically** and notify, because it's safe and loses nothing. *(Open question Q1)* |
+| Deleted | Modified | **Ask:** Restore the server version, or Delete it on the server too (it goes to the server's trash bin). *(Decided, Q1)* |
 | File | Became a directory, or the other way round | **Ask** |
-| Renamed to A | Renamed to B | Proposed: **apply the server name** and notify. *(Open question Q2)* |
+| Renamed to A | Renamed to B | **Ask:** Keep the local name or the server name. *(Decided, Q2)* |
 | Edited | Renamed | Not a conflict: apply both (rename, then upload) |
 | Edited inside a folder | Folder deleted | **Ask** for the edited files. The folder is kept until that is resolved |
 
@@ -432,8 +449,8 @@ Notifications: one OS notification per sync run that produced conflicts (not one
 
 ## 8. Open questions
 
-- **Q1:** For "deleted locally, modified on the server", is automatic restore with a notification OK, or should this also ask?
-- **Q2:** For "renamed differently on both sides", is "server name wins, notify" OK, or should this ask?
+- ~~Q1~~ **Decided (2026-12-07):** "deleted locally, modified on the server" asks, like the other conflicts.
+- ~~Q2~~ **Decided (2026-12-07):** "renamed differently on both sides" asks which name to keep.
 - **Q3:** For distribution, do you have, or plan to get, an Apple Developer account (needed for signing and notarization) and a Windows code-signing certificate? Without them users get Gatekeeper and SmartScreen warnings.
 - **Q4:** Where will the repo be hosted (GitHub? Codeberg?), and is it public from day one?
 - **Q5:** Should the project name and bundle identifier stay `BetterSync` / `…bettersync`? The name should not suggest it's an official Nextcloud product.

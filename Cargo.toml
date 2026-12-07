@@ -11,12 +11,13 @@ repository = "https://github.com/OWNER/bettersync" # TODO(Q4): set once hosting 
 publish = false
 
 [workspace.dependencies]
-# Internal crates (testkit gets an entry once something depends on it)
+# Internal crates
 engine = { path = "crates/engine" }
 journal = { path = "crates/journal" }
 nc-api = { path = "crates/nc-api" }
 platform = { path = "crates/platform" }
 sync-path = { path = "crates/sync-path" }
+testkit = { path = "crates/testkit" }
 
 # External crates (add here first, then `dep.workspace = true` in the crate)
 anyhow = "1"
@@ -39,6 +40,7 @@ httpdate = "1"
 keyring = "4"
 open = "5"
 percent-encoding = "2"
+proptest = "1"
 quick-xml = { version = "0.41", features = ["async-tokio"] }
 rayon = "1"
 # TLS: rustls with the aws-lc-rs provider (post-quantum key exchange,
