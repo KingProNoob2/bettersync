@@ -33,8 +33,14 @@ globset = "0.4"
 # Network interface addresses, to notice network changes (platform::events).
 if-addrs = "0.15"
 # GPUI is pre-1.0 and makes breaking changes between minor releases: pin exactly
-# and upgrade deliberately.
-gpui = "=0.2.2"
+# and upgrade deliberately. Zed's last crates.io release (0.2.2) is a year old;
+# gpui-component builds on `gpui-pre`, snapshots of Zed's gpui republished by
+# gpui-component's maintainer. The two are upgraded together, in one commit.
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-component = "=0.13.0"
+# The platform backends (AppKit, Win32, Wayland and X11) and the icon set.
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "wayland", "x11"] }
+gpui-kit-assets = "=0.13.0"
 hex = "0.4"
 httpdate = "1"
 # Secrets: macOS Keychain, Windows Credential Manager, Secret Service over

@@ -205,9 +205,24 @@ impl Outcome {
     }
 }
 
-/// Progress, for the CLI and later the UI.
+/// A transfer the executor is about to run, for a progress display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedTransfer {
+    /// Index in the plan.
+    pub op: usize,
+    /// The file.
+    pub path: SyncPath,
+    /// An upload (else a download).
+    pub upload: bool,
+    /// Its size in bytes.
+    pub size: u64,
+}
+
+/// Progress, for the CLI and the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// The run's transfers, sent once before the first op starts.
+    Planned(Vec<PlannedTransfer>),
     /// An op started.
     Started {
         /// Index in the plan.

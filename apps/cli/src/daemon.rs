@@ -100,7 +100,7 @@ pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> an
 /// A line for the log, or `None` for runs that changed nothing.
 fn describe(event: &RunnerEvent) -> Option<String> {
     match event {
-        RunnerEvent::Started { .. } => None,
+        RunnerEvent::Started { .. } | RunnerEvent::Exec(_) => None,
         RunnerEvent::Finished(report) => summary(report),
         RunnerEvent::Failed { error, retry_in } => Some(format!(
             "sync failed: {error}; retrying in {}",

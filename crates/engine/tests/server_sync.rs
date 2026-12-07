@@ -562,6 +562,7 @@ async fn soak_with_the_runner() {
                     }
                     RunnerEvent::Failed { error, .. } => failed.lock().unwrap().push(error),
                     RunnerEvent::Guard(g) => failed.lock().unwrap().push(format!("{g:?}")),
+                    RunnerEvent::Exec(_) => {}
                 }
             }
         })

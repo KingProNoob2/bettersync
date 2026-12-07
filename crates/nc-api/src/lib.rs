@@ -27,7 +27,7 @@ mod xml;
 pub use client::{Client, Credentials};
 pub use dav::{Checksum, Depth, Entry, EntryKind, Lock, Permissions, PutOptions, PutResult};
 pub use error::{Error, ErrorClass, Result};
-pub use ocs::{Capabilities, ServerInfo, ServerStatus, UserInfo};
+pub use ocs::{Capabilities, Quota, ServerInfo, ServerStatus, UserInfo};
 pub use push::{PushEvent, PushListener};
 pub use retry::{Backoff, RetryPolicy};
 

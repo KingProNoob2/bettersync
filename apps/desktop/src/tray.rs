@@ -1,27 +1,43 @@
-//! The tray (menu bar) icon and its menu.
+//! The tray (menu bar) icon: its picture shows the overall state, a left
+//! click opens the popover under it, and a right click opens its menu.
 //!
-//! tray-icon reports menu clicks through a process-wide handler that may run
-//! on any thread. The handler only forwards a [`TrayCommand`] into a channel;
-//! a task on GPUI's main thread awaits that channel and acts on it. Nothing
-//! polls, so the idle app does no periodic wakeups.
+//! tray-icon reports clicks through process-wide handlers that may run on
+//! any thread. They only forward a [`TrayCommand`] into a channel; a task on
+//! GPUI's main thread awaits it. Nothing polls.
 
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{App, Global};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::tray_image;
+use crate::app;
+use crate::tray_image::{self, Badge};
+use engine::supervisor::Overall;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum TrayCommand {
-    Open,
+    /// Left click: the popover, under the icon (physical pixels).
+    Popover {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    },
+    PauseResume,
+    SyncNow,
+    Settings,
+    Conflicts,
     Quit,
 }
 
-/// Keeps the tray icon alive for the lifetime of the app.
+/// Keeps the tray icon and its menu alive, for updating them.
 struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
+    status: MenuItem,
+    pause: MenuItem,
+    conflicts: MenuItem,
+    shown: Option<Overall>,
 }
 
 impl Global for Tray {}
@@ -35,66 +51,176 @@ impl std::fmt::Display for TrayError {
     }
 }
 
-/// Create the tray icon. Must run on the main thread, inside GPUI's event loop.
-pub(crate) fn install(cx: &mut App) -> Result<(), TrayError> {
-    let open = MenuItem::new("Open BetterSync", true, None);
-    let quit = MenuItem::new("Quit BetterSync", true, None);
-    let menu = Menu::new();
-    menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit])
-        .map_err(|e| TrayError(format!("building tray menu: {e}")))?;
-
-    let ids: [(MenuId, TrayCommand); 2] = [
-        (open.id().clone(), TrayCommand::Open),
-        (quit.id().clone(), TrayCommand::Quit),
-    ];
-    let (tx, mut rx) = mpsc::unbounded::<TrayCommand>();
-    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
-        if let Some((_, cmd)) = ids.iter().find(|(id, _)| *id == event.id) {
-            // Fails only once the app is shutting down; nothing to do then.
-            let _ = tx.unbounded_send(*cmd);
-        }
-    })));
-
-    cx.spawn(async move |cx| {
-        while let Some(cmd) = rx.next().await {
-            tracing::debug!(?cmd, "tray command");
-            let handled = cx.update(|cx| match cmd {
-                TrayCommand::Open => crate::main_window::open_or_focus(cx),
-                TrayCommand::Quit => crate::quit(cx),
-            });
-            if handled.is_err() {
-                break; // app is gone
-            }
-        }
-    })
-    .detach();
-
-    let icon = tray_icon()?;
-    let builder = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("BetterSync");
-    // macOS: a template image is tinted by the system to match the menu bar.
-    #[cfg(target_os = "macos")]
-    let builder = builder.with_icon_templated(icon);
-    #[cfg(not(target_os = "macos"))]
-    let builder = builder.with_icon(icon);
-    let tray = builder
-        .build()
-        .map_err(|e| TrayError(format!("creating tray icon: {e}")))?;
-
-    cx.set_global(Tray { _icon: tray });
-    Ok(())
+fn badge(o: Overall) -> Badge {
+    match o {
+        Overall::NoFolders | Overall::Synced => Badge::None,
+        Overall::Syncing => Badge::Dots,
+        Overall::Paused => Badge::Pause,
+        Overall::Offline => Badge::Slash,
+        Overall::Conflict => Badge::Exclaim,
+        Overall::Error => Badge::Cross,
+    }
 }
 
-fn tray_icon() -> Result<Icon, TrayError> {
-    // macOS menu bar icons are monochrome templates; elsewhere use the brand
-    // colour, which reads on both light and dark taskbars.
+fn icon(o: Overall) -> Result<Icon, TrayError> {
+    // macOS menu bar icons are monochrome templates; elsewhere use the
+    // brand colour, which reads on both light and dark taskbars.
     let colour = if cfg!(target_os = "macos") {
         [0, 0, 0]
     } else {
         [0x25, 0x63, 0xeb]
     };
     let size = tray_image::SIZE;
-    Icon::from_rgba(tray_image::cloud_rgba(colour), size, size)
+    Icon::from_rgba(tray_image::icon_rgba(colour, badge(o)), size, size)
         .map_err(|e| TrayError(format!("tray icon image: {e}")))
+}
+
+/// Create the tray icon. Must run on the main thread, inside GPUI's event loop.
+pub(crate) fn install(cx: &mut App) -> Result<(), TrayError> {
+    let status = MenuItem::new("Starting…", false, None);
+    let pause = MenuItem::new("Pause syncing", true, None);
+    let sync_now = MenuItem::new("Sync now", true, None);
+    let settings = MenuItem::new("Settings…", true, None);
+    let conflicts = MenuItem::new("Resolve conflicts…", false, None);
+    let quit = MenuItem::new("Quit BetterSync", true, None);
+    let menu = Menu::new();
+    menu.append_items(&[
+        &status,
+        &PredefinedMenuItem::separator(),
+        &pause,
+        &sync_now,
+        &PredefinedMenuItem::separator(),
+        &conflicts,
+        &settings,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ])
+    .map_err(|e| TrayError(format!("building tray menu: {e}")))?;
+
+    let ids: Vec<(MenuId, TrayCommand)> = vec![
+        (pause.id().clone(), TrayCommand::PauseResume),
+        (sync_now.id().clone(), TrayCommand::SyncNow),
+        (settings.id().clone(), TrayCommand::Settings),
+        (conflicts.id().clone(), TrayCommand::Conflicts),
+        (quit.id().clone(), TrayCommand::Quit),
+    ];
+    let (tx, mut rx) = mpsc::unbounded::<TrayCommand>();
+    let menu_tx = tx.clone();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+        if let Some((_, cmd)) = ids.iter().find(|(id, _)| *id == event.id) {
+            // Fails only once the app is shutting down; nothing to do then.
+            let _ = menu_tx.unbounded_send(*cmd);
+        }
+    })));
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            rect,
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            let _ = tx.unbounded_send(TrayCommand::Popover {
+                x: rect.position.x,
+                y: rect.position.y,
+                w: f64::from(rect.size.width),
+                h: f64::from(rect.size.height),
+            });
+        }
+    }));
+
+    cx.spawn(async move |cx| {
+        while let Some(cmd) = rx.next().await {
+            tracing::debug!(?cmd, "tray command");
+            cx.update(|cx| run(cmd, cx));
+        }
+    })
+    .detach();
+
+    let builder = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("BetterSync");
+    // macOS: a template image is tinted by the system to match the menu bar.
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_icon_templated(icon(Overall::Synced)?);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.with_icon(icon(Overall::Synced)?);
+    let tray = builder
+        .build()
+        .map_err(|e| TrayError(format!("creating tray icon: {e}")))?;
+
+    cx.set_global(Tray {
+        icon: tray,
+        status,
+        pause,
+        conflicts,
+        shown: None,
+    });
+    update(cx);
+    let model = app::status_model(cx);
+    cx.observe(&model, |_, cx| update(cx)).detach();
+    Ok(())
+}
+
+fn run(cmd: TrayCommand, cx: &mut App) {
+    match cmd {
+        TrayCommand::Popover { x, y, w, h } => crate::popover::toggle((x, y, w, h), cx),
+        TrayCommand::PauseResume => {
+            let paused = app::status(cx)
+                .folders
+                .iter()
+                .all(|f| f.state == engine::supervisor::SyncState::Paused);
+            let done = app::engine(cx).set_paused(None, !paused);
+            cx.spawn(async move |_| {
+                if let Err(e) = done.await {
+                    tracing::error!("pausing: {e}");
+                }
+            })
+            .detach();
+        }
+        TrayCommand::SyncNow => app::engine(cx).sync_now(None),
+        TrayCommand::Settings => crate::settings::open(cx),
+        TrayCommand::Conflicts => crate::issues::open_conflicts(cx),
+        TrayCommand::Quit => crate::quit(cx),
+    }
+}
+
+/// Bring the icon and menu in line with the status.
+fn update(cx: &mut App) {
+    let status = app::status(cx);
+    let overall = status.overall();
+    let text = crate::format::overall(&status);
+    let all_paused = !status.folders.is_empty()
+        && status
+            .folders
+            .iter()
+            .all(|f| f.state == engine::supervisor::SyncState::Paused);
+    let conflicts: usize = status.folders.iter().map(|f| f.conflicts).sum();
+    let Some(tray) = cx.try_global::<Tray>() else {
+        return;
+    };
+    tray.status.set_text(&text);
+    tray.pause.set_text(if all_paused {
+        "Resume syncing"
+    } else {
+        "Pause syncing"
+    });
+    tray.pause.set_enabled(!status.folders.is_empty());
+    tray.conflicts.set_enabled(conflicts > 0);
+    let _ = tray.icon.set_tooltip(Some(format!("BetterSync: {text}")));
+    if tray.shown != Some(overall) {
+        match icon(overall) {
+            #[cfg(target_os = "macos")]
+            Ok(i) => {
+                let _ = tray.icon.set_icon_templated(Some(i));
+            }
+            #[cfg(not(target_os = "macos"))]
+            Ok(i) => {
+                let _ = tray.icon.set_icon(Some(i));
+            }
+            Err(e) => tracing::error!("{e}"),
+        }
+        cx.global_mut::<Tray>().shown = Some(overall);
+    }
 }

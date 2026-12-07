@@ -123,7 +123,7 @@ One SQLite database per sync folder, in the data directory (`journal` crate).
 - **Follow-ups:** files that were too new to upload, ops that found something changed, and paths waiting for an error backoff each get another run when they're due. A run that couldn't start (the server unreachable) is retried after 15 s, doubling up to 10 minutes.
 - **Wake and network changes** (`platform::SystemWatch`) are noticed once a minute by comparing snapshots. The wall clock moving much further than the monotonic clock means the computer slept. A change in the set of IP addresses means the network changed. Native notifications (NSWorkspace and NWPathMonitor, Windows power and network events, logind and NetworkManager) can replace this later.
 - **Idle,** the runner wakes only for that once-a-minute check and, without notify_push, the 30 s poll. Measured on `bsync daemon`: 0.01 s of CPU in 50 s.
-- `bsync daemon LOCAL REMOTE` runs one folder in the foreground and prints a line for every run that changed something. The `EngineHandle` that manages all configured folders arrives with the desktop app (Phase 8).
+- `bsync daemon LOCAL REMOTE` runs one folder in the foreground and prints a line for every run that changed something. The desktop app runs every configured folder through `EngineHandle` (see [Engine handle](#engine-handle)).
 
 ## Selective sync
 
@@ -167,7 +167,37 @@ Taking over a folder that already has the files, without transferring them (`eng
 | move cycle | refused: rename or move one item by hand | | |
 
 - A conflict copy is named `name (conflict <device> <YYYY-MM-DD HHMMSS>).ext` (UTC; the device name comes from `platform::device_name`).
-- CLI: `bsync conflicts LOCAL REMOTE` (from the journal, no network) and `bsync resolve LOCAL REMOTE PATH --keep local|server|both` (resolves, then syncs). Resolving from the desktop app goes through `EngineHandle` in Phase 8.
+- CLI: `bsync conflicts LOCAL REMOTE` (from the journal, no network) and `bsync resolve LOCAL REMOTE PATH --keep local|server|both` (resolves, then syncs). The desktop app resolves through `EngineHandle::resolve`, and the folder's next run carries the choice out.
+
+## Engine handle
+
+`engine::supervisor::EngineHandle` is what the desktop app holds: every folder in `config.toml`, run together. It's cheap to clone, and its calls work from any executor.
+
+- **Its own runtime.** The engine runs on two tokio worker threads; the UI thread never blocks on it. Each call spawns its work there and returns a future the UI awaits. `spawn` runs other network calls (the login) on that runtime too.
+- **One task per folder.** It opens the journal, reads the ignore rules and connects through a `Backend`. While the server can't be reached it retries, doubling from 15 s to 10 minutes. A 401 means "log in again", and the folder waits for `add_account`. Once connected, it runs a `FolderRunner` with the local watcher and notify_push. Generations stop a stopped folder's late events from touching its restarted successor.
+- **Status out:** one `EngineStatus` through a `watch` channel. It holds:
+  - accounts
+  - folders: state, last sync, conflicts, errors, waiting folders, a tripped safety check, transfers with progress
+  - the last 100 activities
+  - the overall state for the tray icon
+  Progress is published at most every 100 ms. Events that deserve a notification (new conflicts, a safety check, a lost login) go out through a `broadcast` channel.
+- **Changes in:** add or remove accounts and folders, pause, sync now, confirm a safety check, retry now, resolve conflicts, exclude and include folders. Changes to the config are saved at once. A per-folder lock makes changes to the journal (resolving, excluding) wait for the current run to end.
+- **New folders:**
+  - `add_folder` refuses a folder inside or around one already synced.
+  - It takes over an official client's folder (`adopt`).
+  - It records `exclude` before the first run, so those folders are never downloaded.
+  - `browse` lists a server's folders before the folder exists, for the setup wizard.
+
+## Desktop app
+
+`apps/desktop`: GPUI (`gpui-pre`) and `gpui-component`, with `tray-icon` for the tray.
+
+- **No polling.** A task follows the engine's status channel and stores each status in a GPUI entity. The tray, the popover and every window observe that entity and re-render. Tray clicks and menu items arrive through a channel from `tray-icon`'s handlers.
+- **Windows** are created on demand, one of each kind, and removed when closed. With no window open, only the tray icon is left (`ActivationPolicy::Accessory` on macOS: no Dock icon). The popover is a borderless window under the icon. `tray-icon` reports the icon's rectangle in physical pixels, and the display whose bounds contain it tells the scale.
+- **Setup:** the server's status, then Login Flow v2 in the browser, then the account goes to the engine (which keeps the app password in the keychain). Next the local and server folder, the takeover offer, and a lazy folder tree (`browse`), then `add_folder`.
+- **Preferences** the engine doesn't own (notifications, the safety threshold, the large-folder limit) are in `<config>/desktop.toml`.
+- **One instance** (`platform::instance`): a lock file, plus a loopback socket on which a second start asks the first to show itself.
+- **Debug-build hooks** for trying the app with UI automation, which only sees regular apps and can't use the user's browser: `BETTERSYNC_IN_DOCK` makes the app a regular one (Dock icon, app menu), and `BETTERSYNC_NO_BROWSER` logs the login URL instead of opening it. Release builds ignore both.
 
 ## nc-api (protocol client)
 

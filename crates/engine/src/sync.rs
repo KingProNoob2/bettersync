@@ -66,6 +66,8 @@ pub struct SyncOptions {
     /// Download the server version of conflicted files into this folder,
     /// so the user can compare (see [`crate::conflicts`]). `None`: don't.
     pub conflict_stage: Option<PathBuf>,
+    /// When the mass-delete guard stops a run.
+    pub mass_delete: crate::reconcile::MassDelete,
 }
 
 impl Default for SyncOptions {
@@ -81,6 +83,7 @@ impl Default for SyncOptions {
             new_folder_limit: Some(DEFAULT_NEW_FOLDER_LIMIT),
             adopt: false,
             conflict_stage: None,
+            mass_delete: crate::reconcile::MassDelete::default(),
         }
     }
 }
@@ -227,6 +230,7 @@ pub async fn sync_once<R: Remote>(
         }
     };
     let case_insensitive = !scan.case_sensitive;
+    let scanned = scan.dirs.clone();
 
     let mut local_items: Vec<LocalItem> = scan.entries.iter().map(LocalItem::from).collect();
     if !scan.dirs.iter().any(SyncPath::is_root) {
@@ -291,6 +295,7 @@ pub async fn sync_once<R: Remote>(
     ropts.excluded = &excluded;
     ropts.case_insensitive = case_insensitive;
     ropts.trust_size_and_mtime = opts.adopt;
+    ropts.mass_delete = opts.mass_delete;
     ropts.windows_names = cfg!(windows);
     let journal_total = base.len();
 
@@ -407,10 +412,33 @@ pub async fn sync_once<R: Remote>(
     let mut executor = Executor::new(remote, journal, &folder.root, opts.exec.clone())
         .with_local_names(local_names);
     if let Some(tx) = events {
+        let transfers = report
+            .plan
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !held.contains(i))
+            .filter_map(|(op, o)| match &o.op {
+                Op::Upload { path, local, .. } => Some(crate::exec::PlannedTransfer {
+                    op,
+                    path: path.clone(),
+                    upload: true,
+                    size: local.size,
+                }),
+                Op::Download { path, remote, .. } => Some(crate::exec::PlannedTransfer {
+                    op,
+                    path: path.clone(),
+                    upload: false,
+                    size: remote.size,
+                }),
+                _ => None,
+            })
+            .collect();
+        let _ = tx.send(Event::Planned(transfers));
         executor = executor.with_events(tx);
     }
     let outcome = executor.run(&report.plan, &held, cancel).await;
-    record_errors(journal, &report.plan, &outcome, &errors, now)?;
+    record_errors(journal, &report.plan, &outcome, &errors, &scanned, now)?;
     if let Some(dir) = &opts.conflict_stage {
         crate::conflicts::stage(journal, remote, dir, conflicts, cancel).await;
     }
@@ -649,21 +677,39 @@ async fn remote_checksums<R: Remote>(
     cancel: &CancellationToken,
 ) -> HashMap<SyncPath, (String, u64)> {
     use futures::StreamExt;
-    futures::stream::iter(paths)
-        .map(|p| async move {
-            match exec::remote_checksum(remote, p).await {
-                Ok(sum) => Some((p.clone(), sum)),
-                Err(e) => {
-                    tracing::debug!(path = %p, "not compared: {e}");
-                    None
-                }
+    use futures::stream::FuturesUnordered;
+    // A named async fn over owned paths, not a closure over borrowed ones:
+    // rustc can't prove the latter `Send` inside a spawned task.
+    async fn one<R: Remote>(remote: &R, p: SyncPath) -> Option<(SyncPath, (String, u64))> {
+        match exec::remote_checksum(remote, &p).await {
+            Ok(sum) => Some((p, sum)),
+            Err(e) => {
+                tracing::debug!(path = %p, "not compared: {e}");
+                None
             }
-        })
-        .buffer_unordered(4)
-        .take_until(cancel.cancelled())
-        .filter_map(std::future::ready)
-        .collect()
-        .await
+        }
+    }
+    let mut out = HashMap::new();
+    let mut todo = paths.iter();
+    let mut running = FuturesUnordered::new();
+    loop {
+        while running.len() < 4 {
+            let Some(p) = todo.next() else { break };
+            running.push(one(remote, p.clone()));
+        }
+        let next = tokio::select! {
+            () = cancel.cancelled() => break,
+            next = running.next() => next,
+        };
+        match next {
+            Some(Some((p, sum))) => {
+                out.insert(p, sum);
+            }
+            Some(None) => {}
+            None => break,
+        }
+    }
+    out
 }
 
 /// The path an op is about, for errors and backoff.
@@ -697,12 +743,15 @@ pub fn backoff(class: FailClass, attempts: u32) -> i64 {
 }
 
 /// Update the `errors` table: failed paths get (another) backoff, paths that
-/// went through or that the plan no longer touches are cleared.
+/// went through are cleared, and so are paths the plan no longer touches,
+/// if this run looked at them (`scanned`: the local folders it scanned). A
+/// targeted run that didn't look leaves their errors and backoffs as they are.
 fn record_errors(
     journal: &Journal,
     plan: &Plan,
     outcome: &Outcome,
     old: &[PathError],
+    scanned: &[SyncPath],
     now: i64,
 ) -> Result<(), journal::Error> {
     let old: HashMap<&SyncPath, &PathError> = old.iter().map(|e| (&e.path, e)).collect();
@@ -730,8 +779,9 @@ fn record_errors(
             }
         }
     }
+    let looked_at = |p: &SyncPath| scanned.iter().any(|d| d.is_root() || d.is_ancestor_of(p));
     for path in old.keys() {
-        if !keep.contains(path) {
+        if !keep.contains(path) && looked_at(path) {
             ops.push(journal::Op::RemoveError((*path).clone()));
         }
     }

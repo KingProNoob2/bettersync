@@ -166,6 +166,7 @@ impl Site {
                         RunnerEvent::Finished(r) => l.finished.push(*r),
                         RunnerEvent::Failed { error, .. } => l.failed.push(error),
                         RunnerEvent::Guard(g) => l.failed.push(format!("guard: {g:?}")),
+                        RunnerEvent::Exec(_) => {}
                     }
                 }
             })
@@ -272,6 +273,56 @@ async fn starts_with_a_full_sync_then_follows_both_sides() {
         "later runs are targeted"
     );
     assert_eq!(s.local_tree(), s.remote_tree());
+}
+
+/// A path waiting for its error backoff doesn't hold up the rest: other
+/// changes still sync at once, runs that don't look at the path keep its
+/// error, and "retry now" retries it at once.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_item_does_not_hold_up_other_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let site = Site::new();
+    let s = &site;
+    let locked = s.root.join("stuck/locked.txt");
+    s.write("ok.txt", "ok");
+    s.write("stuck/locked.txt", "secret");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unlock = || std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644));
+    let log = s
+        .with_runner(|tx, log| async move {
+            until("the first sync", || s.server_read("ok.txt").is_some()).await;
+            until("the failure recorded", || {
+                !s.journal.errors().unwrap().is_empty()
+            })
+            .await;
+            settled(&log, Duration::from_millis(400)).await;
+            // locked.txt now waits for its backoff (a minute or more).
+            s.write("elsewhere/later.txt", "later");
+            s.server_write("there/from-server.txt", "s");
+            until("other changes, both ways", || {
+                s.server_read("elsewhere/later.txt").is_some()
+                    && s.read("there/from-server.txt").is_some()
+            })
+            .await;
+            settled(&log, Duration::from_millis(400)).await;
+            let errors = s.journal.errors().unwrap();
+            assert_eq!(errors.len(), 1, "targeted runs elsewhere keep the error");
+            assert_eq!(errors[0].path.as_str(), "stuck/locked.txt");
+            unlock().unwrap();
+            tx.send(Trigger::RetryNow).unwrap();
+            until("the failed file, retried", || {
+                s.server_read("stuck/locked.txt").as_deref() == Some("secret")
+            })
+            .await;
+        })
+        .await;
+    let _ = unlock();
+    assert!(log.failed.is_empty(), "{:?}", log.failed);
+    assert!(
+        s.journal.errors().unwrap().is_empty(),
+        "cleared once it went through"
+    );
 }
 
 /// Idle, nothing runs: no scans, no listings beyond the poll's ETag check.

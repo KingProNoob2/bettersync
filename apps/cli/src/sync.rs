@@ -234,6 +234,7 @@ async fn show_progress(mut rx: mpsc::UnboundedReceiver<Event>) {
     let mut shown = false;
     while let Some(ev) = rx.recv().await {
         match ev {
+            Event::Planned(_) => {}
             Event::Started { .. } => started += 1,
             Event::Progress { op, done, .. } => {
                 bytes.insert(op, done);

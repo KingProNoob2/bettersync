@@ -9,7 +9,7 @@ Rust sync engine + native Rust UI with GPUI. License: GPL-3.0-or-later.
 
 | Topic | Decision |
 |---|---|
-| Language / UI | Rust everywhere: sync engine plus a [GPUI](https://crates.io/crates/gpui) interface (`gpui` pinned exactly, `gpui-component` for widgets), `tray-icon` for the tray. Switched from Tauri + Svelte on 2026-12-06: one language, no webview, and the UI calls the engine directly |
+| Language / UI | Rust everywhere: sync engine plus a [GPUI](https://crates.io/crates/gpui) interface (`gpui-pre`, a published snapshot of Zed's `gpui`, pinned exactly; `gpui-component` for widgets), `tray-icon` for the tray. Switched from Tauri + Svelte on 2026-12-06: one language, no webview, and the UI calls the engine directly |
 | License | GPL-3.0-or-later (porting logic from the official client is allowed, with attribution) |
 | Sync mode (v1) | Classic full two-way sync. Virtual files come later, on top of the same engine |
 | Platform order | macOS first. Windows and Linux are built and tested in CI from day one and polished later |
@@ -95,7 +95,7 @@ bettersync/
 | Logging | `tracing`, `tracing-subscriber`, `tracing-appender` |
 | Errors | `thiserror` in libraries, `anyhow` in binaries |
 | Tests | `proptest`, `insta`, `wiremock`, `tempfile` |
-| UI | `gpui` (pinned exactly: pre-1.0 with breaking changes), `gpui-component` (inputs, lists, trees, tables) |
+| UI | `gpui-pre` imported as `gpui` (pinned exactly: pre-1.0 with breaking changes), `gpui-component` (inputs, lists, trees, tables) |
 | Tray | `tray-icon` (AppKit on macOS, Win32 on Windows, D-Bus StatusNotifierItem on Linux, so no GTK) |
 | Desktop integration | Small crates per need: notifications, start at login, single instance (chosen in Phase 8) |
 | Packaging and updates | `cargo-packager` and its updater (DMG, MSI/NSIS, AppImage, deb, rpm) |
@@ -512,6 +512,69 @@ Phase 0 already has the shell: a GPUI window that is removed when closed, a tray
 5. Accessibility: check what GPUI offers for screen readers and keyboard navigation at that time, and fill gaps where we can. GPUI is weaker here than a webview.
 
 **Done when:** a new user can go from install to a synced folder without the CLI, and memory with the window closed is within the target.
+
+**Status (2026-12-07): the walk-through is done; the memory target is met with the tray only, not after a window was open (see Measured). Not yet on main.** The walk-through went from a fresh start to a synced folder without the CLI, against the Docker test server:
+- Login Flow v2: the wizard moved on by itself after the grant in the browser.
+- The official client's folder was offered for adoption.
+- The folder tree showed sizes, and the folders left out weren't downloaded.
+- A second start showed the running app.
+- In Settings: including a folder live, and pause, which persisted.
+- A conflict was resolved with Keep both, leaving both versions on both sides.
+- A failed file was shown in the Errors window, and Retry now uploaded it once fixed.
+
+The walk-through found two engine bugs, both fixed and covered by `a_failed_item_does_not_hold_up_other_changes` in `crates/engine/tests/runner.rs`:
+- A path waiting for its error backoff held back every run of its folder, including other changes and "retry now". The runner now queues what such a run left for later, and only a stopped run waits.
+- A targeted run (one directory, from the watcher) cleared the errors of paths it never looked at, so they vanished from the Errors window. Errors are now only cleared under the directories a run scanned.
+- **UI base:** `gpui-pre` 0.3.16 (a published snapshot of Zed's `gpui`, imported as `gpui`) with `gpui-component` 0.13.0, both pinned exactly. They replaced the Phase 0 `gpui` 0.2: `gpui-component` needs the newer API.
+- New in `engine`:
+  - `supervisor`: `EngineHandle` runs every folder in the config, each as a task on the engine's own runtime. It publishes one status (accounts, folders, transfers, activity, overall state) through a `watch` channel, and events (new conflicts, safety checks, lost logins) through a `broadcast` channel. Its calls cover accounts, folders, pausing, conflicts, errors and selective sync. It also has `browse` (a server's folders before the folder is added). `NewFolder::exclude` leaves folders out from the first sync.
+  - `backend`: the `Backend` trait (connect, keep and forget app passwords). `DavBackend` is the real one; the tests use an in-memory one.
+  - `runner`: a per-folder lock (the UI's selective-sync and conflict changes wait for a run to end), and `Confirm` / `RetryNow` triggers. `exec` reports planned transfers for progress. `SyncOptions::mass_delete` makes the safety threshold configurable.
+- New in `platform`: `instance` (one app per user; a second start shows the first) and `autostart` (LaunchAgent, Run key, XDG autostart).
+- **The app** (`apps/desktop`):
+  - Tray icon with a badge per state, a menu, and a popover under the icon: status, banners for what needs the user, transfers, recent activity, actions.
+  - Setup wizard:
+    - server, then Login Flow v2 in the browser
+    - local and server folder; a folder the official client syncs is offered for takeover (`adopt`)
+    - a lazy folder tree for what to sync
+  - Logging in again checks that the login is for the same user.
+  - Settings tabs:
+    - Account: quota, log out (revokes the app password).
+    - Folders: pause, sync now, choose what syncs, remove, "sync anyway" past a safety check.
+    - General: start at login, notifications.
+    - Network: proxy.
+    - Advanced: safety threshold, large-folder limit, ignore patterns, debug bundle.
+  - Conflicts window: both versions side by side, each can be shown in Finder, and Keep mine, Keep the server's or Keep both.
+  - Errors window: each failed path with its reason and the next retry, and "Retry now".
+  - OS notifications for conflicts, safety checks and lost logins.
+  - Light and dark themes follow the system.
+  - `apps/desktop/macos/bundle.sh` builds an unsigned `BetterSync.app` with `LSUIElement`. On macOS, notifications only work from a bundle.
+- **Accessibility:** `gpui-component` exposes controls through AccessKit. Icon-only buttons and text fields got explicit accessible names. The tray menu is native. Not checked yet with VoiceOver.
+- **Tests:** `crates/engine/tests/supervisor.rs`, 7 tests:
+  - configured folders start and sync
+  - folders are added and removed, with overlap refused
+  - folders are left out from the start
+  - pausing
+  - conflicts announced and resolved
+  - lost logins and connections
+  - the safety check waiting for a confirmation
+- **Measured** (macOS arm64 release build, physical footprint):
+  - Tray only, one account, no folders: 18 MB, the same as Phase 0.
+  - Tray only, with the walk-through's synced folder: 21 MB. Within the 30 MB target.
+  - With Settings open: 51 MB, of which 20 MB are the window's GPU surfaces.
+  - After a window was open and closed again: 34–35 MB, over the target. Closing frees the surfaces, but about 13 MB stays: heap the UI stack keeps (fonts, Objective-C caches, gpui's caches, a single 4 MB block) and gpui's Metal buffer pool (2.5 MB, never shrunk). It stays flat over more open/close cycles, so it's a one-time cost, not a leak. Returning free pages to the OS (`malloc_zone_pressure_relief`) released nothing: the memory is live.
+- The binary grew from 5.3 MB to 29 MB:
+  - The widgets, icons and AccessKit roughly triple it.
+  - Using `gpui-component`'s text field adds its whole editor engine.
+  - A plain field of our own would cut that, if size matters.
+- Not done:
+  - Bandwidth limits: the engine has no throttling. The Network tab says so.
+  - Login Items via `SMAppService`: start at login uses a LaunchAgent for now.
+  - The idle-memory target with 100k files.
+  - The idle-memory target after a window was open (34 MB, see above): find what gpui keeps once its windows are gone, and whether it can be dropped.
+  - OS notifications: macOS refuses them for the unsigned bundle (`UNErrorDomain` error 1). They need the signing of Phase 10.
+  - A VoiceOver pass.
+  - The safety threshold and large-folder limit apply from the next start.
 
 ### Phase 9: Hardening (≈2 weeks, continuing after)
 1. Fuzz the WebDAV XML parser and the path conversion (`cargo-fuzz`).

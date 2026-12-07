@@ -32,6 +32,12 @@ pub enum Trigger {
     PushDisconnected,
     /// Check everything (asked for from outside, like a "sync now" button).
     Full,
+    /// The user confirmed past a safety guard: the next run (a full one) may
+    /// go ahead.
+    Confirm,
+    /// Retry the paths that failed now, without waiting for their backoff
+    /// (a full run).
+    RetryNow,
 }
 
 /// Watches a local folder, recursively, and sends a [`Trigger::Local`] for

@@ -130,6 +130,47 @@ pub async fn subfolders<R: Remote>(
     Ok(out)
 }
 
+/// The folders directly inside `dir` on the server, before anything is
+/// synced: for choosing what a new folder leaves out. All show as synced.
+pub async fn server_folders<R: Remote>(
+    remote: &R,
+    dir: &SyncPath,
+) -> Result<Vec<Subfolder>, SelectiveError> {
+    let listing = remote.list(dir).await?;
+    let mut out: Vec<Subfolder> = listing
+        .children
+        .into_iter()
+        .filter(|c| c.kind == Kind::Dir)
+        .map(|c| Subfolder {
+            state: FolderState::Synced,
+            path: c.path,
+            size: c.size,
+        })
+        .collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// Leave `paths` out of a folder that hasn't synced yet: nothing to remove,
+/// only the choices to record. Nested paths are dropped.
+pub async fn exclude_new(journal: &Journal, paths: &[SyncPath]) -> Result<(), SelectiveError> {
+    let ops: Vec<Op> = paths
+        .iter()
+        .filter(|p| !p.is_root() && !paths.iter().any(|q| q.is_ancestor_of(p)))
+        .map(|p| {
+            Op::PutSelective(SelectiveEntry {
+                path: p.clone(),
+                selection: Selection::Excluded,
+                size: None,
+            })
+        })
+        .collect();
+    if !ops.is_empty() {
+        journal.write(ops).await?;
+    }
+    Ok(())
+}
+
 /// What leaving a folder out would do to its local copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExcludeCheck {

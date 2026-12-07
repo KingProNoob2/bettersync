@@ -5,11 +5,14 @@
 //! file identities, the case-sensitivity probe and the trash. Waking from
 //! sleep and network changes ([`events`]). The official Nextcloud client:
 //! whether it runs, where its config is ([`official`]). The computer's name
-//! ([`device`]).
+//! ([`device`]). One running app per user ([`instance`]), and starting it at
+//! login ([`autostart`]).
 
+pub mod autostart;
 pub mod device;
 pub mod events;
 pub mod fs;
+pub mod instance;
 pub mod logging;
 pub mod official;
 pub mod paths;

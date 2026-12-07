@@ -11,10 +11,14 @@
 //!   the official client ([`adopt`], [`official_config`]).
 //! - Conflicts the user decides: recorded, staged and resolved
 //!   ([`conflicts`]).
+//! - Every configured folder at once, for the desktop app: the
+//!   [`supervisor`] behind an [`EngineHandle`], reaching servers through a
+//!   [`backend`].
 //!
 //! See `docs/ARCHITECTURE.md` and `docs/RECONCILER.md`.
 
 pub mod adopt;
+pub mod backend;
 pub mod config;
 pub mod conflicts;
 pub mod discovery;
@@ -27,7 +31,9 @@ pub mod reconcile;
 pub mod remote;
 pub mod runner;
 pub mod selective;
+pub mod supervisor;
 pub mod sync;
 pub mod watch;
 
 pub use config::{Account, Config, ConfigError, FolderConfig};
+pub use supervisor::{EngineHandle, EngineOptions};
