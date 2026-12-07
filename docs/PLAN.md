@@ -560,9 +560,18 @@ The walk-through found two engine bugs, both fixed and covered by `a_failed_item
   - the safety check waiting for a confirmation
 - **Measured** (macOS arm64 release build, physical footprint):
   - Tray only, one account, no folders: 18 MB, the same as Phase 0.
-  - Tray only, with the walk-through's synced folder: 21 MB. Within the 30 MB target.
-  - With Settings open: 51 MB, of which 20 MB are the window's GPU surfaces.
-  - After a window was open and closed again: 34–35 MB, over the target. Closing frees the surfaces, but about 13 MB stays: heap the UI stack keeps (fonts, Objective-C caches, gpui's caches, a single 4 MB block) and gpui's Metal buffer pool (2.5 MB, never shrunk). It stays flat over more open/close cycles, so it's a one-time cost, not a leak. Returning free pages to the OS (`malloc_zone_pressure_relief`) released nothing: the memory is live.
+  - Tray only, with the walk-through's synced folder: 21 MB, now 18 MB (see the log queue below). Within the 30 MB target.
+  - With Settings open: 51 MB, now 48–49 MB, of which 13–20 MB are the window's GPU surfaces.
+  - After a window was open and closed again: 34–35 MB, now 31–32 MB, still over the target. It stays flat over more open/close cycles (31, 32, 32 MB), so it's a one-time cost, not a leak.
+  - The 4 MB block was ours: `tracing-appender`'s log queue, 128k lines of 32 bytes, allocated and written in full at start. `platform::logging` now caps it at 8192 lines (256 KB), which saves 3–4 MB for the CLI and the app, with or without a window.
+  - What the window leaves behind, about 14 MB over tray only. Found by diffing `leaks --outputGraph` heap snapshots (with `MallocStackLogging`) from before the window opened and after it closed, plus `footprint` and `vmmap -summary`:
+    - Malloc heap, +8 MB:
+      - About 3.5 MB is new live objects, almost all from the system frameworks' one-time setup: Objective-C method caches, Swift metadata, CoreFoundation, CoreGraphics, ColorSync and CoreText. Our code and gpui keep about 300 KB, plus gpui's app-wide element and event arenas (`App::element_arena`, `event_arena`, 1 MB each), which stay touched once a window has drawn.
+      - The rest is free space inside dirty pages (the default zone is 37–46 % fragmented). `malloc_zone_pressure_relief` frees nothing, because no whole 16 KB page is empty.
+      - mimalloc as the Rust allocator was tried and made it worse (35 MB): the system zone kept 14 MB dirty, because the churn comes from AppKit and CoreFoundation, not from Rust. mimalloc's arena added another 6.5 MB. Removed.
+    - gpui's Metal instance buffer pool, 2.5 MB (`InstanceBufferPool` in `gpui-pre-apple`): it only ever grows, and `MacPlatform` keeps it privately.
+    - Framework data pages dirtied when AppKit, Metal and AccessKit set up a window (`__DATA`, `__DATA_DIRTY`, `__AUTH`), about 2.5 MB. Also AppKit's CoreUI and CG image caches for window chrome, about 1.7 MB. These are the system's.
+  - None of this can be released from the app without forking gpui: gpui has no public call to shrink its arenas or the buffer pool, and the rest belongs to the system. If gpui released its arenas and the pool when the last window closes, that would save about 4 MB, leaving 27–28 MB. Another way to get there is to run the windows in a separate process, so that the tray process never loads the UI stack. That is a larger change.
 - The binary grew from 5.3 MB to 29 MB:
   - The widgets, icons and AccessKit roughly triple it.
   - Using `gpui-component`'s text field adds its whole editor engine.
@@ -571,7 +580,7 @@ The walk-through found two engine bugs, both fixed and covered by `a_failed_item
   - Bandwidth limits: the engine has no throttling. The Network tab says so.
   - Login Items via `SMAppService`: start at login uses a LaunchAgent for now.
   - The idle-memory target with 100k files.
-  - The idle-memory target after a window was open (34 MB, see above): find what gpui keeps once its windows are gone, and whether it can be dropped.
+  - The idle-memory target after a window was open: 31–32 MB against 30 MB. What stays is the system frameworks' heap and data pages, plus gpui's arenas and Metal buffer pool, which gpui keeps privately (see Measured). Options: ask gpui to drop the arenas and the pool when the last window closes, or move the windows into a separate process.
   - OS notifications: macOS refuses them for the unsigned bundle (`UNErrorDomain` error 1). They need the signing of Phase 10.
   - A VoiceOver pass.
   - The safety threshold and large-folder limit apply from the next start.

@@ -16,6 +16,9 @@ use tracing_subscriber::{EnvFilter, Layer, fmt};
 /// Environment variable holding the log filter.
 pub const FILTER_ENV: &str = "BETTERSYNC_LOG";
 
+/// Lines the background log writer can queue before it drops new ones.
+const BUFFERED_LINES: usize = 8192;
+
 /// How to set up logging.
 #[derive(Debug, Clone)]
 pub struct LogOptions {
@@ -99,7 +102,13 @@ pub fn init(opts: &LogOptions) -> Result<LogGuard, LoggingError> {
         .filename_suffix("log")
         .max_log_files(opts.max_files)
         .build(&opts.dir)?;
-    let (writer, guard) = tracing_appender::non_blocking(appender);
+    // The writer's queue is allocated and touched in full up front, 32 bytes
+    // a line: tracing-appender's default of 128k lines kept 4 MB of the
+    // tray app's memory. A few thousand lines cover any burst; past that,
+    // lines are dropped rather than blocking the caller (the UI thread).
+    let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(BUFFERED_LINES)
+        .finish(appender);
 
     let file_filter = match std::env::var(FILTER_ENV) {
         Ok(f) if !f.trim().is_empty() => f,
