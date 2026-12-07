@@ -7,18 +7,23 @@
 //! - Deciding and doing: the pure [`reconcile`]r and the executor ([`exec`]).
 //! - One sync run ([`sync`]), and continuous sync: the watchers ([`watch`])
 //!   and the per-folder scheduler ([`runner`]).
+//! - Choosing what to sync ([`selective`]), and taking over a folder from
+//!   the official client ([`adopt`], [`official_config`]).
 //!
 //! See `docs/ARCHITECTURE.md` and `docs/RECONCILER.md`.
 
+pub mod adopt;
 pub mod config;
 pub mod discovery;
 pub mod exec;
 pub mod hash;
 pub mod ignore;
 pub mod local;
+pub mod official_config;
 pub mod reconcile;
 pub mod remote;
 pub mod runner;
+pub mod selective;
 pub mod sync;
 pub mod watch;
 

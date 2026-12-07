@@ -172,7 +172,6 @@ impl Copy {
             root: self.root.clone(),
             journal: &self.journal,
             ignore: &self.rules,
-            excluded: vec![],
         };
         self.remote.set_crash_token(cancel.clone());
         let opts = self.opts();
@@ -216,7 +215,6 @@ impl Copy {
             root: self.root.clone(),
             journal: &self.journal,
             ignore: &self.rules,
-            excluded: vec![],
         };
         let mut last = None;
         for _ in 0..30 {
@@ -529,7 +527,6 @@ async fn soak_with_the_runner() {
         root: c.root.clone(),
         journal: &c.journal,
         ignore: &c.rules,
-        excluded: vec![],
     };
     let runner = FolderRunner::new(folder, &c.remote, opts);
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();

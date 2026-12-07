@@ -304,11 +304,15 @@ fn migrates_a_version_1_journal() {
     drop(j);
     // Turn it back into a version 1 journal.
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("DROP TABLE pending_downloads; DROP TABLE errors; PRAGMA user_version = 1;")
-        .unwrap();
+    conn.execute_batch(
+        "DROP TABLE pending_downloads; DROP TABLE errors; DROP TABLE selective;
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
     drop(conn);
     let j = Journal::open(&path).unwrap();
-    assert_eq!(j.schema_version().unwrap(), 2);
+    assert_eq!(j.schema_version().unwrap(), schema::current_version());
+    assert!(j.selective().unwrap().is_empty());
     assert_eq!(paths(&j.all().unwrap()), ["keep"]);
     assert!(j.errors().unwrap().is_empty());
     drop(tmp);
@@ -368,4 +372,37 @@ fn hundred_thousand_items() {
         );
     }
     assert!(write.as_secs() < 30 && read.as_secs() < 30);
+}
+
+#[test]
+fn selective_states() {
+    use crate::{Selection, SelectiveEntry};
+    let (_d, j) = open();
+    assert_eq!(j.selective().unwrap(), vec![]);
+    let big = SelectiveEntry {
+        path: p("Videos"),
+        selection: Selection::Undecided,
+        size: Some(1 << 33),
+    };
+    let old = SelectiveEntry {
+        path: p("Archive"),
+        selection: Selection::Excluded,
+        size: None,
+    };
+    j.write_blocking(vec![
+        Op::PutSelective(big.clone()),
+        Op::PutSelective(old.clone()),
+    ])
+    .unwrap();
+    assert_eq!(j.selective().unwrap(), vec![old, big.clone()]);
+    let approved = SelectiveEntry {
+        selection: Selection::Approved,
+        ..big
+    };
+    j.write_blocking(vec![
+        Op::RemoveSelective(p("Archive")),
+        Op::PutSelective(approved.clone()),
+    ])
+    .unwrap();
+    assert_eq!(j.selective().unwrap(), vec![approved]);
 }

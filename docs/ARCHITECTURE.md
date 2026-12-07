@@ -40,7 +40,7 @@ RemoteWatcher ┼─► Scheduler ─► Discovery ─► Reconciler ─► Exec
 ```
 
 - **The reconciler is pure.** `(base, local, remote) -> Plan`, with no I/O, no clock and no randomness. That's what allows exhaustive table tests and property-based tests.
-- **The executor is the only code that changes files or the server.** Each completed op updates the journal in its own transaction, so a crash never loses progress.
+- **The executor is the only code that changes files or the server.** The one exception: leaving a folder out of the sync moves its local copy to the trash (`engine::selective::exclude`), after the sync has stopped seeing it. Each completed op updates the journal in its own transaction, so a crash never loses progress.
 - **Server access goes through the `Remote` trait** (`engine::remote`): `DavRemote` over `nc-api` for real, `testkit::MemRemote` in memory, and `testkit::Faulty` around either one to inject faults. The local disk is used directly; tests use temporary folders.
 
 ## Paths (`sync-path`)
@@ -54,7 +54,7 @@ RemoteWatcher ┼─► Scheduler ─► Discovery ─► Reconciler ─► Exec
 
 One SQLite database per sync folder, in the data directory (`journal` crate).
 
-- **Schema** is versioned with `PRAGMA user_version`. Migrations run in order when a journal is opened. A journal from a newer BetterSync is refused rather than misread. Tables: `items` (path, kind, the local state, the remote state and the checksum from when both sides last agreed), `uploads` (chunked uploads to resume) and `meta`. Migration 2 adds `pending_downloads` (downloads about to be put in place, for crash recovery) and `errors` (per-path failures and when to retry). Conflicts and activity get their own tables later, when the phases that need them arrive.
+- **Schema** is versioned with `PRAGMA user_version`. Migrations run in order when a journal is opened. A journal from a newer BetterSync is refused rather than misread. Tables: `items` (path, kind, the local state, the remote state and the checksum from when both sides last agreed), `uploads` (chunked uploads to resume) and `meta`. Migration 2 adds `pending_downloads` (downloads about to be put in place, for crash recovery) and `errors` (per-path failures and when to retry). Migration 3 adds `selective` (selective-sync choices, see below). Conflicts and activity get their own tables later, when the phases that need them arrive.
 - **One writer thread.** All writes go through `Journal::write(ops)`, which queues a batch and returns a ticket that can be awaited or waited for. The thread commits queued batches together in one transaction, and if that fails it replays them one by one, so a bad batch never takes good ones down with it. Reads use their own connection (WAL mode) and never wait for the writer.
 - `items` is a `WITHOUT ROWID` table keyed by path, with partial indexes on `(device, inode)` and `file_id` for move detection. 64-bit unsigned values (inodes, sizes) are stored as their `i64` bit pattern.
 - Measured on an M-series Mac: 100k items written in one batch in about 0.3 s and read back in about 40 ms.
@@ -124,6 +124,28 @@ One SQLite database per sync folder, in the data directory (`journal` crate).
 - **Wake and network changes** (`platform::SystemWatch`) are noticed once a minute by comparing snapshots. The wall clock moving much further than the monotonic clock means the computer slept. A change in the set of IP addresses means the network changed. Native notifications (NSWorkspace and NWPathMonitor, Windows power and network events, logind and NetworkManager) can replace this later.
 - **Idle,** the runner wakes only for that once-a-minute check and, without notify_push, the 30 s poll. Measured on `bsync daemon`: 0.01 s of CPU in 50 s.
 - `bsync daemon LOCAL REMOTE` runs one folder in the foreground and prints a line for every run that changed something. The `EngineHandle` that manages all configured folders arrives with the desktop app (Phase 8).
+
+## Selective sync
+
+`engine::selective`. The choices are in the folder's journal (`selective` table: path, state, size), not in `config.toml`, so a choice and the change it makes to the base commit in one transaction.
+
+- **Excluded:** the user left a server folder out. Discovery doesn't list it, and the reconciler doesn't see it on any side (base, local, remote). Whatever is in a local copy stays as it is, unsynced.
+- **Excluding** (`exclude`) first forgets the folder in the journal and records it as excluded, then moves the local copy to the trash (or keeps it, if the user says so). In that order: a crash in between leaves an excluded folder with its local copy. The other order could leave a forgotten-but-not-excluded folder with no local copy, which the next sync would delete on the server. `check_exclude` lists the files in the local copy that aren't synced (new, or changed since the last sync), so the user can decide before anything is lost. The CLI refuses to trash such a copy without `--keep-local` or `--trash-local`.
+- **Including** (`include`) drops the folder's rows (a kept local copy is then matched against the server like a new folder on both sides: equal files are recorded, not conflicted), marks it *approved*, and clears the ETags of the folders above it in the journal. Without that, discovery would skip those folders as unchanged and never get down to the included one.
+- **New large folders:** a run that finds a folder new on the server (no base row, not moved from a synced place by file id, not on this computer) and larger than `new_folder_limit` (500 MB by default; `oc:size` includes everything inside) records it as *undecided*. Undecided folders are left out like excluded ones until the user includes or excludes them. Only the topmost new folder counts. *Approved* entries stop the check for a folder the user let in, and are dropped once it has been synced.
+- **Browsing:** `subfolders(remote, journal, dir)` lists one server folder (one `PROPFIND`) with sizes and states (synced, partly, excluded, undecided), for a tree that expands lazily.
+- CLI: `bsync folders`, `bsync exclude`, `bsync include`; `--new-folder-limit MB` on `sync` and `daemon`. A running daemon reads the choices at the start of each run.
+
+## Adoption
+
+Taking over a folder that already has the files, without transferring them (`engine::adopt`).
+
+- **From the official client's journal** (`.sync_*.db` in the folder, read read-only by `journal::official`): every `metadata` row becomes a base row. The remote state is copied: `oc:id` is turned back into `oc:fileid`, an ETag of `_invalid_` becomes empty (listed again), and a SHA-1 checksum is kept. For the local state, each file is stat'ed. If its size and modification time (to the second) are as recorded, its current identity goes in, and the first sync neither hashes nor transfers it. If they aren't, the recorded state goes in, so the first sync sees a local change (and hashes the file to tell an edit from a touch). Virtual-file placeholders are left out, and so are rows whose folder isn't there (the base is a tree). The selective-sync lists (`selectivesync`: blacklist, whitelist, undecided) are taken over. `match_server` then compares the top of the server folder with the import: a journal from another server or folder shares no file ids, and the CLI undoes the import.
+- **Without one:** the first sync runs with `SyncOptions::adopt`, which sets the reconciler's `trust_size_and_mtime`. A file on both sides is the same when the checksums agree, or, where the server has none, when size and modification time agree. Those files aren't even hashed. Anything else is an ordinary change or conflict (a same-size file with another modification time is downloaded and compared).
+- **The official client must be quit** (`platform::official_client_running` looks at the process list), and the folder removed from it afterwards: two clients on one folder undo each other's work.
+- **Its config** (`nextcloud.cfg`, a Qt INI file) is read by `engine::official_config` for accounts and folder pairs. On macOS, current builds keep it in their sandbox container, which other apps can't read without the user's consent; `bsync official` says so and takes `--config`.
+- Measured: 50,000 files in memory: import 0.14 s, first sync 0.7 s, nothing transferred or hashed. A real official journal (117k items) imports in 1.1 s.
+- CLI: `bsync adopt LOCAL REMOTE [--journal FILE | --no-journal] [--dry-run]`, `bsync official [--config FILE]`.
 
 ## nc-api (protocol client)
 

@@ -128,6 +128,7 @@ pub(super) struct Graph<'a> {
     /// Final path of every placed node.
     pub(super) final_path: Vec<Option<SyncPath>>,
     pub(super) case_insensitive: bool,
+    trust_size_and_mtime: bool,
     base_count: usize,
     local_count: usize,
     remote_count: usize,
@@ -183,6 +184,7 @@ impl<'a> Graph<'a> {
             }],
             final_path: Vec::new(),
             case_insensitive: opts.case_insensitive,
+            trust_size_and_mtime: opts.trust_size_and_mtime,
             base_count: base.len(),
             local_count: local.len(),
             remote_count: remote.len(),
@@ -556,8 +558,16 @@ impl<'a> Graph<'a> {
                     let same_size = base.local.is_some_and(|b| b.size == local.size);
                     lc && (node.remote_changed() || same_size)
                 }
-                // Created on both sides.
-                (None, Some(remote)) => remote.kind == Kind::File && remote.size == local.size,
+                // Created on both sides. When adopting, the same size and
+                // modification time is enough if the server has no checksum
+                // to check against.
+                (None, Some(remote)) => {
+                    remote.kind == Kind::File
+                        && remote.size == local.size
+                        && !(self.trust_size_and_mtime
+                            && remote.checksum.is_none()
+                            && local.mtime_ns.div_euclid(1_000_000_000) == remote.mtime)
+                }
                 (None, None) => false,
             };
             if wanted {

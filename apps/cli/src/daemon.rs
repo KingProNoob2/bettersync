@@ -21,6 +21,7 @@ pub(crate) struct DaemonArgs {
     pub(crate) remote: String,
     pub(crate) exclude: Option<PathBuf>,
     pub(crate) yes: bool,
+    pub(crate) new_folder_limit: Option<u64>,
 }
 
 pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> anyhow::Result<()> {
@@ -60,6 +61,7 @@ pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> an
         sync: SyncOptions {
             exec: ExecOptions::default(),
             confirmed: args.yes,
+            new_folder_limit: args.new_folder_limit,
             ..SyncOptions::default()
         },
         ..RunnerOptions::default()
@@ -70,6 +72,10 @@ pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> an
         while let Some(event) = ev_rx.recv().await {
             if let Some(line) = describe(&event) {
                 let _ = writeln!(out, "{} UTC  {line}", format::clock(unix_now()));
+            }
+            if let RunnerEvent::Finished(report) = &event {
+                let _ =
+                    crate::sync::print_new_large_folders(report, &args.local, &args.remote, out);
             }
             if let RunnerEvent::Guard(g) = &event {
                 let plan = engine::reconcile::Plan {

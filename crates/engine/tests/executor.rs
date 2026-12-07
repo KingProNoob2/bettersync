@@ -73,7 +73,6 @@ impl Site {
             root: self.root.clone(),
             journal: &self.journal,
             ignore: &self.rules,
-            excluded: vec![],
         };
         let cancel = CancellationToken::new();
         self.remote.set_crash_token(cancel.clone());

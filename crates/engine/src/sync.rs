@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use journal::{Item, Journal, PathError};
+use journal::{Item, Journal, PathError, Selection, SelectiveEntry};
 use sync_path::SyncPath;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -31,12 +31,13 @@ pub struct Folder<'a> {
     pub journal: &'a Journal,
     /// Ignore rules.
     pub ignore: &'a IgnoreRules,
-    /// Selective sync: remote paths left out.
-    pub excluded: Vec<SyncPath>,
 }
 
+/// New server folders larger than this wait for the user (500 MB).
+pub const DEFAULT_NEW_FOLDER_LIMIT: u64 = 500_000_000;
+
 /// How to run.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SyncOptions {
     /// Executor settings.
     pub exec: ExecOptions,
@@ -54,6 +55,30 @@ pub struct SyncOptions {
     /// Whether the local file system is case-sensitive, if known already
     /// (from an earlier run's [`Report::case_sensitive`]). `None` probes.
     pub case_sensitive: Option<bool>,
+    /// A folder that is new on the server, larger than this, and not on
+    /// this computer isn't downloaded: it is left out as undecided until the
+    /// user lets it in ([`crate::selective::include`]). `None`: no limit.
+    pub new_folder_limit: Option<u64>,
+    /// Adopting a folder that already has the files (synced by another
+    /// client, or copied): a file on both sides with the same size and
+    /// modification time is the same file when no checksum says otherwise.
+    pub adopt: bool,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self {
+            exec: ExecOptions::default(),
+            confirmed: false,
+            dry_run: false,
+            retry_now: false,
+            local_scope: LocalScope::default(),
+            min_age: Duration::ZERO,
+            case_sensitive: None,
+            new_folder_limit: Some(DEFAULT_NEW_FOLDER_LIMIT),
+            adopt: false,
+        }
+    }
 }
 
 /// Which local folders a run scans.
@@ -99,6 +124,10 @@ pub struct Report {
     /// Files not uploaded because they were modified less than
     /// [`SyncOptions::min_age`] ago.
     pub unstable: Vec<SyncPath>,
+    /// New server folders over [`SyncOptions::new_folder_limit`] found by
+    /// this run, with their sizes. They are left out until the user decides
+    /// (the journal lists them as undecided).
+    pub new_large_folders: Vec<(SyncPath, u64)>,
     /// How long the run took.
     pub elapsed: Duration,
 }
@@ -151,6 +180,29 @@ pub async fn sync_once<R: Remote>(
     let scope = SyncPath::root();
     let base = journal.all()?;
 
+    // Selective sync: excluded and undecided folders are left out.
+    // Approvals are needed only until the folder has been synced once.
+    let selective = journal.selective()?;
+    let mut excluded: Vec<SyncPath> = Vec::new();
+    let mut approved: Vec<SyncPath> = Vec::new();
+    let mut done_approvals = Vec::new();
+    for e in selective {
+        match e.selection {
+            Selection::Excluded | Selection::Undecided => excluded.push(e.path),
+            Selection::Approved => {
+                let synced = base.iter().any(|i| i.path == e.path && i.remote.is_some());
+                if synced {
+                    done_approvals.push(journal::Op::RemoveSelective(e.path));
+                } else {
+                    approved.push(e.path);
+                }
+            }
+        }
+    }
+    if !done_approvals.is_empty() && !opts.dry_run {
+        journal.write(done_approvals).await?;
+    }
+
     // Full: scan and list at the same time. Targeted: list first (cheap,
     // thanks to ETags), then scan the dirty folders plus those whose
     // contents changed on the server.
@@ -158,12 +210,12 @@ pub async fn sync_once<R: Remote>(
         LocalScope::Full => {
             let (scan, remote) = tokio::join!(
                 scan_local(folder, vec![SyncPath::root()], opts.case_sensitive),
-                discovery::discover(remote, journal, &scope, &folder.excluded)
+                discovery::discover(remote, journal, &scope, &excluded)
             );
             (scan?, remote?)
         }
         LocalScope::Dirs(dirty) => {
-            let remote = discovery::discover(remote, journal, &scope, &folder.excluded).await?;
+            let remote = discovery::discover(remote, journal, &scope, &excluded).await?;
             let mut dirs = dirty.clone();
             dirs.extend(remote_changed_dirs(&base, &remote));
             let dirs = scan_roots(&folder.root, &base, dirs);
@@ -198,9 +250,43 @@ pub async fn sync_once<R: Remote>(
         .filter_map(|e| e.local_rel.clone().map(|r| (e.path.clone(), r)))
         .collect();
     let local_unknown: Vec<SyncPath> = scan.problems.iter().map(|p| p.path().clone()).collect();
+
+    // New large server folders wait for the user.
+    let new_large_folders = match opts.new_folder_limit {
+        Some(limit) => new_large_folders(
+            &base,
+            &local_items,
+            &remote_snap.items,
+            &excluded,
+            &approved,
+            limit,
+        ),
+        None => Vec::new(),
+    };
+    if !new_large_folders.is_empty() {
+        for (path, size) in &new_large_folders {
+            tracing::info!(folder = %path, size, "new large server folder: waiting for the user");
+            excluded.push(path.clone());
+        }
+        if !opts.dry_run {
+            let ops = new_large_folders
+                .iter()
+                .map(|(path, size)| {
+                    journal::Op::PutSelective(SelectiveEntry {
+                        path: path.clone(),
+                        selection: Selection::Undecided,
+                        size: Some(*size),
+                    })
+                })
+                .collect();
+            journal.write(ops).await?;
+        }
+    }
+
     let mut ropts = Options::new(folder.ignore);
-    ropts.excluded = &folder.excluded;
+    ropts.excluded = &excluded;
     ropts.case_insensitive = case_insensitive;
+    ropts.trust_size_and_mtime = opts.adopt;
     ropts.windows_names = cfg!(windows);
     let journal_total = base.len();
 
@@ -268,6 +354,7 @@ pub async fn sync_once<R: Remote>(
         compared,
         waiting: 0,
         unstable: Vec::new(),
+        new_large_folders,
         elapsed: Duration::ZERO,
     };
     if opts.dry_run || (report.plan.guard.is_some() && !opts.confirmed) {
@@ -411,6 +498,50 @@ fn remote_changed_dirs(base: &[Item], snap: &RemoteSnapshot) -> BTreeSet<SyncPat
         }
     }
     out
+}
+
+/// Server folders that are new (not synced before, not moved from a synced
+/// place, not on this computer), larger than `limit` and not approved, with
+/// their sizes. Only the topmost new folder of a new tree counts: its size
+/// includes everything inside.
+fn new_large_folders(
+    base: &[Item],
+    local: &[LocalItem],
+    remote: &[RemoteItem],
+    excluded: &[SyncPath],
+    approved: &[SyncPath],
+    limit: u64,
+) -> Vec<(SyncPath, u64)> {
+    let in_base: HashSet<&SyncPath> = base.iter().map(|i| &i.path).collect();
+    let known_ids: HashSet<&str> = base
+        .iter()
+        .filter_map(|i| Some(i.remote.as_ref()?.file_id.as_str()))
+        .collect();
+    let in_local: HashSet<&SyncPath> = local.iter().map(|i| &i.path).collect();
+    let new: HashSet<&SyncPath> = remote
+        .iter()
+        .filter(|r| {
+            r.kind == Kind::Dir
+                && !r.path.is_root()
+                && !in_base.contains(&r.path)
+                && !in_local.contains(&r.path)
+                && !known_ids.contains(r.file_id.as_str())
+        })
+        .map(|r| &r.path)
+        .collect();
+    let under =
+        |p: &SyncPath, list: &[SyncPath]| list.iter().any(|e| e == p || e.is_ancestor_of(p));
+    remote
+        .iter()
+        .filter(|r| {
+            new.contains(&r.path)
+                && r.size > limit
+                && !r.path.parent().is_some_and(|parent| new.contains(&parent))
+                && !under(&r.path, excluded)
+                && !under(&r.path, approved)
+        })
+        .map(|r| (r.path.clone(), r.size))
+        .collect()
 }
 
 /// The folders to scan for `dirs`: each one, or its nearest ancestor that

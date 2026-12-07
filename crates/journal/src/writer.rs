@@ -300,6 +300,24 @@ fn apply(tx: &Transaction<'_>, ops: &[Op]) -> Result<()> {
                 tx.prepare_cached("DELETE FROM errors WHERE path = ?1")?
                     .execute([path.as_str()])?;
             }
+            Op::PutSelective(e) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO selective (path, state, size) VALUES (?1, ?2, ?3)",
+                )?
+                .execute(params![
+                    e.path.as_str(),
+                    match e.selection {
+                        crate::Selection::Excluded => 0,
+                        crate::Selection::Undecided => 1,
+                        crate::Selection::Approved => 2,
+                    },
+                    e.size.map(to_sql_u64),
+                ])?;
+            }
+            Op::RemoveSelective(path) => {
+                tx.prepare_cached("DELETE FROM selective WHERE path = ?1")?
+                    .execute([path.as_str()])?;
+            }
         }
     }
     Ok(())

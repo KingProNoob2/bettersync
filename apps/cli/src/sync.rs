@@ -26,11 +26,18 @@ pub(crate) struct SyncArgs {
     pub(crate) yes: bool,
     pub(crate) dry_run: bool,
     pub(crate) retry_now: bool,
+    /// New server folders larger than this (bytes) wait; `None`: no limit.
+    pub(crate) new_folder_limit: Option<u64>,
+}
+
+/// `--new-folder-limit` in MB (0: no limit) as bytes.
+pub(crate) fn folder_limit(mb: u64) -> Option<u64> {
+    (mb > 0).then(|| mb.saturating_mul(1_000_000))
 }
 
 /// Journal of a folder synced from the CLI: one per (account, local folder,
 /// remote folder).
-fn journal_path(ctx: &Ctx, account_id: &str, local: &Path, remote: &str) -> PathBuf {
+pub(crate) fn journal_path(ctx: &Ctx, account_id: &str, local: &Path, remote: &str) -> PathBuf {
     let key = format!(
         "{account_id}\n{}\n{}",
         local.display(),
@@ -57,7 +64,6 @@ impl Setup {
             root: self.root.clone(),
             journal: &self.journal,
             ignore: &self.rules,
-            excluded: vec![],
         }
     }
 }
@@ -143,9 +149,18 @@ pub(crate) async fn prepare(
 
 pub(crate) async fn run(ctx: &Ctx, args: SyncArgs, out: &mut impl Write) -> anyhow::Result<()> {
     let setup = prepare(ctx, &args.local, &args.remote, args.exclude.as_deref()).await?;
-    let remote = &setup.remote;
-    let folder = setup.folder();
+    run_folder(&setup.folder(), &setup.remote, &args, false, out).await
+}
 
+/// One run of `folder`, asking before going past a safety check, and the
+/// report. `adopt`: see [`SyncOptions::adopt`].
+pub(crate) async fn run_folder(
+    folder: &Folder<'_>,
+    remote: &DavRemote,
+    args: &SyncArgs,
+    adopt: bool,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
     {
         let cancel = cancel.clone();
@@ -161,18 +176,21 @@ pub(crate) async fn run(ctx: &Ctx, args: SyncArgs, out: &mut impl Write) -> anyh
         confirmed: args.yes,
         dry_run: args.dry_run,
         retry_now: args.retry_now,
+        new_folder_limit: args.new_folder_limit,
+        adopt,
         ..SyncOptions::default()
     };
-    let mut report = run_once(&folder, remote, &opts, &cancel).await?;
+    let mut report = run_once(folder, remote, &opts, &cancel).await?;
     if report.stopped_by_guard() && !args.dry_run {
         describe_guard(&report.plan, out)?;
         if !confirm("Sync anyway?")? {
             bail!("stopped by the safety check; nothing was changed");
         }
         opts.confirmed = true;
-        report = run_once(&folder, remote, &opts, &cancel).await?;
+        report = run_once(folder, remote, &opts, &cancel).await?;
     }
     print_report(&report, args.dry_run, out)?;
+    print_new_large_folders(&report, &args.local, &args.remote, out)?;
     if cancel.is_cancelled() {
         bail!("interrupted; run it again to finish");
     }
@@ -249,7 +267,26 @@ async fn show_progress(mut rx: mpsc::UnboundedReceiver<Event>) {
     }
 }
 
-fn confirm(question: &str) -> anyhow::Result<bool> {
+/// New large server folders this run left out, and how to decide.
+pub(crate) fn print_new_large_folders(
+    r: &Report,
+    local: &Path,
+    remote: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    for (path, size) in &r.new_large_folders {
+        writeln!(
+            out,
+            "not synced: {path} is new on the server and large ({}); \
+             `bsync include {} {remote} {path}` syncs it, `bsync exclude …` leaves it out",
+            format::size(*size),
+            local.display(),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn confirm(question: &str) -> anyhow::Result<bool> {
     if !std::io::stdin().is_terminal() {
         bail!("{question} Rerun with --yes to confirm.");
     }

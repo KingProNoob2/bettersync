@@ -67,9 +67,9 @@ pub struct FolderConfig {
     /// Paused by the user.
     #[serde(default)]
     pub paused: bool,
-    /// Remote paths left out by selective sync.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub excluded_remote: Vec<String>,
+    // Selective sync isn't here: it lives in the folder's journal, so a
+    // choice and its effect on the base change together
+    // (`engine::selective`).
 }
 
 impl Config {
@@ -163,7 +163,6 @@ mod tests {
                 local_path: "/Users/erik/Nextcloud".into(),
                 remote_path: "/".into(),
                 paused: false,
-                excluded_remote: vec!["/Photos/Archive".into()],
             }],
         }
     }

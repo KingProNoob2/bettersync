@@ -2,10 +2,12 @@
 //!
 //! Every engine feature lands here first, before the desktop UI uses it.
 
+mod adopt;
 mod commands;
 mod daemon;
 mod format;
 mod scan;
+mod selective;
 mod sync;
 
 use std::io::Write;
@@ -138,6 +140,10 @@ enum Command {
         /// Retry items that failed recently instead of waiting.
         #[arg(long)]
         retry_now: bool,
+        /// New server folders larger than this (MB) aren't downloaded until
+        /// you include them (0: no limit).
+        #[arg(long, value_name = "MB", default_value_t = 500)]
+        new_folder_limit: u64,
     },
     /// Keep a local folder in sync with a server folder until Ctrl-C.
     ///
@@ -157,6 +163,87 @@ enum Command {
         /// folder).
         #[arg(long)]
         yes: bool,
+        /// New server folders larger than this (MB) aren't downloaded until
+        /// you include them (0: no limit).
+        #[arg(long, value_name = "MB", default_value_t = 500)]
+        new_folder_limit: u64,
+    },
+    /// List the server folders inside PATH with their sizes, and whether
+    /// they are synced (selective sync).
+    Folders {
+        /// The local folder.
+        local: PathBuf,
+        /// The server folder it syncs with.
+        remote: String,
+        /// A folder inside it (default: the top).
+        #[arg(default_value = "")]
+        path: String,
+    },
+    /// Stop syncing a folder inside a sync folder (selective sync).
+    ///
+    /// The local copy goes to the trash when everything in it is synced
+    /// (the server keeps the folder). If it has files that aren't synced,
+    /// they are listed and nothing happens, unless --keep-local or
+    /// --trash-local says what to do.
+    Exclude {
+        /// The local folder.
+        local: PathBuf,
+        /// The server folder it syncs with.
+        remote: String,
+        /// The folder to leave out, relative to the sync folder.
+        path: String,
+        /// Leave the local copy where it is (it is no longer synced).
+        #[arg(long, conflicts_with = "trash_local")]
+        keep_local: bool,
+        /// Move the local copy to the trash even with unsynced files.
+        #[arg(long)]
+        trash_local: bool,
+    },
+    /// Sync a folder again that was left out, or a new large folder that
+    /// waits. The next sync downloads it.
+    Include {
+        /// The local folder.
+        local: PathBuf,
+        /// The server folder it syncs with.
+        remote: String,
+        /// The folder, relative to the sync folder.
+        path: String,
+    },
+    /// Take over a folder that already has the files, without downloading
+    /// them again: one synced by the official Nextcloud client (its journal
+    /// is read), or a copy.
+    ///
+    /// Quit the official client first. Afterwards, remove the folder from
+    /// it, or the two clients will fight over it.
+    Adopt {
+        /// The local folder.
+        local: PathBuf,
+        /// The server folder it syncs with.
+        remote: String,
+        /// The official client's journal (default: the `.sync_*.db` in the
+        /// folder).
+        #[arg(long, value_name = "FILE", conflicts_with = "no_journal")]
+        journal: Option<PathBuf>,
+        /// Don't read the official client's journal: match files by
+        /// checksum, or by size and modification time.
+        #[arg(long)]
+        no_journal: bool,
+        /// Extra ignore patterns, one per line (sync-exclude.lst format).
+        #[arg(long, value_name = "FILE")]
+        exclude: Option<PathBuf>,
+        /// Don't ask when a safety check trips.
+        #[arg(long)]
+        yes: bool,
+        /// Show what the first sync would do and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show the official Nextcloud client's accounts and folders, and how
+    /// to take them over.
+    Official {
+        /// Its config file (default: where the client keeps it).
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
     },
     /// Scan a local folder like the sync engine does: count files, show
     /// what the ignore rules skip and what can't be synced, and time it.
@@ -246,6 +333,7 @@ fn run_command(ctx: &Ctx, command: Command) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Accounts => commands::accounts(ctx, &mut out),
+        Command::Official { config } => adopt::official(config.as_deref(), &mut out),
         Command::Scan {
             dir,
             exclude,

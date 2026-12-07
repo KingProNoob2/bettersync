@@ -119,7 +119,7 @@ id = "f1"
 local_path = "/Users/erik/Nextcloud"
 remote_path = "/"
 paused = false
-excluded_remote = ["/Photos/Archive", "/Videos"]   # selective sync
+# Selective sync is in the folder's journal (`selective` table), not here.
 ```
 
 ### Journal (one SQLite DB per sync folder, in `<data_dir>/BetterSync/journals/<folder_id>.db`)
@@ -150,6 +150,7 @@ CREATE TABLE conflicts   (...);  -- paused items awaiting a user decision (see �
 CREATE TABLE uploads     (...);  -- in-progress chunked uploads, for resuming
 CREATE TABLE errors      (...);  -- per-path errors with retry count and backoff
 CREATE TABLE activity    (...);  -- recent operations, shown in the UI (capped)
+CREATE TABLE selective   (...);  -- selective sync: excluded, undecided (new and large) and approved folders
 CREATE TABLE meta        (key TEXT PRIMARY KEY, value TEXT); -- schema version, root etag, fsevents id, …
 ```
 
@@ -420,6 +421,32 @@ Each phase ends with something that runs and is tested. Rough durations assume o
    The journal `.sync_*.db` is in the sync root itself and isn't protected. A read-only *copy* of a real one (the developer's own `~/Nextcloud/.sync_*.db`) is a good test fixture for the adoption importer.
 
 **Done when:** adopting a 50k-file folder synced by the official client finishes with zero transfers, and selective-sync changes behave correctly in integration tests.
+
+**Status (2026-12-07): done, except a 50k-file adoption against a real server** (measured in memory; see below).
+- New in `engine`:
+  - `selective`: exclude (local copy to the trash, or kept), include, browsing with sizes and states, and the undecided state for new large folders.
+  - `adopt`: import from the official client's journal, finding that journal, and a check against the server.
+  - `official_config`: the official client's `nextcloud.cfg`.
+  - `sync`: the selection is read from the journal at the start of every run. New options: `new_folder_limit` (500 MB) and `adopt` (size and modification time decide when there's no checksum). `Report.new_large_folders` lists the folders held back.
+- New in `journal`: migration 3 (the `selective` table) and `official`, a read-only reader for the official client's journal.
+- New in `platform`: `official` (is the official client running, where its config is).
+- New CLI commands: `bsync folders`, `exclude`, `include`, `adopt` and `official`, plus `--new-folder-limit` on `sync` and `daemon`.
+- How it works: [ARCHITECTURE.md](ARCHITECTURE.md#selective-sync) and [Adoption](ARCHITECTURE.md#adoption).
+- **Tests:**
+  - `crates/engine/tests/selective.rs` covers excluding (trashed or kept, nothing deleted on the server, nothing synced afterwards), unsynced files being reported, including (folders above it listed again), a kept copy matched when included again, new large folders (held, found once, moved folders not held, let in, left out), browsing, and the refusals.
+  - `crates/engine/tests/adopt.rs` covers the official journal (nothing transferred or hashed, the selective lists taken over), files changed while neither client ran, adoption without a journal, refusals, and a journal from another server.
+  - The scale test adopts 3,000 files by default; with `BETTERSYNC_ADOPT_FILES=50000` it adopts 50,000 with zero transfers and zero hashing (import 0.14 s, first sync 0.7 s, release build).
+  - `import_a_real_official_journal` (`#[ignore]`d) read a copy of the developer's real journal: 99,984 files and 17,262 folders in 1.1 s. 89,447 files were as recorded; the rest had changed since the official client last ran.
+  - End to end with `bsync` against the docker server: exclude (refused with an unsynced file, then trashed), include, a 2.4 MB folder held under `--new-folder-limit 1` and then included, and adopting a `cp -Rp` copy with no transfers.
+- Decisions made along the way:
+  - The selective-sync lists live in the journal, not in `config.toml` (`excluded_remote` is gone from the config).
+  - The new-large-folder rule also applies to a first sync. A folder that is already on this computer isn't held back.
+  - A wrong official journal (another server or folder) is detected by file ids at the top of the folder, and the import is undone.
+  - The test server's file ids are plain numbers now, like Nextcloud's `oc:fileid`.
+- Not done, and moved to later phases:
+  - The import of `nextcloud.cfg` lists accounts and folders and the commands to run; it doesn't log in or set anything up. The setup wizard does that in Phase 8.
+  - Getting macOS's consent to read the sandboxed config, or an open panel to pick it, is Phase 8 (the CLI takes `--config`).
+  - Adopting a 50k-file folder was measured in memory, and adoption end to end only with a small folder. A 50k-file adoption against a real server hasn't been run yet.
 
 ### Phase 7: Conflict handling, "ask" mode (≈1 week)
 See §7 for the policy. Build the conflict store, the staging of server versions, and the resolution ops (`KeepLocal`, `KeepServer`, `KeepBoth`), exposed through `EngineHandle` and the CLI (`bsync conflicts`, `bsync resolve`).

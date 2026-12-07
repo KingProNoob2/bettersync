@@ -70,6 +70,13 @@ const MIGRATIONS: &[&str] = &[
         last_at   INTEGER NOT NULL,                -- Unix seconds
         retry_at  INTEGER NOT NULL                 -- don't try before this (Unix seconds)
     ) WITHOUT ROWID;",
+    // 3: selective sync. Folders left out by the user, new large folders
+    // waiting for the user to decide, and large folders the user let in.
+    "CREATE TABLE selective (
+        path   TEXT PRIMARY KEY NOT NULL,          -- a server folder, relative to the root
+        state  INTEGER NOT NULL,                   -- 0 excluded, 1 undecided, 2 approved
+        size   INTEGER                             -- bytes, when it was found (undecided)
+    ) WITHOUT ROWID;",
 ];
 
 /// The schema version this build writes.

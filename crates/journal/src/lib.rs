@@ -16,6 +16,7 @@
 //!   user_version`. A journal written by a newer BetterSync is refused rather
 //!   than misread.
 
+pub mod official;
 mod schema;
 mod writer;
 
@@ -174,6 +175,30 @@ pub struct PathError {
     pub retry_at: i64,
 }
 
+/// Where a server folder stands in selective sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Selection {
+    /// Left out by the user: neither side of it is synced.
+    Excluded,
+    /// New on the server and larger than the limit: left out until the
+    /// user decides.
+    Undecided,
+    /// Large, but the user let it in. Kept only until it has been synced
+    /// once, so it isn't held back as a new large folder.
+    Approved,
+}
+
+/// A folder's selective-sync state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectiveEntry {
+    /// The folder, relative to the sync root.
+    pub path: SyncPath,
+    /// Its state.
+    pub selection: Selection,
+    /// Its size on the server when it was found, in bytes.
+    pub size: Option<u64>,
+}
+
 /// One change to the journal. A batch of ops is applied atomically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
@@ -210,6 +235,10 @@ pub enum Op {
     PutError(PathError),
     /// Forget the error for a path.
     RemoveError(SyncPath),
+    /// Set a folder's selective-sync state.
+    PutSelective(SelectiveEntry),
+    /// Forget a folder's selective-sync state (it is synced normally).
+    RemoveSelective(SyncPath),
 }
 
 /// An open journal.
@@ -408,6 +437,36 @@ impl Journal {
                 attempts: u32::try_from(attempts).unwrap_or(0),
                 last_at,
                 retry_at,
+            })
+        })
+        .collect()
+    }
+
+    /// Selective-sync states, in path order.
+    pub fn selective(&self) -> Result<Vec<SelectiveEntry>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare_cached("SELECT path, state, size FROM selective ORDER BY path")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })?;
+        rows.map(|r| {
+            let (path, state, size) = r?;
+            let p = SyncPath::new(&path).map_err(|e| corrupt(&path, e.to_string()))?;
+            let selection = match state {
+                0 => Selection::Excluded,
+                1 => Selection::Undecided,
+                2 => Selection::Approved,
+                s => return Err(corrupt(&path, format!("unknown selective state {s}"))),
+            };
+            Ok(SelectiveEntry {
+                path: p,
+                selection,
+                size: size.map(from_sql_u64),
             })
         })
         .collect()

@@ -318,13 +318,22 @@ impl<R: Remote> Remote for Faulty<R> {
 
 fn item(server: &MemServer, p: &SyncPath) -> Option<RemoteItem> {
     let n = server.get(p)?;
+    // Like `oc:size`: a folder's size is everything inside it.
+    let size = match n.kind {
+        Kind::File => n.content.len() as u64,
+        Kind::Dir => server
+            .nodes()
+            .filter(|c| p.is_ancestor_of(&c.path))
+            .map(|c| c.content.len() as u64)
+            .sum(),
+    };
     Some(RemoteItem {
         path: n.path.clone(),
         kind: n.kind,
         file_id: n.file_id.clone(),
         etag: n.etag.clone(),
         mtime: n.mtime,
-        size: n.content.len() as u64,
+        size,
         permissions: n.permissions.clone(),
         checksum: n.checksum.clone(),
     })

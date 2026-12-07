@@ -174,7 +174,6 @@ impl Site {
             root: self.root.clone(),
             journal: &self.journal,
             ignore: &self.rules,
-            excluded: vec![],
         };
         let runner = FolderRunner::new(folder, &self.remote, self.opts.clone());
         let cancel = CancellationToken::new();

@@ -50,6 +50,7 @@ pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> an
             remote,
             exclude,
             yes,
+            new_folder_limit,
         } => {
             crate::daemon::run(
                 ctx,
@@ -58,6 +59,7 @@ pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> an
                     remote,
                     exclude,
                     yes,
+                    new_folder_limit: crate::sync::folder_limit(new_folder_limit),
                 },
                 out,
             )
@@ -70,6 +72,7 @@ pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> an
             yes,
             dry_run,
             retry_now,
+            new_folder_limit,
         } => {
             crate::sync::run(
                 ctx,
@@ -80,12 +83,61 @@ pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> an
                     yes,
                     dry_run,
                     retry_now,
+                    new_folder_limit: crate::sync::folder_limit(new_folder_limit),
                 },
                 out,
             )
             .await
         }
-        Command::Accounts | Command::Paths | Command::Version | Command::Scan { .. } => {
+        Command::Folders {
+            local,
+            remote,
+            path,
+        } => crate::selective::folders(ctx, &local, &remote, &path, out).await,
+        Command::Exclude {
+            local,
+            remote,
+            path,
+            keep_local,
+            trash_local,
+        } => {
+            crate::selective::exclude(ctx, &local, &remote, &path, keep_local, trash_local, out)
+                .await
+        }
+        Command::Include {
+            local,
+            remote,
+            path,
+        } => crate::selective::include(ctx, &local, &remote, &path, out).await,
+        Command::Adopt {
+            local,
+            remote,
+            journal,
+            no_journal,
+            exclude,
+            yes,
+            dry_run,
+        } => {
+            crate::adopt::adopt(
+                ctx,
+                crate::adopt::AdoptArgs {
+                    local,
+                    remote,
+                    journal,
+                    no_journal,
+                    exclude,
+                    yes,
+                    dry_run,
+                },
+                out,
+            )
+            .await
+        }
+        Command::Accounts
+        | Command::Paths
+        | Command::Version
+        | Command::Scan { .. }
+        | Command::Official { .. } => {
             unreachable!("handled in main")
         }
     }
