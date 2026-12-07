@@ -513,7 +513,7 @@ Phase 0 already has the shell: a GPUI window that is removed when closed, a tray
 
 **Done when:** a new user can go from install to a synced folder without the CLI, and memory with the window closed is within the target.
 
-**Status (2026-12-07): the walk-through is done; the memory target is met with the tray only, not after a window was open (see Measured). Not yet on main.** The walk-through went from a fresh start to a synced folder without the CLI, against the Docker test server:
+**Status (2026-12-07): the walk-through is done; the memory target is met with the tray only, not after a window was open (see Measured).** The walk-through went from a fresh start to a synced folder without the CLI, against the Docker test server:
 - Login Flow v2: the wizard moved on by itself after the grant in the browser.
 - The official client's folder was offered for adoption.
 - The folder tree showed sizes, and the folders left out weren't downloaded.
