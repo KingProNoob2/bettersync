@@ -1,0 +1,157 @@
+name: Release
+
+# Builds the installers for a version tag (v0.1.0, matching the workspace
+# version) and puts them in a draft GitHub release with latest.json, which
+# the desktop app's updater reads once the release is published. See
+# docs/RELEASING.md.
+#
+# Secrets (all optional; without them the builds are unsigned):
+#   CARGO_PACKAGER_SIGN_PRIVATE_KEY[_PASSWORD]  update signatures. Without
+#     them there is no latest.json, so installed apps aren't offered the
+#     release.
+#   APPLE_SIGNING_IDENTITY, APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD
+#     Developer ID signing; APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID
+#     notarization.
+#   WINDOWS_SIGN_COMMAND  signs the Windows app and installer (%1 is the
+#     file); the step that sets up the signing tool goes before "Package".
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build (v0.1.0)
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PACKAGER_VERSION: 0.11.8
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  package:
+    name: Package (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+            args: --universal
+          - name: Windows
+            os: windows-latest
+            args: ""
+          # The oldest supported Ubuntu, so the AppImage runs on older glibc.
+          - name: Linux
+            os: ubuntu-22.04
+            args: ""
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: The tag matches the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG but the workspace version is $version"
+            exit 1
+          fi
+
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxcb1-dev libx11-xcb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libfontconfig-dev libfreetype-dev libvulkan-dev libfuse2 file
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2 # reads rust-toolchain.toml
+        with:
+          target: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version "$CARGO_PACKAGER_VERSION"
+
+      # Windows signing: set up the tool WINDOWS_SIGN_COMMAND calls here
+      # (e.g. `cargo install trusted-signing-cli` plus the azure/login
+      # action for Azure Trusted Signing).
+
+      - name: Package
+        env:
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+        run: scripts/package.sh ${{ matrix.args }}
+
+      - name: Collect the release files
+        run: |
+          mkdir out
+          # Installers, the macOS update archive, and the signatures. The
+          # bare .app folder is in the .dmg and the .app.tar.gz.
+          find target/packages -maxdepth 1 -type f \( -name '*.dmg' -o -name '*.app.tar.gz' \
+            -o -name '*-setup.exe' -o -name '*.deb' -o -name '*.AppImage' \
+            -o -name '*.sig' \) -exec cp {} out/ \;
+          ls -l out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: out
+          merge-multiple: true
+
+      - name: latest.json
+        env:
+          BASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ env.TAG }}
+        run: |
+          if ls out/*.sig >/dev/null 2>&1; then
+            python3 -I scripts/latest_json.py out --version "${TAG#v}" \
+              --base-url "$BASE_URL" \
+              --notes "See https://github.com/${{ github.repository }}/releases/tag/$TAG" \
+              > out/latest.json
+            cat out/latest.json
+          else
+            echo "::warning::no update signatures (CARGO_PACKAGER_SIGN_PRIVATE_KEY unset): no latest.json, installed apps won't be offered this release"
+          fi
+
+      # A draft: check it, write the notes, then publish it. Publishing makes
+      # it the latest release, which is where the updater looks (a release
+      # marked pre-release is never "latest", so betas aren't marked so).
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" --draft --verify-tag \
+            --title "BetterSync ${TAG#v}" --generate-notes out/*

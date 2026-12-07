@@ -20,6 +20,7 @@ mod settings;
 mod setup;
 mod tray;
 mod tray_image;
+mod update;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -131,6 +132,8 @@ fn main() -> ExitCode {
             }
         });
 
+        // Before the tray, which offers updates only if they're on.
+        update::install(cx);
         match tray::install(cx) {
             Ok(()) => tracing::info!("tray icon installed"),
             Err(err) => tracing::error!(%err, "could not create the tray icon"),

@@ -643,6 +643,24 @@ The walk-through found two engine bugs, both fixed and covered by `a_failed_item
 5. User docs: install, migrating from the official client, troubleshooting.
 6. **Public beta.**
 
+**Status (2026-12-07): installers, updates, the release workflow and the user docs are in place; no release has been made, nothing is signed, and the Windows and Linux packages have only been built by the workflow, which hasn't run yet (there's no remote).**
+- **Packaging:** cargo-packager 0.11.8, configured in `apps/desktop/Cargo.toml`; `scripts/package.sh` builds this platform's installers into `target/packages/`.
+  - macOS: a universal `.app` (`LSUIElement`, macOS 11+, hardened runtime) and `.dmg`, ad-hoc signed. Built and checked locally (see below).
+  - Windows: an NSIS installer for the current user (no admin).
+  - Linux: an AppImage and a `.deb` (package `bettersync`, depending on Vulkan, Wayland, X11 and font libraries).
+  - **No `.rpm`:** cargo-packager can't make one; the AppImage covers RPM distributions for the beta.
+- **Signing, switchable without code changes:** `APPLE_SIGNING_IDENTITY` (with the certificate and notarization variables cargo-packager reads) and `WINDOWS_SIGN_COMMAND` (for example Azure Trusted Signing). Neither has been used yet (Q3).
+- **Updates** (`apps/desktop/src/update.rs`, cargo-packager-updater): `latest.json` from the latest GitHub release, checked a minute after start and daily, and from the tray menu. Signed with minisign; the public key is `apps/desktop/updater-key.pub`, which is empty until the key is generated (updates are off until then). Installing stops the engine, replaces the app, and starts the new one once the old process has exited. Updates the macOS app, the Windows installer and the AppImage; not the `.deb`. Not tried end to end yet: that needs a published release in a public repository.
+- **Release workflow** (`.github/workflows/release.yml`): on a `v*` tag, checks the version, builds the three platforms, writes `latest.json` (`scripts/latest_json.py`) and creates a draft release.
+- **Docs:** [INSTALL.md](INSTALL.md) (including opening unsigned builds and the GNOME and Vulkan notes), [MIGRATING.md](MIGRATING.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), and [RELEASING.md](RELEASING.md) for the maintainer.
+- Fixed along the way: "Start at login" from an AppImage pointed at its temporary mount; it now uses the AppImage's path.
+- **Still to do before the public beta:**
+  - Generate the update key (RELEASING.md) and add the secrets.
+  - Create the GitHub repository and push; let CI and the release workflow run, and fix what fails on Windows and Linux.
+  - Try each installer on a clean machine, and an update from one release to the next.
+  - The Phase 9 leftovers: the comparison with the official client, re-measuring at 100k files, dogfooding.
+  - Make the repository public, then publish the first release.
+
 ### After v1 (roughly in priority order)
 1. Multi-account UI (the data model already supports it).
 2. Windows virtual files through the Cloud Files API (`cfapi`, through `windows` or `cloud-filter`).
@@ -693,8 +711,8 @@ Notifications: one OS notification per sync run that produced conflicts (not one
 
 - ~~Q1~~ **Decided (2026-12-07):** "deleted locally, modified on the server" asks, like the other conflicts.
 - ~~Q2~~ **Decided (2026-12-07):** "renamed differently on both sides" asks which name to keep.
-- **Q3:** For distribution, do you have, or plan to get, an Apple Developer account (needed for signing and notarization) and a Windows code-signing certificate? Without them users get Gatekeeper and SmartScreen warnings.
-- **Q4:** Where will the repo be hosted (GitHub? Codeberg?), and is it public from day one?
+- **Q3:** For distribution, do you have, or plan to get, an Apple Developer account (needed for signing and notarization) and a Windows code-signing certificate? Without them users get Gatekeeper and SmartScreen warnings. *Status (2026-12-07):* not yet. The beta ships ad-hoc signed on macOS and unsigned on Windows; both can be switched on later without code changes (RELEASING.md).
+- ~~Q4~~ **Decided (2026-12-07):** GitHub, `KingProNoob2/bettersync`, private until the public beta. Updates only work once it's public.
 - **Q5:** Should the project name and bundle identifier stay `BetterSync` / `…bettersync`? The name should not suggest it's an official Nextcloud product.
 - **Q6:** Should telemetry stay off entirely? (Proposed: none at all; debug bundles are exported only manually.)
 - ~~Q7 (dev environment)~~ **Decided:** the project stays in `~/Nextcloud/Projects/BetterSync`. The build directory `target` is added to the official client's ignore list through its settings UI (Settings → General → Edit Ignored Files), because its config can't be edited from outside its sandbox. The repo's `.gitignore` lists them as well. *Status (2026-12-06):* the official client isn't running (it crashed and wasn't restarted). So nothing syncs this folder for now, and the patterns are only needed if it's started again. While it's off, the code is backed up only by a git remote (see Q4). When dogfooding BetterSync on `~/Nextcloud`, add `target/` to BetterSync's own ignore list. Adopting this folder will also be a real-world test: the official journal is stale, and local changes made since then were never uploaded.

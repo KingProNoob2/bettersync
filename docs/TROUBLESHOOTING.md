@@ -1,0 +1,158 @@
+# Troubleshooting
+
+## First: the status and the logs
+
+The tray icon's menu says what BetterSync is doing. For a folder that
+"needs your attention", open **Settings**: each folder says what's wrong, and
+the **Sync problems** window lists every file that failed or can't be synced,
+with the reason.
+
+**Logs** are daily files, `bettersync.YYYY-MM-DD.log` (**Settings → Open
+the logs folder**), in:
+
+| System | Folder |
+|---|---|
+| macOS | `~/Library/Application Support/dev.bettersync.BetterSync/logs` |
+| Windows | `%LOCALAPPDATA%\bettersync\BetterSync\data\logs` |
+| Linux | `~/.local/share/bettersync/logs` |
+
+For more detail, start BetterSync with the environment variable
+`BETTERSYNC_LOG=debug` (or `info,nc_api=debug` for just the server
+conversation).
+
+**Reporting a bug:** **Settings → Create a debug bundle** puts a folder on
+your desktop with the settings (no passwords), the current status and the
+recent logs. The logs contain file and folder names: look through it before
+you share it.
+
+## Installing and starting
+
+### macOS won't open BetterSync
+
+Beta builds aren't notarized by Apple yet. See
+[Installing → macOS](INSTALL.md#macos) for **Open Anyway**.
+
+### macOS doesn't show BetterSync's notifications
+
+macOS only shows notifications from signed apps, and beta builds are only
+ad-hoc signed. The tray icon still shows the status. Notifications will work
+once releases are signed with a Developer ID.
+
+### Windows says "Windows protected your PC"
+
+Beta builds aren't code-signed yet. Choose **More info**, then **Run
+anyway**.
+
+### There's no tray icon on Linux
+
+GNOME needs the
+[AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/)
+extension to show tray icons. Ubuntu has it built in. After installing it,
+log out and in again.
+
+### The window doesn't open on Linux
+
+BetterSync draws its window with Vulkan. Check that Vulkan works:
+
+```bash
+vulkaninfo --summary
+```
+
+(`vulkaninfo` is in the `vulkan-tools` package.) If it lists no device:
+
+- **AMD and Intel GPUs:** install Mesa's Vulkan drivers
+  (`mesa-vulkan-drivers` on Debian and Ubuntu, `mesa-vulkan-drivers` or
+  `vulkan-radeon` / `vulkan-intel` elsewhere).
+- **NVIDIA:** use NVIDIA's own driver; nouveau's Vulkan support depends on the
+  GPU and the Mesa version.
+- **Virtual machines and GPUs without Vulkan:** Mesa's software renderer
+  (lavapipe, part of `mesa-vulkan-drivers`) works, more slowly.
+
+Syncing doesn't need the window: the tray menu shows the status, and
+`bsync` does everything from the command line.
+
+### Nothing seems to happen when I start it
+
+BetterSync has no Dock or taskbar icon: look for its icon in the menu bar or
+the notification area (on Windows, it may be in the overflow behind the ^
+arrow). Only one copy runs at a time; starting it again opens the running
+copy's window.
+
+### Logging in fails to save on Linux
+
+The app password goes into the Secret Service (GNOME Keyring or KWallet).
+On a desktop without one (some minimal window managers), install and start
+`gnome-keyring`.
+
+## Syncing
+
+### "Log in again"
+
+The app password was revoked on the server (under **Settings → Security →
+Devices & sessions**) or has expired. Choose **Log in…** next to the
+account in the settings; syncing goes on where it stopped.
+
+### "Can't reach the server" or "The server is in maintenance mode"
+
+BetterSync tries again by itself, waiting a little longer each time. Check
+that the server opens in a browser. Nothing is lost while it waits: changes
+on both sides are synced when the server is back.
+
+### "Waiting to sync: …"
+
+On battery below 20 %, or in Low Power Mode (macOS), syncing waits until the
+computer is charging or Low Power Mode is off. **Sync now** in the tray menu
+syncs once anyway.
+
+### "Stopped by a safety check"
+
+A sync would have deleted most of a folder, or everything in it. That
+usually means a drive isn't connected or the folder was moved. The settings
+say what would happen. If it's what you meant, choose **Sync anyway…**;
+otherwise put the files back (or connect the drive) and the sync goes on by
+itself.
+
+### Files listed under "Not synced"
+
+Some names can't exist on one side: too long for this disk, names Windows
+reserves (`CON`, `COM1`, …), names the server refuses (such as
+`.htaccess`), or two names that differ only in upper and lower case on a
+disk that doesn't tell them apart. They are listed with the reason, and
+nothing is deleted. Rename them on either side and they sync. Symbolic links
+aren't synced.
+
+### A file says it's locked
+
+Someone has it open in Nextcloud Office or another app that locks files, and
+the list says who. It's synced when they close it.
+
+### "Your server storage is full" or "The disk is full"
+
+Free some space (or ask the server's admin for more). Files that didn't fit
+are tried again within 30 minutes, or at once with **Sync now**.
+
+### A new folder on the server isn't downloaded
+
+New server folders larger than 500 MB wait for you, so a big share doesn't
+fill your disk. Include them with **Choose what syncs** next to the folder in
+the settings. The limit is under **Large new folders** in the settings.
+
+### Conflicts
+
+When a file changed both here and on the server, BetterSync doesn't pick
+one. The **Conflicts** window (from the tray menu) shows both and lets you
+keep yours, the server's, or both.
+
+## Updates
+
+### "Update failed: try again"
+
+The download or the installation failed; the log says why. Common causes:
+no connection, or a download whose signature doesn't match (BetterSync
+refuses it; please report it). You can always install the new version by
+hand from the [releases](https://github.com/KingProNoob2/bettersync/releases).
+
+### No "Check for updates" in the menu
+
+Updates are off in builds made from source, and with the `.deb` package
+(install the new `.deb` instead).

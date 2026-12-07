@@ -28,6 +28,7 @@ enum TrayCommand {
     SyncNow,
     Settings,
     Conflicts,
+    Update,
     Quit,
 }
 
@@ -37,6 +38,8 @@ struct Tray {
     status: MenuItem,
     pause: MenuItem,
     conflicts: MenuItem,
+    /// Checking for and installing updates; none when they're off.
+    update: Option<MenuItem>,
     shown: Option<Overall>,
 }
 
@@ -83,6 +86,8 @@ pub(crate) fn install(cx: &mut App) -> Result<(), TrayError> {
     let settings = MenuItem::new("Settings…", true, None);
     let conflicts = MenuItem::new("Resolve conflicts…", false, None);
     let quit = MenuItem::new("Quit BetterSync", true, None);
+    let updates = (crate::update::state(cx) != crate::update::UpdateState::Off)
+        .then(|| MenuItem::new("Check for updates", true, None));
     let menu = Menu::new();
     menu.append_items(&[
         &status,
@@ -92,18 +97,25 @@ pub(crate) fn install(cx: &mut App) -> Result<(), TrayError> {
         &PredefinedMenuItem::separator(),
         &conflicts,
         &settings,
-        &PredefinedMenuItem::separator(),
-        &quit,
     ])
     .map_err(|e| TrayError(format!("building tray menu: {e}")))?;
+    if let Some(item) = &updates {
+        menu.append(item)
+            .map_err(|e| TrayError(format!("building tray menu: {e}")))?;
+    }
+    menu.append_items(&[&PredefinedMenuItem::separator(), &quit])
+        .map_err(|e| TrayError(format!("building tray menu: {e}")))?;
 
-    let ids: Vec<(MenuId, TrayCommand)> = vec![
+    let mut ids: Vec<(MenuId, TrayCommand)> = vec![
         (pause.id().clone(), TrayCommand::PauseResume),
         (sync_now.id().clone(), TrayCommand::SyncNow),
         (settings.id().clone(), TrayCommand::Settings),
         (conflicts.id().clone(), TrayCommand::Conflicts),
         (quit.id().clone(), TrayCommand::Quit),
     ];
+    if let Some(item) = &updates {
+        ids.push((item.id().clone(), TrayCommand::Update));
+    }
     let (tx, mut rx) = mpsc::unbounded::<TrayCommand>();
     let menu_tx = tx.clone();
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
@@ -155,6 +167,7 @@ pub(crate) fn install(cx: &mut App) -> Result<(), TrayError> {
         status,
         pause,
         conflicts,
+        update: updates,
         shown: None,
     });
     update(cx);
@@ -182,7 +195,27 @@ fn run(cmd: TrayCommand, cx: &mut App) {
         TrayCommand::SyncNow => app::engine(cx).sync_now(None),
         TrayCommand::Settings => crate::settings::open(cx),
         TrayCommand::Conflicts => crate::issues::open_conflicts(cx),
+        TrayCommand::Update => crate::update::menu_chosen(cx),
         TrayCommand::Quit => crate::quit(cx),
+    }
+}
+
+/// Bring the menu in line with something other than the sync status (the
+/// update state).
+pub(crate) fn refresh(cx: &mut App) {
+    update(cx);
+}
+
+/// The update item's text, and whether it can be chosen.
+fn update_item(state: &crate::update::UpdateState) -> (String, bool) {
+    use crate::update::UpdateState as U;
+    match state {
+        U::Off | U::Idle { up_to_date: false } => ("Check for updates".into(), true),
+        U::Idle { up_to_date: true } => ("Check for updates (up to date)".into(), true),
+        U::Checking => ("Checking for updates…".into(), false),
+        U::Available(v) => (format!("Install BetterSync {v} and restart"), true),
+        U::Installing => ("Installing the update…".into(), false),
+        U::Failed => ("Update failed: try again".into(), true),
     }
 }
 
@@ -208,6 +241,11 @@ fn update(cx: &mut App) {
     });
     tray.pause.set_enabled(!status.folders.is_empty());
     tray.conflicts.set_enabled(conflicts > 0);
+    if let Some(item) = &tray.update {
+        let (text, enabled) = update_item(&crate::update::state(cx));
+        item.set_text(text);
+        item.set_enabled(enabled);
+    }
     let _ = tray.icon.set_tooltip(Some(format!("BetterSync: {text}")));
     if tray.shown != Some(overall) {
         match icon(overall) {

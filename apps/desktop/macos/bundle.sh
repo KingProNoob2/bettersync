@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build BetterSync.app for trying the desktop app on macOS: notifications
 # and LSUIElement need an app bundle. Unsigned; installers come from
-# cargo-packager (PLAN, Phase 9).
+# cargo-packager (scripts/package.sh).
 #
 #   apps/desktop/macos/bundle.sh [--release]   → target/<profile>/BetterSync.app
 set -eu

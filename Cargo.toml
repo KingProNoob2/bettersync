@@ -7,7 +7,7 @@ version = "0.0.1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/OWNER/bettersync" # TODO(Q4): set once hosting is decided
+repository = "https://github.com/KingProNoob2/bettersync" # private until the public beta
 publish = false
 
 [workspace.dependencies]
@@ -23,6 +23,9 @@ testkit = { path = "crates/testkit" }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"
+# Self-update of the desktop app from signed GitHub releases (cargo-packager's
+# updater; it brings its own reqwest 0.12 with rustls on ring).
+cargo-packager-updater = "0.2.3"
 clap = { version = "4", features = ["derive"] }
 directories = "6"
 fastrand = "2"

@@ -676,7 +676,7 @@ impl Settings {
                             .checked(self.autostart)
                             .label("Start BetterSync when you log in")
                             .on_click(cx.listener(|s, on: &bool, _, cx| {
-                                let result = std::env::current_exe()
+                                let result = platform::autostart::this_app()
                                     .and_then(|exe| platform::autostart::set_enabled(*on, &exe));
                                 match result {
                                     Ok(()) => s.autostart = *on,

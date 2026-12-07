@@ -13,6 +13,7 @@ name = "bettersync"
 path = "src/main.rs"
 
 [dependencies]
+cargo-packager-updater.workspace = true
 engine.workspace = true
 futures.workspace = true
 gpui.workspace = true
@@ -38,3 +39,56 @@ workspace = true
 # until gpui no longer pulls in xattr 0.2.x; drop this pin then.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.189"
+
+# Installers: `scripts/package.sh` (see docs/RELEASING.md). Paths are
+# relative to this file.
+[package.metadata.packager]
+product-name = "BetterSync"
+identifier = "dev.bettersync.BetterSync"
+description = "A fast, careful sync client for Nextcloud"
+long-description = "BetterSync keeps folders on this computer in sync with a Nextcloud server: two-way sync, selective sync, conflicts that wait for you, and adoption of folders the official client already synced."
+homepage = "https://github.com/KingProNoob2/bettersync"
+publisher = "BetterSync"
+copyright = "Free software under the GPL, version 3 or later."
+category = "Utility"
+license-file = "../../LICENSE"
+icons = [
+    "icons/32x32.png",
+    "icons/128x128.png",
+    "icons/128x128@2x.png",
+    "icons/icon.icns",
+    "icons/icon.ico",
+]
+binaries = [{ path = "bettersync", main = true }]
+# Every format; scripts/package.sh builds the ones this platform can.
+formats = ["app", "dmg", "nsis", "deb", "appimage"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+# A menu bar app: no Dock icon (LSUIElement).
+background-app = true
+# Ad-hoc ("-") until there is a Developer ID: scripts/package.sh puts
+# $APPLE_SIGNING_IDENTITY here for a run when it's set, and cargo-packager
+# then notarizes with APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID.
+signing-identity = "-"
+
+[package.metadata.packager.nsis]
+# Into the user's own Program Files: no admin rights needed, and the
+# updater can replace it without asking.
+installMode = "currentUser"
+
+[package.metadata.packager.deb]
+# Not "better-sync", the default from the product name.
+package-name = "bettersync"
+# GPUI's system libraries (Vulkan, Wayland or X11, fonts). The tray talks
+# D-Bus itself (ksni) and needs no library.
+depends = [
+    "libvulkan1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+    "libwayland-client0",
+    "libx11-xcb1",
+    "libxcb1",
+    "libfontconfig1",
+    "libfreetype6",
+]

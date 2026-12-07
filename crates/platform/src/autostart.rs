@@ -2,7 +2,7 @@
 //!
 //! - **macOS:** a LaunchAgent (`~/Library/LaunchAgents/<id>.plist`). It
 //!   works for unbundled builds too; a bundled, signed app can switch to
-//!   `SMAppService` (Phase 10).
+//!   `SMAppService` once releases are signed.
 //! - **Windows:** a value under `HKCU\…\CurrentVersion\Run`, set with
 //!   `reg.exe`.
 //! - **Linux:** an XDG autostart entry (`~/.config/autostart`).
@@ -24,6 +24,18 @@ pub fn is_enabled() -> bool {
     {
         entry_file().is_some_and(|f| f.exists())
     }
+}
+
+/// The program to start at login: this one, or on Linux the AppImage it
+/// runs from (the running copy is in a temporary mount that is gone after a
+/// reboot).
+pub fn this_app() -> std::io::Result<PathBuf> {
+    if cfg!(target_os = "linux")
+        && let Some(appimage) = std::env::var_os("APPIMAGE").filter(|p| !p.is_empty())
+    {
+        return Ok(appimage.into());
+    }
+    std::env::current_exe()
 }
 
 /// Start `exe` (this app) at login, or stop doing so.
