@@ -3,7 +3,7 @@
 A fast, reliable, cross-platform desktop sync client for [Nextcloud](https://nextcloud.com),
 written entirely in Rust, with a native GPU-rendered interface built on [GPUI](https://crates.io/crates/gpui).
 
-> **Status: early development (Phase 4 of 10 done).** `bsync sync LOCAL REMOTE` syncs a folder once, in both directions, and survives being killed at any point: rerun it and it finishes the job. Continuous sync (watching for changes) is next. Underneath: the protocol client, the journal, the parallel scanner, ignore rules, the hasher, the reconciler ([docs/RECONCILER.md](docs/RECONCILER.md)) and the executor that carries its plans out. See [docs/PLAN.md](docs/PLAN.md).
+> **Status: early development (Phase 5 of 10 done).** `bsync daemon LOCAL REMOTE` keeps a folder in sync continuously: it watches the folder, listens for server changes (notify_push, or a check every 30 s without it), and syncs what changed, a second or so later. `bsync sync` runs one sync. Selective sync and adopting existing folders are next. See [docs/PLAN.md](docs/PLAN.md); how it works is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/RECONCILER.md](docs/RECONCILER.md).
 >
 > BetterSync is an independent project and is not affiliated with or endorsed by Nextcloud GmbH.
 

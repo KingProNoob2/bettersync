@@ -373,6 +373,36 @@ Each phase ends with something that runs and is tested. Rough durations assume o
 
 **Done when:** a soak test (24 h, with random edits on both sides from a script) ends converged with no errors and idle CPU near zero between events.
 
+**Status (2026-12-07): done, except the 24-hour soak.** The soak tests are written and pass in short runs (below). The 24 h run is still to do.
+- New in `engine`:
+  - `watch`: `LocalWatcher` (the `notify` crate) and `PushWatcher`.
+  - `runner`: `FolderRunner`, the debouncing scheduler with polling, follow-ups and periodic full syncs.
+  - `sync`: targeted runs (`LocalScope::Dirs`) and holding back files that are still being written (`min_age`).
+- New in `platform`: `events` (`SystemWatch`: wake and network change).
+- New CLI command: `bsync daemon LOCAL REMOTE [--exclude FILE] [--yes]`.
+- How it works: [ARCHITECTURE.md](ARCHITECTURE.md#continuous-sync).
+- **Tests:**
+  - `crates/engine/tests/runner.rs` runs the runner with the real file watcher on a temp folder and the in-memory server. It covers a full first run then targeted runs, polling, push triggers, a burst of 200 files (at most 4 runs), a file being written (held back, then uploaded whole) and idling (no runs). It takes about 3 s.
+  - The targeted runs have their own tests in `executor.rs`: only dirty folders scanned; server changes scanned, so an unreported local edit becomes a conflict, not an overwrite; moves between folders; deleted folders.
+- **Soak:**
+  - `soak_with_random_edits_on_both_sides` (in memory) passed for 3 minutes.
+  - `soak_with_the_runner` (docker server, real watcher, notify_push, another client editing) passed for 60 s.
+  - Both are `#[ignore]`d; `BETTERSYNC_SOAK_SECS` sets the length. The 24-hour run (`BETTERSYNC_SOAK_SECS=86400`) hasn't been done yet.
+- **Measured** with `bsync daemon` against the local docker server:
+  - A server change reaches the local folder in about 1.5 s (target: under 2 s).
+  - A local change reaches the server in about 3.4 s: the 1 s debounce, plus 2 s for the file to settle.
+  - Idle: 0.01 s of CPU in 50 s, with 31 MB resident.
+- Decisions made along the way:
+  - A targeted run still reconciles the whole folder. It scans only the dirty folders and those whose contents changed on the server, and takes the rest from the journal. Moves between folders and the safety guards keep working that way.
+  - Wake and network changes are noticed by a once-a-minute snapshot comparison (clocks, IP addresses), not by native OS notifications yet. That's the only timer when notify_push is connected.
+  - Transient errors now back off from 10 s instead of 1 minute. A file another client is writing is locked (423) for a moment, and the soak test hit that.
+  - A first sync creates a missing server folder too.
+- Not done, and moved to later phases:
+  - The 24-hour soak.
+  - Native wake and network notifications, and pausing on battery or a metered network (§3.5); both are Phase 9.
+  - Replaying FSEvents since the last run (§3.1), for a faster startup on macOS (Phase 9).
+  - Several folders and accounts at once (`Supervisor`, `EngineHandle`); these arrive with the desktop app (Phase 8).
+
 ### Phase 6: Selective sync and adoption (≈2 weeks)
 1. **Remote tree browsing API** (lazy `PROPFIND`, with folder sizes from `oc:size`) for the selection UI.
 2. **Excluding a folder that is already synced:** if nothing local is unsynced, move the local copy to the trash. Otherwise ask.

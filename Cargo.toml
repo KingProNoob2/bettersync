@@ -30,6 +30,8 @@ fastrand = "2"
 file-id = "0.2"
 futures = "0.3"
 globset = "0.4"
+# Network interface addresses, to notice network changes (platform::events).
+if-addrs = "0.15"
 # GPUI is pre-1.0 and makes breaking changes between minor releases: pin exactly
 # and upgrade deliberately.
 gpui = "=0.2.2"
@@ -40,6 +42,8 @@ httpdate = "1"
 keyring = "4"
 # rename without replacing (renamex_np / renameat2) in platform::fs.
 libc = "0.2"
+# File system watching (FSEvents, inotify, ReadDirectoryChangesW).
+notify = "9"
 open = "5"
 percent-encoding = "2"
 proptest = "1"

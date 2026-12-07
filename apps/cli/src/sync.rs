@@ -40,7 +40,36 @@ fn journal_path(ctx: &Ctx, account_id: &str, local: &Path, remote: &str) -> Path
     ctx.dirs.data.join("journals").join(format!("cli-{id}.db"))
 }
 
-pub(crate) async fn run(ctx: &Ctx, args: SyncArgs, out: &mut impl Write) -> anyhow::Result<()> {
+/// Everything a sync of LOCAL with REMOTE needs.
+pub(crate) struct Setup {
+    pub(crate) client: nc_api::Client,
+    pub(crate) caps: nc_api::Capabilities,
+    pub(crate) rules: IgnoreRules,
+    pub(crate) journal: Journal,
+    /// The local folder, absolute and canonical.
+    pub(crate) root: PathBuf,
+    pub(crate) remote: DavRemote,
+}
+
+impl Setup {
+    pub(crate) fn folder(&self) -> Folder<'_> {
+        Folder {
+            root: self.root.clone(),
+            journal: &self.journal,
+            ignore: &self.rules,
+            excluded: vec![],
+        }
+    }
+}
+
+/// Log in, read the ignore rules, open the journal and make sure the local
+/// folder is there.
+pub(crate) async fn prepare(
+    ctx: &Ctx,
+    local: &Path,
+    remote: &str,
+    exclude: Option<&Path>,
+) -> anyhow::Result<Setup> {
     let cfg = crate::commands::load_config(ctx)?;
     let account = crate::commands::pick_account(ctx, &cfg)?;
     let client = crate::commands::client_for(ctx, &account).await?;
@@ -49,7 +78,7 @@ pub(crate) async fn run(ctx: &Ctx, args: SyncArgs, out: &mut impl Write) -> anyh
         .await
         .context("reading server capabilities")?;
 
-    let user_rules = match &args.exclude {
+    let user_rules = match exclude {
         Some(p) => {
             std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?
         }
@@ -57,29 +86,65 @@ pub(crate) async fn run(ctx: &Ctx, args: SyncArgs, out: &mut impl Write) -> anyh
     };
     let rules = IgnoreRules::new(&user_rules)?;
 
-    let journal_file = journal_path(ctx, &account.id, &absolute(&args.local)?, &args.remote);
+    let journal_file = journal_path(ctx, &account.id, &absolute(local)?, remote);
     let journal = Journal::open(&journal_file)
         .with_context(|| format!("opening the journal {}", journal_file.display()))?;
     // A missing folder is created for a first sync only. Later, a missing
     // folder is more likely an unmounted drive than a wish to start over.
-    if !args.local.exists() {
+    if !local.exists() {
         if journal.count()? > 0 {
             bail!(
                 "{} is missing, but it was synced before; is the drive mounted?",
-                args.local.display()
+                local.display()
             );
         }
-        std::fs::create_dir_all(&args.local)
-            .with_context(|| format!("creating {}", args.local.display()))?;
+        std::fs::create_dir_all(local).with_context(|| format!("creating {}", local.display()))?;
     }
-    let root = absolute(&args.local)?;
-    let remote = DavRemote::new(client, &args.remote, caps.bulk_upload.is_some());
-    let folder = Folder {
+    // The same for the server folder.
+    let remote_dir = nc_api::client::normalize_path(remote);
+    if !remote_dir.is_empty() {
+        match client.stat(&remote_dir).await {
+            Ok(_) => {}
+            Err(e) if e.status() == Some(404) && journal.count()? == 0 => {
+                let mut dir = String::new();
+                for part in remote_dir.split('/') {
+                    dir = if dir.is_empty() {
+                        part.to_owned()
+                    } else {
+                        format!("{dir}/{part}")
+                    };
+                    match client.mkcol(&dir).await {
+                        Ok(_) => {}
+                        Err(e) if e.status() == Some(405) => {} // already there
+                        Err(e) => {
+                            return Err(e)
+                                .with_context(|| format!("creating /{dir} on the server"));
+                        }
+                    }
+                }
+            }
+            Err(e) if e.status() == Some(404) => bail!(
+                "/{remote_dir} is missing on the server, but it was synced before; was it moved or deleted?"
+            ),
+            Err(e) => return Err(e).context("checking the server folder"),
+        }
+    }
+    let root = absolute(local)?;
+    let dav = DavRemote::new(client.clone(), remote, caps.bulk_upload.is_some());
+    Ok(Setup {
+        client,
+        caps,
+        rules,
+        journal,
         root,
-        journal: &journal,
-        ignore: &rules,
-        excluded: vec![],
-    };
+        remote: dav,
+    })
+}
+
+pub(crate) async fn run(ctx: &Ctx, args: SyncArgs, out: &mut impl Write) -> anyhow::Result<()> {
+    let setup = prepare(ctx, &args.local, &args.remote, args.exclude.as_deref()).await?;
+    let remote = &setup.remote;
+    let folder = setup.folder();
 
     let cancel = CancellationToken::new();
     {
@@ -96,15 +161,16 @@ pub(crate) async fn run(ctx: &Ctx, args: SyncArgs, out: &mut impl Write) -> anyh
         confirmed: args.yes,
         dry_run: args.dry_run,
         retry_now: args.retry_now,
+        ..SyncOptions::default()
     };
-    let mut report = run_once(&folder, &remote, &opts, &cancel).await?;
+    let mut report = run_once(&folder, remote, &opts, &cancel).await?;
     if report.stopped_by_guard() && !args.dry_run {
         describe_guard(&report.plan, out)?;
         if !confirm("Sync anyway?")? {
             bail!("stopped by the safety check; nothing was changed");
         }
         opts.confirmed = true;
-        report = run_once(&folder, &remote, &opts, &cancel).await?;
+        report = run_once(&folder, remote, &opts, &cancel).await?;
     }
     print_report(&report, args.dry_run, out)?;
     if cancel.is_cancelled() {
@@ -120,7 +186,7 @@ pub(crate) async fn run(ctx: &Ctx, args: SyncArgs, out: &mut impl Write) -> anyh
     Ok(())
 }
 
-fn absolute(p: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn absolute(p: &Path) -> anyhow::Result<PathBuf> {
     let abs = std::path::absolute(p).with_context(|| format!("resolving {}", p.display()))?;
     Ok(abs.canonicalize().unwrap_or(abs))
 }
@@ -202,7 +268,7 @@ fn side(s: Side) -> &'static str {
     }
 }
 
-fn describe_guard(plan: &Plan, out: &mut impl Write) -> anyhow::Result<()> {
+pub(crate) fn describe_guard(plan: &Plan, out: &mut impl Write) -> anyhow::Result<()> {
     match &plan.guard {
         Some(Guard::LostRoot { side: s }) => writeln!(
             out,
@@ -244,7 +310,7 @@ fn op_line(op: &Op) -> String {
     }
 }
 
-fn kind_name(op: &Op) -> &'static str {
+pub(crate) fn kind_name(op: &Op) -> &'static str {
     match op {
         Op::MkdirLocal { .. } | Op::MkdirRemote { .. } => "folders created",
         Op::Upload { .. } => "uploaded",

@@ -45,6 +45,24 @@ pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> an
             Ok(())
         }
         Command::Watch => watch(&client(ctx).await?, out).await,
+        Command::Daemon {
+            local,
+            remote,
+            exclude,
+            yes,
+        } => {
+            crate::daemon::run(
+                ctx,
+                crate::daemon::DaemonArgs {
+                    local,
+                    remote,
+                    exclude,
+                    yes,
+                },
+                out,
+            )
+            .await
+        }
         Command::Sync {
             local,
             remote,

@@ -4,20 +4,21 @@
 //! [`sync_once`] is what `bsync sync` runs, and what the continuous sync of
 //! Phase 5 will run for each batch of changes.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use journal::{Journal, PathError};
+use journal::{Item, Journal, PathError};
 use sync_path::SyncPath;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
+use crate::discovery::RemoteSnapshot;
 use crate::discovery::{self, DiscoveryError};
 use crate::exec::{self, Event, ExecOptions, Executor, FailClass, OpStatus, Outcome};
 use crate::hash::Hasher;
 use crate::ignore::IgnoreRules;
-use crate::local::{self, ScanError, ScanOptions};
+use crate::local::{self, LocalEntry, Problem, ScanError, ScanOptions};
 use crate::reconcile::{self, ConflictKind, Input, Kind, LocalItem, Op, Options, Plan, RemoteItem};
 use crate::remote::Remote;
 
@@ -45,6 +46,28 @@ pub struct SyncOptions {
     pub dry_run: bool,
     /// Retry paths that are waiting for their backoff to pass.
     pub retry_now: bool,
+    /// Which local folders to scan.
+    pub local_scope: LocalScope,
+    /// Upload a file only once it hasn't been modified for this long (it may
+    /// still be being written). Zero uploads at once.
+    pub min_age: Duration,
+    /// Whether the local file system is case-sensitive, if known already
+    /// (from an earlier run's [`Report::case_sensitive`]). `None` probes.
+    pub case_sensitive: Option<bool>,
+}
+
+/// Which local folders a run scans.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LocalScope {
+    /// The whole folder.
+    #[default]
+    Full,
+    /// These folders (with everything inside), plus the folders whose
+    /// contents changed on the server. Everything else is taken from the
+    /// journal as it was when last synced. The executor's guards still check
+    /// the real files before changing them, so a change nobody reported is
+    /// never overwritten; it waits for the next full run.
+    Dirs(BTreeSet<SyncPath>),
 }
 
 /// What a run did.
@@ -59,14 +82,23 @@ pub struct Report {
     pub recovered: usize,
     /// Local items scanned.
     pub scanned: usize,
+    /// Local folders scanned (1 for a full scan, which scans the root).
+    pub scanned_dirs: usize,
+    /// Whether the local file system is case-sensitive.
+    pub case_sensitive: bool,
     /// Server directories listed.
     pub listed: usize,
+    /// The server folder's ETag when it was listed.
+    pub remote_etag: String,
     /// Local files hashed.
     pub hashed: usize,
     /// Server files downloaded to compare them with a local file.
     pub compared: usize,
     /// Ops not started because their path waits for a retry.
     pub waiting: usize,
+    /// Files not uploaded because they were modified less than
+    /// [`SyncOptions::min_age`] ago.
+    pub unstable: Vec<SyncPath>,
     /// How long the run took.
     pub elapsed: Duration,
 }
@@ -116,36 +148,56 @@ pub async fn sync_once<R: Remote>(
     // Normally nothing to do, and quick when there is.
     let recovered = exec::recover(journal, &folder.root)?;
 
-    // Scan and list at the same time.
-    let scan = {
-        let root = folder.root.clone();
-        let rules = folder.ignore.clone();
-        tokio::task::spawn_blocking(move || {
-            let snap = local::scan(&root, &SyncPath::root(), &rules, &ScanOptions::default());
-            let case_sensitive = platform::is_case_sensitive(&root);
-            (snap, case_sensitive)
-        })
-    };
     let scope = SyncPath::root();
-    let (scanned, remote_snap) = tokio::join!(
-        scan,
-        discovery::discover(remote, journal, &scope, &folder.excluded)
-    );
-    let (snap, case_sensitive) =
-        scanned.map_err(|e| SyncError::Local(format!("scanner failed: {e}")))?;
-    let snap = snap?;
-    let mut remote_snap = remote_snap?;
-    let case_insensitive = !case_sensitive
-        .map_err(|e| SyncError::Local(format!("probing {}: {e}", folder.root.display())))?;
-
     let base = journal.all()?;
-    let mut local_items: Vec<LocalItem> = snap.entries.iter().map(LocalItem::from).collect();
-    let local_names: HashMap<SyncPath, PathBuf> = snap
+
+    // Full: scan and list at the same time. Targeted: list first (cheap,
+    // thanks to ETags), then scan the dirty folders plus those whose
+    // contents changed on the server.
+    let (scan, mut remote_snap) = match &opts.local_scope {
+        LocalScope::Full => {
+            let (scan, remote) = tokio::join!(
+                scan_local(folder, vec![SyncPath::root()], opts.case_sensitive),
+                discovery::discover(remote, journal, &scope, &folder.excluded)
+            );
+            (scan?, remote?)
+        }
+        LocalScope::Dirs(dirty) => {
+            let remote = discovery::discover(remote, journal, &scope, &folder.excluded).await?;
+            let mut dirs = dirty.clone();
+            dirs.extend(remote_changed_dirs(&base, &remote));
+            let dirs = scan_roots(&folder.root, &base, dirs);
+            (scan_local(folder, dirs, opts.case_sensitive).await?, remote)
+        }
+    };
+    let case_insensitive = !scan.case_sensitive;
+
+    let mut local_items: Vec<LocalItem> = scan.entries.iter().map(LocalItem::from).collect();
+    if !scan.dirs.iter().any(SyncPath::is_root) {
+        // Outside the scanned folders, things are as they were last synced.
+        for item in &base {
+            let Some(state) = &item.local else { continue };
+            if item.path.is_root() || scan.dirs.iter().any(|d| d.is_ancestor_of(&item.path)) {
+                continue;
+            }
+            local_items.push(LocalItem {
+                path: item.path.clone(),
+                kind: item.kind,
+                size: state.size,
+                mtime_ns: state.mtime_ns,
+                device: state.device,
+                inode: state.inode,
+                checksum: item.checksum.clone(),
+            });
+        }
+        local_items.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    let local_names: HashMap<SyncPath, PathBuf> = scan
         .entries
         .iter()
         .filter_map(|e| e.local_rel.clone().map(|r| (e.path.clone(), r)))
         .collect();
-    let local_unknown: Vec<SyncPath> = snap.problems.iter().map(|p| p.path().clone()).collect();
+    let local_unknown: Vec<SyncPath> = scan.problems.iter().map(|p| p.path().clone()).collect();
     let mut ropts = Options::new(folder.ignore);
     ropts.excluded = &folder.excluded;
     ropts.case_insensitive = case_insensitive;
@@ -166,7 +218,7 @@ pub async fn sync_once<R: Remote>(
         };
         reconcile::hash_candidates(&input, &ropts)
     };
-    let hashed = hash_files(&folder.root, &snap, &candidates, &mut local_items).await;
+    let hashed = hash_files(&folder.root, &scan.entries, &candidates, &mut local_items).await;
 
     let plan_with = |remote: &[RemoteItem]| {
         let input = Input {
@@ -207,11 +259,15 @@ pub async fn sync_once<R: Remote>(
         plan,
         outcome: None,
         recovered,
-        scanned: snap.entries.len(),
+        scanned: scan.entries.len(),
+        scanned_dirs: scan.dirs.len(),
+        case_sensitive: scan.case_sensitive,
         listed: remote_snap.listed,
+        remote_etag: remote_snap.scope.etag.clone(),
         hashed,
         compared,
         waiting: 0,
+        unstable: Vec::new(),
         elapsed: Duration::ZERO,
     };
     if opts.dry_run || (report.plan.guard.is_some() && !opts.confirmed) {
@@ -227,7 +283,7 @@ pub async fn sync_once<R: Remote>(
         .filter(|e| !opts.retry_now && e.retry_at > now)
         .map(|e| &e.path)
         .collect();
-    let held: BTreeSet<usize> = report
+    let mut held: BTreeSet<usize> = report
         .plan
         .ops
         .iter()
@@ -236,6 +292,21 @@ pub async fn sync_once<R: Remote>(
         .map(|(i, _)| i)
         .collect();
     report.waiting = held.len();
+    // Files written to just now may still be being written: wait.
+    if !opts.min_age.is_zero() {
+        let now_ns = unix_now_ns();
+        let young = now_ns - i64::try_from(opts.min_age.as_nanos()).unwrap_or(i64::MAX);
+        let future = now_ns + 5_000_000_000;
+        for (i, o) in report.plan.ops.iter().enumerate() {
+            if let Op::Upload { local, .. } = &o.op
+                && local.mtime_ns > young
+                && local.mtime_ns < future
+                && held.insert(i)
+            {
+                report.unstable.push(op_path(&o.op).clone());
+            }
+        }
+    }
 
     let mut executor = Executor::new(remote, journal, &folder.root, opts.exec.clone())
         .with_local_names(local_names);
@@ -249,11 +320,126 @@ pub async fn sync_once<R: Remote>(
     Ok(report)
 }
 
+/// What the local scan found.
+struct LocalScan {
+    /// The folders scanned (the root for a full scan).
+    dirs: Vec<SyncPath>,
+    /// Everything below them, sorted by path.
+    entries: Vec<LocalEntry>,
+    problems: Vec<Problem>,
+    case_sensitive: bool,
+}
+
+/// Scan `dirs` (topmost folders, none inside another). If a folder can't be
+/// scanned (it went away since), scan everything instead.
+async fn scan_local(
+    folder: &Folder<'_>,
+    dirs: Vec<SyncPath>,
+    case_sensitive: Option<bool>,
+) -> Result<LocalScan, SyncError> {
+    let root = folder.root.clone();
+    let rules = folder.ignore.clone();
+    let job = tokio::task::spawn_blocking(move || -> Result<LocalScan, SyncError> {
+        let opts = ScanOptions::default();
+        let mut scan = LocalScan {
+            dirs: Vec::new(),
+            entries: Vec::new(),
+            problems: Vec::new(),
+            case_sensitive: false,
+        };
+        for dir in &dirs {
+            match local::scan(&root, dir, &rules, &opts) {
+                Ok(snap) => {
+                    scan.entries.extend(snap.entries);
+                    scan.problems.extend(snap.problems);
+                }
+                Err(e) if dir.is_root() => return Err(e.into()),
+                Err(e) => {
+                    tracing::debug!(dir = %dir, "scanning everything instead: {e}");
+                    let snap = local::scan(&root, &SyncPath::root(), &rules, &opts)?;
+                    scan.entries = snap.entries;
+                    scan.problems = snap.problems;
+                    scan.dirs = vec![SyncPath::root()];
+                    break;
+                }
+            }
+            scan.dirs.push(dir.clone());
+        }
+        scan.entries.sort_by(|a, b| a.path.cmp(&b.path));
+        scan.case_sensitive = match case_sensitive {
+            Some(c) => c,
+            None => platform::is_case_sensitive(&root)
+                .map_err(|e| SyncError::Local(format!("probing {}: {e}", root.display())))?,
+        };
+        Ok(scan)
+    });
+    job.await
+        .map_err(|e| SyncError::Local(format!("scanner failed: {e}")))?
+}
+
+/// Folders whose contents changed on the server since the last sync: the
+/// parents of new, changed, moved and deleted items. (A folder whose ETag
+/// changed only because something inside it did isn't one.)
+fn remote_changed_dirs(base: &[Item], snap: &RemoteSnapshot) -> BTreeSet<SyncPath> {
+    let known: HashMap<&SyncPath, (&Item, &journal::RemoteState)> = base
+        .iter()
+        .filter_map(|i| Some((&i.path, (i, i.remote.as_ref()?))))
+        .collect();
+    let parent = |p: &SyncPath| p.parent().unwrap_or_else(SyncPath::root);
+    let mut out = BTreeSet::new();
+    let mut seen: HashSet<&SyncPath> = HashSet::new();
+    for r in &snap.items {
+        seen.insert(&r.path);
+        let same = known.get(&r.path).is_some_and(|(item, k)| {
+            item.kind == r.kind
+                && k.file_id == r.file_id
+                && (r.kind == Kind::Dir || k.etag == r.etag)
+        });
+        if !same {
+            out.insert(parent(&r.path));
+        }
+    }
+    for path in known.keys() {
+        let gone = !path.is_root()
+            && !seen.contains(path)
+            && !snap
+                .unknown
+                .iter()
+                .any(|u| u == *path || u.is_ancestor_of(path));
+        if gone {
+            out.insert(parent(path));
+        }
+    }
+    out
+}
+
+/// The folders to scan for `dirs`: each one, or its nearest ancestor that
+/// was synced as a folder and still is one, keeping only the topmost.
+fn scan_roots(root: &Path, base: &[Item], dirs: BTreeSet<SyncPath>) -> Vec<SyncPath> {
+    let synced: HashSet<&SyncPath> = base
+        .iter()
+        .filter(|i| i.kind == Kind::Dir && i.local.is_some())
+        .map(|i| &i.path)
+        .collect();
+    let mut found = BTreeSet::new();
+    for mut d in dirs {
+        while !d.is_root() && !(synced.contains(&d) && d.to_local(root).is_dir()) {
+            d = d.parent().unwrap_or_else(SyncPath::root);
+        }
+        found.insert(d);
+    }
+    found
+        .iter()
+        .filter(|d| !found.iter().any(|o| o.is_ancestor_of(d)))
+        .cloned()
+        .collect()
+}
+
 /// Hash the candidates and fill in their checksums. Files that changed while
 /// hashed stay without one (they count as changed).
 async fn hash_files(
     root: &Path,
-    snap: &local::Snapshot,
+    entries: &[LocalEntry],
     candidates: &[SyncPath],
     items: &mut [LocalItem],
 ) -> usize {
@@ -262,7 +448,10 @@ async fn hash_files(
     }
     let Ok(hasher) = Hasher::new(4) else { return 0 };
     let jobs = candidates.iter().filter_map(|p| {
-        let entry = snap.get(p)?;
+        let entry = entries
+            .binary_search_by(|e| e.path.cmp(p))
+            .ok()
+            .map(|i| &entries[i])?;
         let fut = hasher.hash(entry.local_path(root));
         Some(async move { (p.clone(), entry.size, entry.mtime_ns, fut.await) })
     });
@@ -352,9 +541,16 @@ pub fn op_path(op: &Op) -> &SyncPath {
 }
 
 /// Seconds to wait before retrying a path that failed `attempts` runs in a
-/// row: 1 minute, doubling, at most 6 hours.
-pub fn backoff(attempts: u32) -> i64 {
-    (60i64 << attempts.saturating_sub(1).min(9)).min(6 * 3600)
+/// row. Transient errors (a lock, a 5xx, the network) usually clear soon:
+/// 10 seconds, doubling. Item errors (quota, permissions) need someone to
+/// act: 1 minute, doubling. At most 6 hours either way.
+pub fn backoff(class: FailClass, attempts: u32) -> i64 {
+    let first = if class == FailClass::Transient {
+        10
+    } else {
+        60
+    };
+    (first << attempts.saturating_sub(1).min(12)).min(6 * 3600)
 }
 
 /// Update the `errors` table: failed paths get (another) backoff, paths that
@@ -381,7 +577,7 @@ fn record_errors(
                     message: e.message.clone(),
                     attempts,
                     last_at: now,
-                    retry_at: now + backoff(attempts),
+                    retry_at: now + backoff(e.class, attempts),
                 }));
             }
             OpStatus::Done | OpStatus::Failed(_) => {}
@@ -402,6 +598,12 @@ fn record_errors(
     Ok(())
 }
 
+fn unix_now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -414,9 +616,12 @@ mod tests {
 
     #[test]
     fn backoff_doubles_up_to_six_hours() {
-        assert_eq!(backoff(1), 60);
-        assert_eq!(backoff(2), 120);
-        assert_eq!(backoff(5), 960);
-        assert_eq!(backoff(50), 6 * 3600);
+        assert_eq!(backoff(FailClass::Item, 1), 60);
+        assert_eq!(backoff(FailClass::Item, 2), 120);
+        assert_eq!(backoff(FailClass::Item, 5), 960);
+        assert_eq!(backoff(FailClass::Item, 50), 6 * 3600);
+        assert_eq!(backoff(FailClass::Transient, 1), 10);
+        assert_eq!(backoff(FailClass::Transient, 3), 40);
+        assert_eq!(backoff(FailClass::Transient, 50), 6 * 3600);
     }
 }

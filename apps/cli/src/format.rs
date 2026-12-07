@@ -28,6 +28,28 @@ pub(crate) fn time(ts: i64) -> String {
     )
 }
 
+/// Unix seconds → `HH:MM:SS` (UTC), for log lines.
+pub(crate) fn clock(ts: i64) -> String {
+    let secs = ts.rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// `90 s` → `1 min 30 s`.
+pub(crate) fn duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 if s.is_multiple_of(60) => format!("{} min", s / 60),
+        60..3600 => format!("{} min {} s", s / 60, s % 60),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
 /// Days since 1970-01-01 → (year, month, day), proleptic Gregorian.
 /// Howard Hinnant's algorithm.
 fn civil_from_days(z: i64) -> (i64, i64, i64) {

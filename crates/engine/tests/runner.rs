@@ -1,0 +1,434 @@
+//! Continuous sync: `FolderRunner` with the real file system watcher, a temp
+//! dir and `testkit`'s in-memory server, with timings shortened to fractions
+//! of a second.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use engine::exec::{ExecOptions, Trash};
+use engine::ignore::IgnoreRules;
+use engine::runner::{FolderRunner, RunnerEvent, RunnerOptions};
+use engine::sync::{Folder, Report, SyncOptions};
+use engine::watch::{LocalWatcher, Trigger};
+use journal::Journal;
+use nc_api::RetryPolicy;
+use testkit::{MemRemote, p};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+struct Site {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    journal: Journal,
+    remote: MemRemote,
+    rules: IgnoreRules,
+    opts: RunnerOptions,
+}
+
+/// What the runner reported.
+#[derive(Default)]
+struct Log {
+    started: Vec<bool>,
+    finished: Vec<Report>,
+    failed: Vec<String>,
+}
+
+impl Site {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        // The watcher reports canonical paths (`/private/var/…` on macOS).
+        let root = tmp.path().canonicalize().unwrap().join("local");
+        std::fs::create_dir(&root).unwrap();
+        let journal = Journal::open(&tmp.path().join("journal.db")).unwrap();
+        let exec = ExecOptions {
+            retry: RetryPolicy {
+                max_attempts: 3,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(2),
+            },
+            trash: Trash::Folder(tmp.path().join("trash")),
+            ..ExecOptions::default()
+        };
+        let opts = RunnerOptions {
+            sync: SyncOptions {
+                exec,
+                confirmed: true,
+                ..SyncOptions::default()
+            },
+            debounce: Duration::from_millis(150),
+            max_delay: Duration::from_millis(1000),
+            min_age: Duration::from_millis(300),
+            poll_every: Duration::from_millis(200),
+            full_every: Duration::from_secs(3600),
+            system_every: Duration::from_secs(3600),
+            retry: Duration::from_millis(200),
+            max_retry: Duration::from_secs(1),
+        };
+        Self {
+            _tmp: tmp,
+            root,
+            journal,
+            remote: MemRemote::default(),
+            rules: IgnoreRules::new("").unwrap(),
+            opts,
+        }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let p = self.root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+
+    fn read(&self, rel: &str) -> Option<String> {
+        std::fs::read_to_string(self.root.join(rel)).ok()
+    }
+
+    fn server_write(&self, rel: &str, content: &str) {
+        let path = p(rel);
+        self.remote.with(|s| {
+            let mut missing = vec![];
+            let mut cur = path.parent();
+            while let Some(d) = cur.filter(|d| !d.is_root()) {
+                if s.get(&d).is_none() {
+                    missing.push(d.clone());
+                }
+                cur = d.parent();
+            }
+            for d in missing.iter().rev() {
+                s.mkdir(d).unwrap();
+            }
+            s.write(&path, content).unwrap();
+        });
+    }
+
+    fn server_read(&self, rel: &str) -> Option<String> {
+        self.remote.server().get(&p(rel)).map(|n| n.content.clone())
+    }
+
+    fn local_tree(&self) -> BTreeMap<String, Option<String>> {
+        fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, Option<String>>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let name = e.file_name().into_string().unwrap();
+                if name.starts_with(".~bsync-") {
+                    continue;
+                }
+                let r = if rel.is_empty() {
+                    name
+                } else {
+                    format!("{rel}/{name}")
+                };
+                if e.file_type().unwrap().is_dir() {
+                    out.insert(r.clone(), None);
+                    walk(&e.path(), &r, out);
+                } else {
+                    out.insert(r, Some(std::fs::read_to_string(e.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&self.root, "", &mut out);
+        out
+    }
+
+    fn remote_tree(&self) -> BTreeMap<String, Option<String>> {
+        self.remote
+            .server()
+            .nodes()
+            .map(|n| {
+                let c = (n.kind == engine::reconcile::Kind::File).then(|| n.content.clone());
+                (n.path.as_str().to_owned(), c)
+            })
+            .collect()
+    }
+
+    /// Run the runner (with a watcher on the folder) while `body` runs.
+    /// `body` gets a sender for extra triggers and the log.
+    async fn with_runner<F, Fut>(&self, body: F) -> Log
+    where
+        F: FnOnce(mpsc::UnboundedSender<Trigger>, Arc<Mutex<Log>>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _watcher = LocalWatcher::start(&self.root, self.rules.clone(), tx.clone()).unwrap();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let log = Arc::new(Mutex::new(Log::default()));
+        let collector = {
+            let log = log.clone();
+            tokio::spawn(async move {
+                while let Some(e) = ev_rx.recv().await {
+                    let mut l = log.lock().unwrap();
+                    match e {
+                        RunnerEvent::Started { full, .. } => l.started.push(full),
+                        RunnerEvent::Finished(r) => l.finished.push(*r),
+                        RunnerEvent::Failed { error, .. } => l.failed.push(error),
+                        RunnerEvent::Guard(g) => l.failed.push(format!("guard: {g:?}")),
+                    }
+                }
+            })
+        };
+        let folder = Folder {
+            root: self.root.clone(),
+            journal: &self.journal,
+            ignore: &self.rules,
+            excluded: vec![],
+        };
+        let runner = FolderRunner::new(folder, &self.remote, self.opts.clone());
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let body_log = log.clone();
+        tokio::join!(runner.run(rx, Some(ev_tx), &cancel), async move {
+            body(tx, body_log).await;
+            stop.cancel();
+        });
+        collector.await.unwrap();
+        Arc::try_unwrap(log)
+            .ok()
+            .expect("log still shared")
+            .into_inner()
+            .unwrap()
+    }
+}
+
+/// Wait until `f` holds, up to 10 s.
+async fn until(what: &str, f: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !f() {
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until no run has started for `quiet`.
+async fn settled(log: &Arc<Mutex<Log>>, quiet: Duration) {
+    let mut seen = usize::MAX;
+    let mut since = Instant::now();
+    let began = Instant::now();
+    loop {
+        let (n, running) = {
+            let l = log.lock().unwrap();
+            (
+                l.started.len(),
+                l.started.len() > l.finished.len() + l.failed.len(),
+            )
+        };
+        if n != seen || running {
+            seen = n;
+            since = Instant::now();
+        } else if since.elapsed() >= quiet {
+            return;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(15),
+            "runs never stopped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starts_with_a_full_sync_then_follows_both_sides() {
+    let site = Site::new();
+    let s = &site;
+    s.write("here/a.txt", "a");
+    s.server_write("there/b.txt", "b");
+    let log = s
+        .with_runner(move |_tx, log| async move {
+            until("the first sync", || {
+                s.server_read("here/a.txt").is_some() && s.read("there/b.txt").is_some()
+            })
+            .await;
+            // A local edit, a new folder, a rename and a delete.
+            s.write("here/a.txt", "edited");
+            s.write("new/c.txt", "c");
+            std::fs::rename(s.root.join("there/b.txt"), s.root.join("there/b2.txt")).unwrap();
+            until("local changes on the server", || {
+                s.server_read("here/a.txt").as_deref() == Some("edited")
+                    && s.server_read("new/c.txt").is_some()
+                    && s.server_read("there/b2.txt").is_some()
+                    && s.server_read("there/b.txt").is_none()
+            })
+            .await;
+            // Server changes, found by polling.
+            s.server_write("there/d.txt", "d");
+            s.server_write("here/a.txt", "server edit");
+            until("server changes here", || {
+                s.read("there/d.txt").is_some()
+                    && s.read("here/a.txt").as_deref() == Some("server edit")
+            })
+            .await;
+            settled(&log, Duration::from_millis(600)).await;
+        })
+        .await;
+    assert!(log.failed.is_empty(), "{:?}", log.failed);
+    assert_eq!(log.started.first(), Some(&true), "the first run is full");
+    assert!(
+        log.started[1..].iter().all(|full| !full),
+        "later runs are targeted"
+    );
+    assert_eq!(s.local_tree(), s.remote_tree());
+}
+
+/// Idle, nothing runs: no scans, no listings beyond the poll's ETag check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_means_no_runs() {
+    let site = Site::new();
+    let s = &site;
+    s.write("a/1", "1");
+    s.server_write("b/2", "2");
+    let log = s
+        .with_runner(move |_tx, log| async move {
+            settled(&log, Duration::from_millis(800)).await;
+            let before = log.lock().unwrap().started.len();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(
+                log.lock().unwrap().started.len(),
+                before,
+                "a run started while idle"
+            );
+        })
+        .await;
+    assert!(log.failed.is_empty(), "{:?}", log.failed);
+}
+
+/// Many changes at once are one run (or very few), not one per file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_changes_is_debounced() {
+    let site = Site::new();
+    let s = &site;
+    let log = s
+        .with_runner(move |_tx, log| async move {
+            settled(&log, Duration::from_millis(400)).await;
+            let before = log.lock().unwrap().started.len();
+            for i in 0..200 {
+                s.write(&format!("burst/{}/f{i}", i % 10), "x");
+            }
+            until("the burst on the server", || {
+                (0..200).all(|i| s.server_read(&format!("burst/{}/f{i}", i % 10)).is_some())
+            })
+            .await;
+            settled(&log, Duration::from_millis(600)).await;
+            let runs = log.lock().unwrap().started.len() - before;
+            assert!(runs <= 4, "{runs} runs for one burst");
+        })
+        .await;
+    assert!(log.failed.is_empty(), "{:?}", log.failed);
+}
+
+/// A file that keeps changing is uploaded once it has settled, with its
+/// final content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_being_written_is_uploaded_when_it_settles() {
+    let site = Site::new();
+    let s = &site;
+    let log = s
+        .with_runner(move |_tx, log| async move {
+            settled(&log, Duration::from_millis(400)).await;
+            for i in 0..12 {
+                s.write("growing.log", &"line\n".repeat(i + 1));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            until("the final version on the server", || {
+                s.server_read("growing.log").as_deref() == Some("line\n".repeat(12).as_str())
+            })
+            .await;
+            settled(&log, Duration::from_millis(600)).await;
+        })
+        .await;
+    assert!(log.failed.is_empty(), "{:?}", log.failed);
+    assert!(
+        log.finished.iter().any(|r| !r.unstable.is_empty()),
+        "the file was never held back while it changed"
+    );
+}
+
+/// Without polling (notify_push connected), a server change waits for a
+/// trigger, and one trigger is enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_triggers_replace_polling() {
+    let site = Site::new();
+    let s = &site;
+    let log = s
+        .with_runner(move |tx, log| async move {
+            tx.send(Trigger::PushConnected).unwrap();
+            settled(&log, Duration::from_millis(400)).await;
+            s.server_write("pushed.txt", "p");
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert!(
+                s.read("pushed.txt").is_none(),
+                "polled although push is connected"
+            );
+            tx.send(Trigger::Remote).unwrap();
+            until("the pushed change here", || s.read("pushed.txt").is_some()).await;
+        })
+        .await;
+    assert!(log.failed.is_empty(), "{:?}", log.failed);
+}
+
+/// Random edits on both sides while the runner runs, for
+/// `BETTERSYNC_SOAK_SECS` seconds (default 20); then everything must
+/// converge with no errors. Each side edits its own part of the tree, so
+/// there are no real conflicts to leave behind.
+///
+/// ```text
+/// BETTERSYNC_SOAK_SECS=600 cargo test -p engine --test runner -- --ignored soak
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "takes BETTERSYNC_SOAK_SECS seconds"]
+async fn soak_with_random_edits_on_both_sides() {
+    let secs: u64 = std::env::var("BETTERSYNC_SOAK_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
+    let site = Site::new();
+    let s = &site;
+    let log = s
+        .with_runner(move |_tx, log| async move {
+            let end = Instant::now() + Duration::from_secs(secs);
+            let mut edits = 0u32;
+            while Instant::now() < end {
+                let n = fastrand::u32(0..20);
+                match fastrand::u8(0..8) {
+                    0..=2 => s.write(&format!("l/d{}/f{n}", n % 4), &format!("local {edits}")),
+                    3 => {
+                        let from = s.root.join(format!("l/d{}/f{n}", n % 4));
+                        let to = s.root.join(format!("l/d{}/f{n}", (n + 1) % 4));
+                        if from.exists() && !to.exists() {
+                            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                            let _ = std::fs::rename(from, to);
+                        }
+                    }
+                    4 => {
+                        let _ = std::fs::remove_file(s.root.join(format!("l/d{}/f{n}", n % 4)));
+                    }
+                    5 | 6 => {
+                        s.server_write(&format!("s/d{}/f{n}", n % 4), &format!("server {edits}"))
+                    }
+                    _ => {
+                        let path = p(&format!("s/d{}/f{n}", n % 4));
+                        s.remote.with(|srv| {
+                            if srv.get(&path).is_some() {
+                                srv.remove(&path).unwrap();
+                            }
+                        });
+                    }
+                }
+                edits += 1;
+                tokio::time::sleep(Duration::from_millis(fastrand::u64(5..150))).await;
+            }
+            settled(&log, Duration::from_millis(1500)).await;
+            let l = log.lock().unwrap();
+            let conflicts: usize = l.finished.iter().map(|r| r.plan.conflicts.len()).sum();
+            assert_eq!(conflicts, 0);
+            tracing::info!("{edits} edits, {} runs", l.started.len());
+        })
+        .await;
+    assert!(log.failed.is_empty(), "{:?}", log.failed);
+    assert_eq!(s.local_tree(), s.remote_tree());
+}

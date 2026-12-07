@@ -485,3 +485,164 @@ async fn killed_at_random_moments_a_first_sync_still_completes() {
     assert_eq!(check.tree(), c.tree());
     account.cleanup().await;
 }
+
+/// Continuous sync against the server: the runner with the real file
+/// watcher and notify_push, random edits here and from another client for
+/// `BETTERSYNC_SOAK_SECS` seconds (default 60). Then it must converge with no
+/// errors, and a fresh copy must match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "takes BETTERSYNC_SOAK_SECS seconds"]
+async fn soak_with_the_runner() {
+    use engine::runner::{FolderRunner, RunnerEvent, RunnerOptions};
+    use engine::watch::{LocalWatcher, PushWatcher};
+
+    let server = server_or_skip!();
+    let secs: u64 = std::env::var("BETTERSYNC_SOAK_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let account = Account::new(&server).await;
+    let base = account.dir.clone();
+    let c = Copy::new(&account, &base);
+    let other = Other {
+        client: &account.client,
+        base: base.clone(),
+    };
+    let caps = account.client.capabilities().await.unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let _watcher = LocalWatcher::start(&c.root, c.rules.clone(), tx.clone()).unwrap();
+    let _push = caps.notify_push.map(|np| {
+        PushWatcher::start(
+            np.websocket,
+            account.client.credentials().clone(),
+            tx.clone(),
+        )
+    });
+    let opts = RunnerOptions {
+        sync: c.opts(),
+        debounce: Duration::from_millis(500),
+        min_age: Duration::from_secs(1),
+        poll_every: Duration::from_secs(5),
+        ..RunnerOptions::default()
+    };
+    let folder = Folder {
+        root: c.root.clone(),
+        journal: &c.journal,
+        ignore: &c.rules,
+        excluded: vec![],
+    };
+    let runner = FolderRunner::new(folder, &c.remote, opts);
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let failed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let conflicts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let collect = {
+        let (runs, failed, conflicts) = (runs.clone(), failed.clone(), conflicts.clone());
+        tokio::spawn(async move {
+            use std::sync::atomic::Ordering::Relaxed;
+            while let Some(e) = ev_rx.recv().await {
+                match e {
+                    RunnerEvent::Started { .. } => {
+                        runs.fetch_add(1, Relaxed);
+                    }
+                    RunnerEvent::Finished(r) => {
+                        conflicts.fetch_add(r.plan.conflicts.len(), Relaxed);
+                        if let Some(o) = &r.outcome {
+                            // Transient failures are retried; what counts
+                            // is that none is left at the end (below).
+                            for (_, e) in o.failures() {
+                                if !matches!(
+                                    e.class,
+                                    engine::exec::FailClass::Changed
+                                        | engine::exec::FailClass::Transient
+                                ) {
+                                    failed.lock().unwrap().push(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    RunnerEvent::Failed { error, .. } => failed.lock().unwrap().push(error),
+                    RunnerEvent::Guard(g) => failed.lock().unwrap().push(format!("{g:?}")),
+                }
+            }
+        })
+    };
+    let edits = async {
+        let end = std::time::Instant::now() + Duration::from_secs(secs);
+        let mut n_edits = 0u32;
+        while std::time::Instant::now() < end {
+            let n = fastrand::u32(0..15);
+            match fastrand::u8(0..8) {
+                0..=2 => c.write(
+                    &format!("l/d{}/f{n}", n % 3),
+                    format!("local {n_edits}").as_bytes(),
+                ),
+                3 => {
+                    let from = c.root.join(format!("l/d{}/f{n}", n % 3));
+                    let to = c.root.join(format!("l/d{}/f{n}", (n + 1) % 3));
+                    if from.exists() && !to.exists() {
+                        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                        let _ = std::fs::rename(from, to);
+                    }
+                }
+                4 => {
+                    let _ = std::fs::remove_file(c.root.join(format!("l/d{}/f{n}", n % 3)));
+                }
+                5 | 6 => {
+                    other
+                        .put(
+                            &format!("s/d{}/f{n}", n % 3),
+                            format!("server {n_edits}").as_bytes(),
+                        )
+                        .await
+                }
+                _ => {
+                    let _ = account
+                        .client
+                        .delete(&other.full(&format!("s/d{}/f{n}", n % 3)), None)
+                        .await;
+                }
+            }
+            n_edits += 1;
+            tokio::time::sleep(Duration::from_millis(fastrand::u64(50..400))).await;
+        }
+        // Quiet: no run for 5 s and no path waiting to retry (a file the
+        // other client was writing is locked for a moment, 423). At most
+        // 3 minutes.
+        let mut last = usize::MAX;
+        let mut since = std::time::Instant::now();
+        let quiet_from = std::time::Instant::now();
+        loop {
+            let now = runs.load(std::sync::atomic::Ordering::Relaxed);
+            let waiting = !c.journal.errors().unwrap().is_empty();
+            if now != last || waiting {
+                last = now;
+                since = std::time::Instant::now();
+            } else if since.elapsed() > Duration::from_secs(5) {
+                break;
+            }
+            if quiet_from.elapsed() > Duration::from_secs(180) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        stop.cancel();
+        n_edits
+    };
+    let ((), n_edits) = tokio::join!(runner.run(rx, Some(ev_tx), &cancel), edits);
+    collect.await.unwrap();
+    let failed = failed.lock().unwrap().clone();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(c.journal.errors().unwrap(), vec![]);
+    assert_eq!(conflicts.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let check = Copy::new(&account, &base);
+    check.sync().await;
+    assert_eq!(check.tree(), c.tree());
+    tracing::info!(
+        "{n_edits} edits, {} runs",
+        runs.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    account.cleanup().await;
+}

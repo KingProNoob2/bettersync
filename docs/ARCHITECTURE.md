@@ -31,7 +31,7 @@ testkit ──► engine, nc-api, sync-path (in-memory fakes; dev-dependency onl
 | `testkit` | In-memory file system, server and journal, a model executor for reconciler tests, and `Remote` fakes with fault injection for executor tests | Be a normal dependency (dev-dependency only) |
 | `apps/*` | Wiring, argument parsing, presentation | Contain sync logic |
 
-### Engine internals (watchers and scheduler are planned)
+### Engine internals
 
 ```
 LocalWatcher ─┐
@@ -93,11 +93,37 @@ One SQLite database per sync folder, in the data directory (`journal` crate).
 - **Lost answers:** when an upload fails, the server copy is checked; if it already has the right checksum, the upload counts as done. A delete that finds nothing (404) counts as done. Nextcloud keeps no checksum for bulk uploads, or for uploads from the browser. So the next run downloads and hashes the server copy of a file that is new on both sides, has the same size and has no server checksum, and records it instead of reporting a conflict.
 - **Deletes:** local deletes go to the system trash. A server folder is deleted only if its ETag still matches the plan's. Nextcloud rejects `If-Match` on folders, so the executor checks the ETag itself. When the ETag isn't known (the plan changed something inside the folder), it lists the folder tree and compares it with the journal.
 - **Moves** never replace an existing target: `platform::rename_noreplace` locally, and `Overwrite: F` on the server.
-- **Errors** are classified as `Changed` (a guard failed, so the next run will see why; not an error), `Transient` (retried inside the op with backoff), `Item` (only this path fails), `Auth` or `Fatal` (both stop the run).
+- **Errors** are classified as `Changed` (a guard failed, so the next run will see why; not an error), `Transient` (retried inside the op with backoff), `Item` (only this path fails), `Auth` or `Fatal` (both stop the run). A path that keeps failing waits before its next attempt: 10 s for transient errors (a lock, a 5xx, the network) and 1 minute for item errors, doubling up to 6 hours (`errors` table).
 
 ## One sync run
 
-`engine::sync::sync_once` is one run of a folder: `recover`, scan and discover at the same time, hash the candidate files, reconcile, and compare checksum-less files created on both sides. It then stops if a guard tripped (unless the user confirmed) or if it's a dry run. Otherwise it executes and records errors. A path that failed with a `Transient` or `Item` error waits before the next attempt: 1 minute, doubling each time, up to 6 hours (`errors` table). `bsync sync LOCAL REMOTE` runs it with a progress line. Ctrl-C cancels cleanly, and when a guard trips the CLI asks before running again.
+`engine::sync::sync_once` is one run of a folder:
+1. `recover`.
+2. Scan and discover.
+3. Hash the candidate files.
+4. Reconcile.
+5. Compare checksum-less files created on both sides.
+6. Stop if a guard tripped (unless the user confirmed) or if it's a dry run.
+7. Execute, and record errors.
+
+- **Full or targeted.** A run always reconciles the whole folder. A *full* run scans all of it. A *targeted* run (`LocalScope::Dirs`) scans only the folders the watcher reported, plus the folders whose contents changed on the server (the parents of new, changed, moved and deleted server items). Everything else comes from the journal as it was last synced. Keeping the whole folder in scope means moves between folders and the safety guards still work. The executor's guards check the real files before changing anything, so a local change nobody reported is never overwritten: it waits for the next full run.
+- **Settling:** a file modified less than `min_age` ago (2 s in continuous sync) isn't uploaded yet, since it may still be being written. The report lists it, and the runner comes back for it.
+- `bsync sync LOCAL REMOTE` runs one full run with a progress line. Ctrl-C cancels cleanly, and when a guard trips the CLI asks before running again. On a first sync, a missing local or server folder is created.
+
+## Continuous sync
+
+`engine::runner::FolderRunner` keeps one folder in sync. It runs until cancelled and turns `Trigger`s into runs.
+
+- **Triggers:**
+  - `engine::watch::LocalWatcher` (the `notify` crate: FSEvents, inotify, ReadDirectoryChangesW) sends the parent folder of every changed path. Paths the ignore rules skip send nothing, and BetterSync's own temporary files are among them. A watcher that lost events asks for a full scan.
+  - `engine::watch::PushWatcher` turns notify_push events into "the server changed".
+- **Debounce:** a run starts once triggers have been quiet for 1 s, or 10 s after the first one at the latest. One run at a time; triggers that arrive during a run wait for the next one.
+- **Full runs** happen at startup, when the watcher lost events, after a wake or a network change, and every 6 hours.
+- **Without notify_push**, or while it's disconnected, the runner checks the server folder's ETag every 30 s.
+- **Follow-ups:** files that were too new to upload, ops that found something changed, and paths waiting for an error backoff each get another run when they're due. A run that couldn't start (the server unreachable) is retried after 15 s, doubling up to 10 minutes.
+- **Wake and network changes** (`platform::SystemWatch`) are noticed once a minute by comparing snapshots. The wall clock moving much further than the monotonic clock means the computer slept. A change in the set of IP addresses means the network changed. Native notifications (NSWorkspace and NWPathMonitor, Windows power and network events, logind and NetworkManager) can replace this later.
+- **Idle,** the runner wakes only for that once-a-minute check and, without notify_push, the 30 s poll. Measured on `bsync daemon`: 0.01 s of CPU in 50 s.
+- `bsync daemon LOCAL REMOTE` runs one folder in the foreground and prints a line for every run that changed something. The `EngineHandle` that manages all configured folders arrives with the desktop app (Phase 8).
 
 ## nc-api (protocol client)
 

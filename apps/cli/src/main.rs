@@ -3,6 +3,7 @@
 //! Every engine feature lands here first, before the desktop UI uses it.
 
 mod commands;
+mod daemon;
 mod format;
 mod scan;
 mod sync;
@@ -137,6 +138,25 @@ enum Command {
         /// Retry items that failed recently instead of waiting.
         #[arg(long)]
         retry_now: bool,
+    },
+    /// Keep a local folder in sync with a server folder until Ctrl-C.
+    ///
+    /// Watches the local folder and listens for server changes (notify_push,
+    /// or a check every 30 s without it). Starts with a full sync, then syncs
+    /// what changed, a second or so after it changed. Prints a line for each
+    /// run that changed something; -v shows more.
+    Daemon {
+        /// The local folder (created if it doesn't exist yet).
+        local: PathBuf,
+        /// The server folder (`/` for all files).
+        remote: String,
+        /// Extra ignore patterns, one per line (sync-exclude.lst format).
+        #[arg(long, value_name = "FILE")]
+        exclude: Option<PathBuf>,
+        /// Don't stop when a safety check trips (many deletions, an emptied
+        /// folder).
+        #[arg(long)]
+        yes: bool,
     },
     /// Scan a local folder like the sync engine does: count files, show
     /// what the ignore rules skip and what can't be synced, and time it.

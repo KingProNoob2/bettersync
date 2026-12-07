@@ -8,9 +8,10 @@ use std::time::Duration;
 use engine::exec::{ExecOptions, Executor, FailClass, OpStatus, Trash};
 use engine::ignore::IgnoreRules;
 use engine::reconcile::{ConflictKind, Op};
-use engine::sync::{Folder, Report, SyncError, SyncOptions, sync_once};
+use engine::sync::{Folder, LocalScope, Report, SyncError, SyncOptions, sync_once};
 use journal::Journal;
 use nc_api::RetryPolicy;
+use sync_path::SyncPath;
 use testkit::{Fault, Faulty, MemRemote, p};
 use tokio_util::sync::CancellationToken;
 
@@ -623,4 +624,123 @@ async fn interrupted_at_any_call_the_next_runs_finish_the_job() {
         }
     }
     assert!(cases > 40, "only {cases} cases");
+}
+
+fn dirs(list: &[&str]) -> LocalScope {
+    LocalScope::Dirs(
+        list.iter()
+            .map(|d| if d.is_empty() { SyncPath::root() } else { p(d) })
+            .collect(),
+    )
+}
+
+impl Site {
+    async fn targeted(&self, scope: LocalScope) -> Report {
+        let opts = SyncOptions {
+            local_scope: scope,
+            ..self.opts()
+        };
+        self.run(&opts).await.expect("no crash").unwrap()
+    }
+}
+
+/// A targeted run scans the folders it's told about; a change elsewhere
+/// that nobody reported waits for the next full run.
+#[tokio::test]
+async fn a_targeted_run_scans_the_dirty_folders_only() {
+    let s = Site::new();
+    s.write("a/1", "1");
+    s.write("b/2", "2");
+    s.write("c/3", "3");
+    s.settle().await;
+    s.write("a/new", "new");
+    s.write("b/2", "unreported");
+    let r = s.targeted(dirs(&["a"])).await;
+    assert_eq!(r.scanned_dirs, 1);
+    assert_eq!(r.scanned, 2);
+    assert_eq!(s.server_read("a/new").as_deref(), Some("new"));
+    assert_eq!(s.server_read("b/2").as_deref(), Some("2"));
+    s.settle().await;
+    assert_eq!(s.server_read("b/2").as_deref(), Some("unreported"));
+    s.assert_in_sync();
+}
+
+/// Folders whose contents changed on the server are scanned too, so an
+/// unreported local edit of the same file is seen (a conflict), never
+/// overwritten.
+#[tokio::test]
+async fn a_targeted_run_scans_where_the_server_changed() {
+    let s = Site::new();
+    s.write("b/2", "2");
+    s.write("c/3", "3");
+    s.settle().await;
+    s.write("b/2", "local edit");
+    s.server_write("b/2", "server edit");
+    s.server_write("d/new", "new on the server");
+    let r = s.targeted(dirs(&[])).await;
+    assert_eq!(
+        r.plan
+            .conflicts
+            .iter()
+            .map(|c| (c.path.as_str(), c.kind.clone()))
+            .collect::<Vec<_>>(),
+        vec![("b/2", ConflictKind::BothModified)]
+    );
+    assert_eq!(s.read("b/2").as_deref(), Some("local edit"));
+    assert_eq!(s.server_read("b/2").as_deref(), Some("server edit"));
+    assert_eq!(s.read("d/new").as_deref(), Some("new on the server"));
+    assert_eq!(s.read("c/3").as_deref(), Some("3"));
+}
+
+/// A file moved from one folder to another, both reported, is a move.
+#[tokio::test]
+async fn a_move_between_dirty_folders_is_a_move() {
+    let s = Site::new();
+    s.write("a/f", "f");
+    s.write("b/g", "g");
+    s.settle().await;
+    let id = s.remote.server().get(&p("a/f")).unwrap().file_id.clone();
+    std::fs::rename(s.path("a/f"), s.path("b/f")).unwrap();
+    let r = s.targeted(dirs(&["a", "b"])).await;
+    assert!(
+        r.plan
+            .ops
+            .iter()
+            .any(|o| matches!(o.op, Op::MoveRemote { .. })),
+        "{:#?}",
+        r.plan.ops
+    );
+    assert_eq!(s.remote.server().get(&p("b/f")).unwrap().file_id, id);
+    assert!(s.server_read("a/f").is_none());
+}
+
+/// A dirty folder that no longer exists is scanned from its parent, so its
+/// deletion is seen.
+#[tokio::test]
+async fn a_deleted_dirty_folder_is_scanned_from_its_parent() {
+    let s = Site::new();
+    s.write("a/x/1", "1");
+    s.write("b/2", "2");
+    s.settle().await;
+    std::fs::remove_dir_all(s.path("a/x")).unwrap();
+    let r = s.targeted(dirs(&["a/x"])).await;
+    assert!(r.clean(), "{r:#?}");
+    assert!(s.server_read("a/x/1").is_none());
+    assert_eq!(s.server_read("b/2").as_deref(), Some("2"));
+}
+
+/// Files modified less than `min_age` ago aren't uploaded yet.
+#[tokio::test]
+async fn files_modified_just_now_wait() {
+    let s = Site::new();
+    s.write("f", "f");
+    let opts = SyncOptions {
+        min_age: Duration::from_secs(60),
+        ..s.opts()
+    };
+    let r = s.run(&opts).await.unwrap().unwrap();
+    assert_eq!(r.unstable, vec![p("f")]);
+    assert!(s.server_read("f").is_none());
+    s.sync().await;
+    assert_eq!(s.server_read("f").as_deref(), Some("f"));
 }
