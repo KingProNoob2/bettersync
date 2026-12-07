@@ -9,10 +9,14 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes.workspace = true
 engine.workspace = true
 hex.workspace = true
+nc-api.workspace = true
 sha1.workspace = true
 sync-path.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 
 [lints]
 workspace = true

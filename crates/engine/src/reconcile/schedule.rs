@@ -735,9 +735,13 @@ impl Scheduler<'_, '_> {
                 return false;
             }
             Content::Mkdir(Side::Local) => {
+                let Some(r) = node.remote else { return false };
                 self.local.insert(n, target.clone());
+                let mut remote = r.clone();
+                remote.path = target.clone();
                 Op::MkdirLocal {
                     path: target.clone(),
+                    remote,
                 }
             }
             Content::Mkdir(Side::Remote) => {

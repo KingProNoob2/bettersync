@@ -259,6 +259,62 @@ fn meta_and_uploads() {
 }
 
 #[test]
+fn pending_downloads_and_errors() {
+    let (_t, j) = open();
+    let pending = PendingDownload {
+        item: file("dir/f", 77),
+        temp: p("dir/.~bsync-1.part"),
+    };
+    j.write_blocking(vec![Op::PutPendingDownload(pending.clone())])
+        .unwrap();
+    assert_eq!(j.pending_downloads().unwrap(), [pending]);
+    j.write_blocking(vec![Op::RemovePendingDownload(p("dir/f"))])
+        .unwrap();
+    assert!(j.pending_downloads().unwrap().is_empty());
+    // Both states are needed to record it later.
+    let mut partial = file("g", 1);
+    partial.remote = None;
+    assert!(
+        j.write_blocking(vec![Op::PutPendingDownload(PendingDownload {
+            item: partial,
+            temp: p(".~bsync-2.part"),
+        })])
+        .is_err()
+    );
+
+    let err = PathError {
+        path: p("a/b"),
+        class: "item".into(),
+        message: "HTTP 507".into(),
+        attempts: 2,
+        last_at: 10,
+        retry_at: 70,
+    };
+    j.write_blocking(vec![Op::PutError(err.clone())]).unwrap();
+    assert_eq!(j.errors().unwrap(), [err]);
+    j.write_blocking(vec![Op::RemoveError(p("a/b"))]).unwrap();
+    assert!(j.errors().unwrap().is_empty());
+}
+
+#[test]
+fn migrates_a_version_1_journal() {
+    let (tmp, j) = open();
+    j.write_blocking(vec![Op::Put(file("keep", 1))]).unwrap();
+    let path = j.path().to_owned();
+    drop(j);
+    // Turn it back into a version 1 journal.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE pending_downloads; DROP TABLE errors; PRAGMA user_version = 1;")
+        .unwrap();
+    drop(conn);
+    let j = Journal::open(&path).unwrap();
+    assert_eq!(j.schema_version().unwrap(), 2);
+    assert_eq!(paths(&j.all().unwrap()), ["keep"]);
+    assert!(j.errors().unwrap().is_empty());
+    drop(tmp);
+}
+
+#[test]
 fn async_tickets() {
     let (_t, j) = open();
     let ticket = j.write(vec![Op::Put(file("a", 1))]);

@@ -10,8 +10,8 @@ use crate::{Error, Result};
 /// Migration scripts, in order. Script `i` takes the schema from version
 /// `i` to `i + 1`. Never edit a script that has shipped; add a new one.
 ///
-/// Tables for conflicts, per-path errors and the activity log arrive with
-/// the phases that use them (4 and 7), as new migrations.
+/// Tables for conflicts and the activity log arrive with the phases that
+/// use them (7 and 8), as new migrations.
 const MIGRATIONS: &[&str] = &[
     // 1: the base, unfinished uploads, and key/value metadata.
     "CREATE TABLE items (
@@ -44,6 +44,31 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE meta (
         key   TEXT PRIMARY KEY NOT NULL,
         value TEXT NOT NULL
+    ) WITHOUT ROWID;",
+    // 2: downloads between "renamed into place" and "recorded", and errors
+    // per path (for backoff and the UI).
+    "CREATE TABLE pending_downloads (
+        path           TEXT PRIMARY KEY NOT NULL,  -- where the file goes
+        temp           TEXT NOT NULL,              -- the temporary file, relative to the root
+        device         INTEGER NOT NULL,           -- the temporary file's identity and metadata
+        inode          INTEGER NOT NULL,
+        local_mtime_ns INTEGER NOT NULL,
+        local_size     INTEGER NOT NULL,
+        file_id        TEXT NOT NULL,              -- the server version downloaded
+        etag           TEXT NOT NULL,
+        remote_mtime   INTEGER NOT NULL,
+        remote_size    INTEGER NOT NULL,
+        permissions    TEXT NOT NULL,
+        checksum       TEXT
+    ) WITHOUT ROWID;
+
+    CREATE TABLE errors (
+        path      TEXT PRIMARY KEY NOT NULL,
+        class     TEXT NOT NULL,                   -- 'transient', 'item', ...
+        message   TEXT NOT NULL,
+        attempts  INTEGER NOT NULL,                -- failed runs in a row
+        last_at   INTEGER NOT NULL,                -- Unix seconds
+        retry_at  INTEGER NOT NULL                 -- don't try before this (Unix seconds)
     ) WITHOUT ROWID;",
 ];
 

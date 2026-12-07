@@ -45,18 +45,40 @@ pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> an
             Ok(())
         }
         Command::Watch => watch(&client(ctx).await?, out).await,
+        Command::Sync {
+            local,
+            remote,
+            exclude,
+            yes,
+            dry_run,
+            retry_now,
+        } => {
+            crate::sync::run(
+                ctx,
+                crate::sync::SyncArgs {
+                    local,
+                    remote,
+                    exclude,
+                    yes,
+                    dry_run,
+                    retry_now,
+                },
+                out,
+            )
+            .await
+        }
         Command::Accounts | Command::Paths | Command::Version | Command::Scan { .. } => {
             unreachable!("handled in main")
         }
     }
 }
 
-fn load_config(ctx: &Ctx) -> anyhow::Result<Config> {
+pub(crate) fn load_config(ctx: &Ctx) -> anyhow::Result<Config> {
     Ok(Config::load(&ctx.dirs.config_file())?)
 }
 
 /// The account selected with `--account`, or the only one there is.
-fn pick_account(ctx: &Ctx, cfg: &Config) -> anyhow::Result<Account> {
+pub(crate) fn pick_account(ctx: &Ctx, cfg: &Config) -> anyhow::Result<Account> {
     match (&ctx.account, cfg.accounts.as_slice()) {
         (Some(id), _) => cfg
             .account(id)
@@ -80,7 +102,7 @@ async fn client(ctx: &Ctx) -> anyhow::Result<Client> {
     client_for(ctx, &account).await
 }
 
-async fn client_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Client> {
+pub(crate) async fn client_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Client> {
     let secrets = ctx.secrets.clone();
     let id = account.id.clone();
     let password = blocking(move || secrets.get(&id)).await??.ok_or_else(|| {

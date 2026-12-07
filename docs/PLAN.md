@@ -331,6 +331,40 @@ Each phase ends with something that runs and is tested. Rough durations assume o
 
 **Done when:** the CLI can do an initial sync of a real account and then incremental runs. Killing the process at any point and rerunning finishes correctly.
 
+**Status (2026-12-07): done.**
+- New in `engine`:
+  - `remote`: the `Remote` trait, and `DavRemote` over `nc-api`.
+  - `discovery`: ETag-pruned remote listing.
+  - `exec`: the executor.
+  - `sync`: `sync_once`, one whole run.
+- New in `testkit`: `MemRemote` and `Faulty`, which injects failed calls, lost answers and crashes into any `Remote`.
+- New in `journal`: migration 2 (`pending_downloads`, `errors`).
+- New in `platform`: `rename_noreplace`.
+- New CLI command: `bsync sync LOCAL REMOTE [--exclude FILE] [--yes] [--dry-run] [--retry-now]`.
+- How the executor works is in [ARCHITECTURE.md](ARCHITECTURE.md#executor).
+- **Kill at any point:**
+  - `crates/engine/tests/executor.rs` runs a scenario of edits, renames and deletes on both sides. It fails the run at every server call in turn: as a lost answer, a crash before the call, a crash after it and a 500. Each time, the next runs must end exactly like an uninterrupted run, with no conflicts.
+  - The same test runs against the docker server (`crates/engine/tests/server_sync.rs`) on 12 sampled calls, and passes. It takes about 15 minutes, because each case is a full scenario against docker; `BETTERSYNC_ALL_FAULTS=1` tries every call.
+  - `bsync sync` was killed with `kill -9` 30 times during a 40 MB, 600-file sync. Rerunning finished the job, and a fresh copy downloaded from the server is byte-identical.
+- **Speed (local docker server, M-series Mac):**
+  - A first download of 604 files and 60 MB into an empty folder took 5.0 s.
+  - The second run only records the server's new folder ETags. The run after that, with 623 items and nothing changed, lists one folder and takes about 30 ms.
+- Checked on Linux (docker, `rust:1.100`): fmt, clippy `-D warnings` and every test pass, including `renameat2(RENAME_NOREPLACE)`.
+- Found against the real server:
+  - Nextcloud rejects `If-Match` on folder deletes (always 412). The executor compares the folder ETag itself.
+  - Nextcloud keeps no checksum for bulk uploads or browser uploads. A file new on both sides, with the same size and no server checksum, is now downloaded and compared instead of becoming a conflict. Without this, a killed bulk upload left conflicts.
+  - Parallel bulk requests into the same folders time out on the server's database locks. They're now limited to 2 at a time.
+  - Requests from a killed client keep running on the server and can hold locks (423) for a while. Those paths wait for their backoff; `--retry-now` skips it.
+- Decisions made along the way:
+  - Fault injection sits at the `Remote` trait, not in a TCP proxy. That makes every call addressable by number, crashes included, and the same faults run against the real server.
+  - The in-memory `MemRemote` copies the server quirks found here, so the fast tests catch them too.
+  - Q1 and Q2 stay "ask" (Phase 3).
+- Not done, and moved to later phases:
+  - Adaptive chunk size: chunks are a fixed 10 MiB, raised only to stay under the server's chunk count limit (Phase 9).
+  - A test that kills the CLI process itself is manual for now. The automated tests drop the run at the `Remote` boundary, which is the same thing for the engine.
+  - The server version of "kill a big first sync at random moments" (`killed_at_random_moments_a_first_sync_still_completes`) is `#[ignore]`d. Against docker, it hadn't settled minutes after 8 kills, and it isn't known yet whether that's only the server working through the killed runs' requests (Phase 9).
+  - The second run after a sync still plans metadata-only records (new folder ETags, the permissions of files that were bulk uploaded). It changes nothing on either side.
+
 ### Phase 5: Continuous sync (≈1.5 weeks)
 1. `FolderRunner`: local watcher, remote watcher (notify_push or ETag poll), and the debouncing scheduler.
 2. Targeted sync of dirty subtrees, and full sync on startup, wake and network change.

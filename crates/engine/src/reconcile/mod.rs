@@ -253,6 +253,8 @@ pub enum Op {
     MkdirLocal {
         /// Where.
         path: SyncPath,
+        /// The server directory it mirrors (its path is `path`).
+        remote: RemoteItem,
     },
     /// Create a directory on the server.
     MkdirRemote {

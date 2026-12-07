@@ -18,7 +18,7 @@ apps/desktop ──┐
 apps/cli ──────┘      │   ├──► nc-api
                       │   └──► sync-path
                       └──► platform
-testkit ──► engine, sync-path (in-memory fakes; dev-dependency only)
+testkit ──► engine, nc-api, sync-path (in-memory fakes; dev-dependency only)
 ```
 
 | Crate | Responsibility | Must not |
@@ -28,10 +28,10 @@ testkit ──► engine, sync-path (in-memory fakes; dev-dependency only)
 | `journal` | SQLite schema, migrations, typed queries for one sync folder | Do network I/O or make sync decisions |
 | `engine` | Discovery, reconciler, executor, watchers, scheduler, `EngineHandle` | Depend on GPUI or any UI |
 | `platform` | OS specifics behind small APIs: directories, logging, keychain, trash, FS probes, power and network events | Contain sync logic |
-| `testkit` | In-memory file system, server and journal, and a model executor for reconciler tests | Be a normal dependency (dev-dependency only) |
+| `testkit` | In-memory file system, server and journal, a model executor for reconciler tests, and `Remote` fakes with fault injection for executor tests | Be a normal dependency (dev-dependency only) |
 | `apps/*` | Wiring, argument parsing, presentation | Contain sync logic |
 
-### Engine internals (the reconciler exists; the rest is planned)
+### Engine internals (watchers and scheduler are planned)
 
 ```
 LocalWatcher ─┐
@@ -41,7 +41,7 @@ RemoteWatcher ┼─► Scheduler ─► Discovery ─► Reconciler ─► Exec
 
 - **The reconciler is pure.** `(base, local, remote) -> Plan`, with no I/O, no clock and no randomness. That's what allows exhaustive table tests and property-based tests.
 - **The executor is the only code that changes files or the server.** Each completed op updates the journal in its own transaction, so a crash never loses progress.
-- **Filesystem and server access go through traits**, implemented for real in `engine` and `nc-api`, and as fakes in `testkit`.
+- **Server access goes through the `Remote` trait** (`engine::remote`): `DavRemote` over `nc-api` for real, `testkit::MemRemote` in memory, and `testkit::Faulty` around either one to inject faults. The local disk is used directly; tests use temporary folders.
 
 ## Paths (`sync-path`)
 
@@ -54,7 +54,7 @@ RemoteWatcher ┼─► Scheduler ─► Discovery ─► Reconciler ─► Exec
 
 One SQLite database per sync folder, in the data directory (`journal` crate).
 
-- **Schema** is versioned with `PRAGMA user_version`. Migrations run in order when a journal is opened. A journal from a newer BetterSync is refused rather than misread. Tables: `items` (path, kind, the local state, the remote state and the checksum from when both sides last agreed), `uploads` (chunked uploads to resume) and `meta`. Conflicts, errors and activity get their own tables in later migrations, when the phases that need them arrive.
+- **Schema** is versioned with `PRAGMA user_version`. Migrations run in order when a journal is opened. A journal from a newer BetterSync is refused rather than misread. Tables: `items` (path, kind, the local state, the remote state and the checksum from when both sides last agreed), `uploads` (chunked uploads to resume) and `meta`. Migration 2 adds `pending_downloads` (downloads about to be put in place, for crash recovery) and `errors` (per-path failures and when to retry). Conflicts and activity get their own tables later, when the phases that need them arrive.
 - **One writer thread.** All writes go through `Journal::write(ops)`, which queues a batch and returns a ticket that can be awaited or waited for. The thread commits queued batches together in one transaction, and if that fails it replays them one by one, so a bad batch never takes good ones down with it. Reads use their own connection (WAL mode) and never wait for the writer.
 - `items` is a `WITHOUT ROWID` table keyed by path, with partial indexes on `(device, inode)` and `file_id` for move detection. 64-bit unsigned values (inodes, sizes) are stored as their `i64` bit pattern.
 - Measured on an M-series Mac: 100k items written in one batch in about 0.3 s and read back in about 40 ms.
@@ -77,6 +77,27 @@ One SQLite database per sync folder, in the data directory (`journal` crate).
 - **The plan is executable as given.** Every op's paths are where things are when it runs, every op lists the ops it depends on, and swaps go through a temporary name. `testkit::World` applies plans with strict checks to prove it.
 - **Two passes with checksums.** `hash_candidates()` lists the local files whose checksum could change the plan. The engine hashes only those, then reconciles again.
 - **Tests:** a named test per decision-table cell (`engine/tests/decision_table.rs`) and proptest properties over random histories (`engine/tests/convergence.rs`).
+
+## Discovery
+
+`engine::discovery::discover` builds the remote snapshot for the reconciler. It lists the scope folder, then every folder below it, up to 8 listings at a time. A folder whose ETag and file id match the journal is not listed: its subtree is filled in from the journal, so a sync where nothing changed lists only the root. A listing that fails, or that holds entries that can't be synced (no file id, a name that isn't valid NFC), makes that folder *unknown*, and the reconciler then deletes nothing in it.
+
+## Executor
+
+`engine::exec::Executor` carries out a plan. It is the only code that changes files or the server.
+
+- **Scheduling:** an op starts when the ops it depends on are done. Journal-only ops run at once, server and disk metadata ops 4 at a time, transfers 6 at a time. An op whose dependency failed is skipped, and the run reports why.
+- **One journal commit per op**, so a crash loses at most the op in flight. Before anything else, every run calls `exec::recover`, which deals with what a crashed run left behind.
+- **Downloads** go to a temporary `.~bsync-<hex>.part` file next to the target. The checksum is verified and the server mtime set. The local file is checked again just before the rename: a local edit is never overwritten. The rename and the journal record happen in one blocking step: the pending download is written to the journal first (`pending_downloads`), so `recover` can record a download that was renamed, or remove a temporary file that wasn't.
+- **Uploads:** an edit is sent with `If-Match`, and a new file with "create only". The local file is read and checked to be unchanged, its size and mtime both before and after. New files up to 1 MiB go through bulk upload, 100 per request and at most 2 requests at a time: parallel bulk requests into the same folders contend for the same database rows when the server updates folder ETags. Files above 10 MiB are uploaded in chunks, 3 at a time, and resume from the chunks the server already has (`uploads` table).
+- **Lost answers:** when an upload fails, the server copy is checked; if it already has the right checksum, the upload counts as done. A delete that finds nothing (404) counts as done. Nextcloud keeps no checksum for bulk uploads, or for uploads from the browser. So the next run downloads and hashes the server copy of a file that is new on both sides, has the same size and has no server checksum, and records it instead of reporting a conflict.
+- **Deletes:** local deletes go to the system trash. A server folder is deleted only if its ETag still matches the plan's. Nextcloud rejects `If-Match` on folders, so the executor checks the ETag itself. When the ETag isn't known (the plan changed something inside the folder), it lists the folder tree and compares it with the journal.
+- **Moves** never replace an existing target: `platform::rename_noreplace` locally, and `Overwrite: F` on the server.
+- **Errors** are classified as `Changed` (a guard failed, so the next run will see why; not an error), `Transient` (retried inside the op with backoff), `Item` (only this path fails), `Auth` or `Fatal` (both stop the run).
+
+## One sync run
+
+`engine::sync::sync_once` is one run of a folder: `recover`, scan and discover at the same time, hash the candidate files, reconcile, and compare checksum-less files created on both sides. It then stops if a guard tripped (unless the user confirmed) or if it's a dry run. Otherwise it executes and records errors. A path that failed with a `Transient` or `Item` error waits before the next attempt: 1 minute, doubling each time, up to 6 hours (`errors` table). `bsync sync LOCAL REMOTE` runs it with a progress line. Ctrl-C cancels cleanly, and when a guard trips the CLI asks before running again.
 
 ## nc-api (protocol client)
 

@@ -5,6 +5,7 @@
 mod commands;
 mod format;
 mod scan;
+mod sync;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -112,6 +113,31 @@ enum Command {
     },
     /// Print notify_push events as they arrive (Ctrl-C to stop).
     Watch,
+    /// Sync a local folder with a server folder once.
+    ///
+    /// Changes on either side are carried over; conflicts are left as they
+    /// are on both sides and listed. Deletions go to the trash here and to
+    /// the server's trash bin there. Interrupting (Ctrl-C) is safe: the next
+    /// run continues where this one stopped.
+    Sync {
+        /// The local folder (created if it doesn't exist yet).
+        local: PathBuf,
+        /// The server folder (`/` for all files).
+        remote: String,
+        /// Extra ignore patterns, one per line (sync-exclude.lst format).
+        #[arg(long, value_name = "FILE")]
+        exclude: Option<PathBuf>,
+        /// Don't ask when a safety check trips (many deletions, an emptied
+        /// folder).
+        #[arg(long)]
+        yes: bool,
+        /// Show what would happen and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Retry items that failed recently instead of waiting.
+        #[arg(long)]
+        retry_now: bool,
+    },
     /// Scan a local folder like the sync engine does: count files, show
     /// what the ignore rules skip and what can't be synced, and time it.
     Scan {

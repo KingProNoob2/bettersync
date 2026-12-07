@@ -1,0 +1,626 @@
+//! The real executor and `sync_once` against a temp dir and `testkit`'s
+//! in-memory server, with faults injected at every server call.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use engine::exec::{ExecOptions, Executor, FailClass, OpStatus, Trash};
+use engine::ignore::IgnoreRules;
+use engine::reconcile::{ConflictKind, Op};
+use engine::sync::{Folder, Report, SyncError, SyncOptions, sync_once};
+use journal::Journal;
+use nc_api::RetryPolicy;
+use testkit::{Fault, Faulty, MemRemote, p};
+use tokio_util::sync::CancellationToken;
+
+/// A local folder, its journal, a trash folder and a server.
+struct Site {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    trash: PathBuf,
+    journal: Journal,
+    remote: Faulty<MemRemote>,
+    rules: IgnoreRules,
+    exec: ExecOptions,
+}
+
+impl Site {
+    fn new() -> Self {
+        Self::with_remote(MemRemote::default())
+    }
+
+    fn with_remote(remote: MemRemote) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("local");
+        let trash = tmp.path().join("trash");
+        std::fs::create_dir(&root).unwrap();
+        let journal = Journal::open(&tmp.path().join("journal.db")).unwrap();
+        let exec = ExecOptions {
+            retry: RetryPolicy {
+                max_attempts: 3,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(2),
+            },
+            chunk_threshold: 100,
+            chunk_size: 16,
+            trash: Trash::Folder(trash.clone()),
+            ..ExecOptions::default()
+        };
+        Self {
+            _tmp: tmp,
+            root,
+            trash,
+            journal,
+            remote: Faulty::new(remote),
+            rules: IgnoreRules::new("").unwrap(),
+            exec,
+        }
+    }
+
+    fn opts(&self) -> SyncOptions {
+        SyncOptions {
+            exec: self.exec.clone(),
+            confirmed: true,
+            ..SyncOptions::default()
+        }
+    }
+
+    /// One run. `None` if it crashed (a fault cancelled it).
+    async fn run(&self, opts: &SyncOptions) -> Option<Result<Report, SyncError>> {
+        let folder = Folder {
+            root: self.root.clone(),
+            journal: &self.journal,
+            ignore: &self.rules,
+            excluded: vec![],
+        };
+        let cancel = CancellationToken::new();
+        self.remote.set_crash_token(cancel.clone());
+        // A crash drops the run wherever it is, like a killed process.
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            r = sync_once(&folder, &self.remote, opts, &cancel, None) => Some(r),
+        }
+    }
+
+    async fn sync(&self) -> Report {
+        self.run(&self.opts()).await.expect("no crash").unwrap()
+    }
+
+    /// Sync until a run plans nothing; return the last report. Failed and
+    /// crashed runs count as runs, like a user just syncing again.
+    async fn settle(&self) -> Report {
+        for _ in 0..8 {
+            if let Some(Ok(r)) = self.run(&self.opts()).await
+                && r.plan.ops.is_empty()
+            {
+                return r;
+            }
+        }
+        panic!(
+            "no quiet run after 8 runs: {:#?}",
+            self.sync().await.plan.ops
+        );
+    }
+
+    /// After a sync, the next run only records what the server says now
+    /// (the folders it changed have new ETags; new files get their
+    /// permissions), and the run after that lists the root and nothing else.
+    async fn assert_quiet_after(&self) {
+        let second = self.sync().await;
+        assert!(
+            second
+                .plan
+                .ops
+                .iter()
+                .all(|o| matches!(o.op, Op::Record { .. })),
+            "{:#?}",
+            second.plan.ops
+        );
+        let third = self.sync().await;
+        assert!(third.plan.ops.is_empty(), "{:#?}", third.plan.ops);
+        assert_eq!(third.listed, 1);
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let p = self.path(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+
+    fn read(&self, rel: &str) -> Option<String> {
+        std::fs::read_to_string(self.path(rel)).ok()
+    }
+
+    fn server_write(&self, rel: &str, content: &str) {
+        let path = p(rel);
+        self.remote.with(|s| {
+            let mut missing = vec![];
+            let mut cur = path.parent();
+            while let Some(d) = cur.filter(|d| !d.is_root()) {
+                if s.get(&d).is_none() {
+                    missing.push(d.clone());
+                }
+                cur = d.parent();
+            }
+            for d in missing.iter().rev() {
+                s.mkdir(d).unwrap();
+            }
+            s.write(&path, content).unwrap();
+        });
+    }
+
+    fn server_read(&self, rel: &str) -> Option<String> {
+        self.remote.server().get(&p(rel)).map(|n| n.content.clone())
+    }
+
+    /// Path → content (`None` for folders), leaving out BetterSync's own
+    /// temporary files.
+    fn local_tree(&self) -> BTreeMap<String, Option<String>> {
+        fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, Option<String>>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let name = e.file_name().into_string().unwrap();
+                if name.starts_with(".~bsync-") {
+                    continue;
+                }
+                let r = if rel.is_empty() {
+                    name
+                } else {
+                    format!("{rel}/{name}")
+                };
+                if e.file_type().unwrap().is_dir() {
+                    out.insert(r.clone(), None);
+                    walk(&e.path(), &r, out);
+                } else {
+                    out.insert(r, Some(std::fs::read_to_string(e.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&self.root, "", &mut out);
+        out
+    }
+
+    fn remote_tree(&self) -> BTreeMap<String, Option<String>> {
+        self.remote
+            .server()
+            .nodes()
+            .map(|n| {
+                let c = (n.kind == engine::reconcile::Kind::File).then(|| n.content.clone());
+                (n.path.as_str().to_owned(), c)
+            })
+            .collect()
+    }
+
+    fn assert_in_sync(&self) {
+        assert_eq!(self.local_tree(), self.remote_tree());
+    }
+
+    fn trashed(&self) -> usize {
+        std::fs::read_dir(&self.trash).map_or(0, Iterator::count)
+    }
+}
+
+fn count(log: &[&str], name: &str) -> usize {
+    log.iter().filter(|c| **c == name).count()
+}
+
+fn big(tag: &str) -> String {
+    format!("{tag}:{}", "0123456789".repeat(20))
+}
+
+#[tokio::test]
+async fn first_sync_uploads_a_tree() {
+    let s = Site::new();
+    s.write("a.txt", "a");
+    s.write("d/b.txt", "bb");
+    std::fs::create_dir_all(s.path("d/empty")).unwrap();
+    s.write("d/big.bin", &big("x"));
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    s.assert_in_sync();
+    let log = s.remote.log();
+    // Small new files in one bulk request, the big one in chunks.
+    // One bulk request per folder whose files are ready together.
+    assert_eq!(count(&log, "bulk"), 2, "{log:?}");
+    assert_eq!(count(&log, "put"), 0, "{log:?}");
+    assert_eq!(count(&log, "chunk_start"), 1);
+    assert_eq!(count(&log, "chunk_put"), 13);
+    assert_eq!(count(&log, "chunk_finish"), 1);
+    s.assert_quiet_after().await;
+}
+
+#[tokio::test]
+async fn first_sync_downloads_a_tree() {
+    let s = Site::new();
+    s.server_write("a.txt", "a");
+    s.server_write("d/e/b.txt", "bb");
+    s.remote.with(|srv| srv.mkdir(&p("empty")).unwrap());
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    s.assert_in_sync();
+    // The server's modification time is kept.
+    let mtime = std::fs::metadata(s.path("a.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let server_mtime = s.remote.server().get(&p("a.txt")).unwrap().mtime;
+    assert_eq!(
+        mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        u64::try_from(server_mtime).unwrap()
+    );
+    s.assert_quiet_after().await;
+}
+
+#[tokio::test]
+async fn changes_on_both_sides_converge() {
+    let s = Site::new();
+    s.write("keep.txt", "k");
+    s.write("edit-here.txt", "1");
+    s.write("edit-there.txt", "1");
+    s.write("move-me/f.txt", "f");
+    s.write("gone-here.txt", "g");
+    s.write("gone-there.txt", "g");
+    s.write("dir/x.txt", "x");
+    s.settle().await;
+
+    s.write("edit-here.txt", "local edit");
+    s.server_write("edit-there.txt", "server edit");
+    std::fs::rename(s.path("move-me"), s.path("moved")).unwrap();
+    std::fs::remove_file(s.path("gone-here.txt")).unwrap();
+    s.remote
+        .with(|srv| srv.remove(&p("gone-there.txt")).unwrap());
+    s.remote
+        .with(|srv| srv.rename(&p("dir/x.txt"), &p("x-renamed.txt")).unwrap());
+    s.write("new-here.txt", "new");
+    s.server_write("new-there/n.txt", "new");
+
+    let r = s.settle().await;
+    assert!(r.plan.conflicts.is_empty());
+    s.assert_in_sync();
+    assert_eq!(s.read("edit-there.txt").as_deref(), Some("server edit"));
+    assert_eq!(
+        s.server_read("edit-here.txt").as_deref(),
+        Some("local edit")
+    );
+    assert_eq!(s.server_read("moved/f.txt").as_deref(), Some("f"));
+    assert_eq!(s.read("x-renamed.txt").as_deref(), Some("x"));
+    // The server's delete went to the local trash.
+    assert_eq!(s.trashed(), 1);
+}
+
+#[tokio::test]
+async fn single_puts_without_bulk_upload() {
+    let s = Site::with_remote(MemRemote::default().without_bulk());
+    s.write("a", "a");
+    s.write("b", "b");
+    assert!(s.sync().await.clean());
+    assert_eq!(count(&s.remote.log(), "put"), 2);
+    s.assert_in_sync();
+}
+
+#[tokio::test]
+async fn edits_are_uploaded_with_if_match() {
+    let s = Site::new();
+    s.write("f", "one");
+    s.settle().await;
+    s.write("f", "two!");
+    // Someone else changes it between our listing and our upload.
+    let dry = s
+        .run(&SyncOptions {
+            dry_run: true,
+            ..s.opts()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    s.remote.with(|srv| srv.write(&p("f"), "theirs").unwrap());
+    let ex = Executor::new(&s.remote, &s.journal, &s.root, s.exec.clone());
+    let out = ex
+        .run(&dry.plan, &BTreeSet::new(), &CancellationToken::new())
+        .await;
+    assert!(
+        matches!(&out.status[..], [OpStatus::Failed(e)] if e.class == FailClass::Changed),
+        "{out:#?}"
+    );
+    assert_eq!(s.server_read("f").as_deref(), Some("theirs"));
+    // The next run sees both edits: ask.
+    let r = s.sync().await;
+    let kinds: Vec<_> = r.plan.conflicts.iter().map(|c| c.kind.clone()).collect();
+    assert_eq!(kinds, [ConflictKind::BothModified]);
+}
+
+#[tokio::test]
+async fn downloads_never_overwrite_a_local_edit() {
+    let s = Site::new();
+    s.write("f", "one");
+    s.settle().await;
+    s.server_write("f", "server two");
+    let dry = s
+        .run(&SyncOptions {
+            dry_run: true,
+            ..s.opts()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(&dry.plan.ops[0].op, Op::Download { .. }));
+    // Edited here after the scan.
+    s.write("f", "local edit!");
+    let ex = Executor::new(&s.remote, &s.journal, &s.root, s.exec.clone());
+    let out = ex
+        .run(&dry.plan, &BTreeSet::new(), &CancellationToken::new())
+        .await;
+    assert!(matches!(&out.status[0], OpStatus::Failed(e) if e.class == FailClass::Changed));
+    assert_eq!(s.read("f").as_deref(), Some("local edit!"));
+    assert!(s.journal.pending_downloads().unwrap().is_empty());
+    // No temporary file left behind.
+    assert_eq!(std::fs::read_dir(&s.root).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn local_deletes_go_to_the_trash() {
+    let s = Site::new();
+    s.write("f", "f");
+    s.write("d/g", "g");
+    s.settle().await;
+    s.remote.with(|srv| {
+        srv.remove(&p("f")).unwrap();
+        srv.remove(&p("d")).unwrap();
+    });
+    assert!(s.sync().await.clean());
+    assert_eq!(s.trashed(), 2);
+    assert!(s.local_tree().is_empty());
+}
+
+#[tokio::test]
+async fn transient_errors_are_retried_within_the_run() {
+    let s = Site::new();
+    s.write("f", "f");
+    s.settle().await;
+    s.write("f", "edited");
+    let base = s.remote.calls();
+    // Call 1 is the listing; 2 and 3 are the first two upload attempts.
+    s.remote.inject(base + 2, Fault::Fail(503));
+    s.remote.inject(base + 3, Fault::Fail(0));
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    assert_eq!(s.server_read("f").as_deref(), Some("edited"));
+}
+
+/// The server keeps no checksum for bulk uploads, so a bulk upload whose
+/// answer was lost leaves files that look created on both sides. The next
+/// run downloads them to compare instead of reporting conflicts.
+#[tokio::test]
+async fn files_of_a_lost_bulk_answer_are_compared_not_conflicted() {
+    let s = Site::new();
+    s.write("a", "a");
+    s.write("b", "b");
+    let base = s.remote.calls();
+    // Call 1 lists the root, call 2 is the bulk upload: it lands, and the
+    // process dies before it hears back.
+    s.remote.inject(base + 2, Fault::CrashAfter);
+    // (Killed, or stopped as if by Ctrl-C: either way nothing is recorded.)
+    let _ = s.run(&s.opts()).await;
+    assert_eq!(s.journal.count().unwrap(), 0);
+    let r = s.sync().await;
+    assert!(r.plan.conflicts.is_empty(), "{:#?}", r.plan.conflicts);
+    assert_eq!(r.compared, 2);
+    assert!(
+        r.plan.ops.iter().all(|o| matches!(o.op, Op::Record { .. })),
+        "{:#?}",
+        r.plan.ops
+    );
+    s.assert_in_sync();
+    // Recorded with the checksum: nothing to compare any more.
+    s.sync().await;
+    assert_eq!(s.sync().await.compared, 0);
+}
+
+#[tokio::test]
+async fn item_errors_wait_before_the_next_attempt() {
+    let s = Site::with_remote(MemRemote::default().without_bulk());
+    s.write("f", "f");
+    s.write("g", "g");
+    let base = s.remote.calls();
+    s.remote.inject(base + 2, Fault::Fail(507));
+    let r = s.sync().await;
+    let out = r.outcome.unwrap();
+    assert_eq!(out.failures().count(), 1);
+    let errors = s.journal.errors().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].class, "item");
+    assert_eq!(errors[0].attempts, 1);
+    // The next run leaves it alone until the backoff passes...
+    let r = s.sync().await;
+    assert_eq!(r.waiting, 1);
+    let status = r.outcome.unwrap().status;
+    let upload = r
+        .plan
+        .ops
+        .iter()
+        .position(|o| matches!(o.op, Op::Upload { .. }))
+        .unwrap();
+    assert_eq!(status[upload], OpStatus::Held);
+    // ...unless asked to retry now.
+    let r = s
+        .run(&SyncOptions {
+            retry_now: true,
+            ..s.opts()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.clean());
+    assert!(s.journal.errors().unwrap().is_empty());
+    s.assert_in_sync();
+}
+
+#[tokio::test]
+async fn auth_errors_stop_the_run() {
+    let s = Site::with_remote(MemRemote::default().without_bulk());
+    s.write("a", "a");
+    s.write("b", "b");
+    let base = s.remote.calls();
+    s.remote.inject(base + 2, Fault::Fail(401));
+    let r = s.sync().await;
+    let out = r.outcome.unwrap();
+    assert_eq!(out.stopped.as_ref().map(|e| e.class), Some(FailClass::Auth));
+    // Auth errors aren't per-path errors.
+    assert!(s.journal.errors().unwrap().is_empty());
+    s.settle().await;
+    s.assert_in_sync();
+}
+
+#[tokio::test]
+async fn chunked_uploads_resume_after_a_crash() {
+    let s = Site::new();
+    s.write("big", &big("one"));
+    let base = s.remote.calls();
+    // list, chunk_start, then chunk puts: crash on the 6th call.
+    s.remote.inject(base + 6, Fault::Crash);
+    let _ = s.run(&s.opts()).await;
+    assert_eq!(
+        s.journal.uploads().unwrap().len(),
+        1,
+        "{:?}",
+        s.remote.log()
+    );
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    let log = s.remote.log();
+    assert_eq!(count(&log, "chunk_start"), 1, "{log:?}");
+    assert_eq!(count(&log, "chunk_done"), 1);
+    assert!(s.journal.uploads().unwrap().is_empty());
+    s.assert_in_sync();
+}
+
+#[tokio::test]
+async fn interrupted_downloads_are_recorded_or_cleaned_up() {
+    let s = Site::new();
+    s.server_write("placed", "p");
+    s.server_write("not-placed", "n");
+    s.settle().await;
+    // Pretend a run died between renaming "placed" into place and recording
+    // it, and before renaming "not-placed".
+    let item = |path: &str| s.journal.get(&p(path)).unwrap().unwrap();
+    let mut placed = item("placed");
+    s.journal
+        .write_blocking(vec![journal::Op::Remove(p("placed"))])
+        .unwrap();
+    placed.remote.as_mut().unwrap().etag = "new".into();
+    let temp = s.path(".~bsync-1.part");
+    std::fs::write(&temp, "n2").unwrap();
+    let mut other = item("not-placed");
+    let meta = std::fs::metadata(&temp).unwrap();
+    let id = platform::file_identity(&temp, &meta).unwrap();
+    other.local.as_mut().unwrap().inode = id.inode;
+    s.journal
+        .write_blocking(vec![
+            journal::Op::PutPendingDownload(journal::PendingDownload {
+                item: placed.clone(),
+                temp: p(".~bsync-0.part"),
+            }),
+            journal::Op::PutPendingDownload(journal::PendingDownload {
+                item: other,
+                temp: p(".~bsync-1.part"),
+            }),
+        ])
+        .unwrap();
+    let n = engine::exec::recover(&s.journal, &s.root).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(s.journal.get(&p("placed")).unwrap(), Some(placed));
+    assert!(!temp.exists());
+    assert!(s.journal.pending_downloads().unwrap().is_empty());
+}
+
+/// Set up a synced folder, then make changes that need every kind of op.
+async fn scenario(s: &Site) {
+    s.write("up/small.txt", "s");
+    s.write("edit.txt", "1");
+    s.write("dir/a.txt", "a");
+    s.write("dir/sub/b.txt", "b");
+    s.write("del-here/x", "x");
+    s.server_write("del-there/y", "y");
+    s.server_write("down/z.txt", "z");
+    s.settle().await;
+
+    s.write("new/one.txt", "one");
+    s.write("new/two.txt", "two");
+    s.write("huge.bin", &big("huge"));
+    s.write("edit.txt", "edited here");
+    std::fs::rename(s.path("dir"), s.path("dir-renamed")).unwrap();
+    std::fs::remove_dir_all(s.path("del-here")).unwrap();
+    s.remote.with(|srv| {
+        srv.remove(&p("del-there")).unwrap();
+        srv.rename(&p("down/z.txt"), &p("down/z-moved.txt"))
+            .unwrap();
+    });
+    s.server_write("down/new.txt", "fresh");
+    s.server_write("up/small.txt", "server edit");
+}
+
+/// Kill the run at every server call, three ways, and check the next runs
+/// finish the job exactly as an uninterrupted run would.
+#[tokio::test]
+async fn interrupted_at_any_call_the_next_runs_finish_the_job() {
+    let twin = Site::new();
+    scenario(&twin).await;
+    let before = twin.remote.calls();
+    let r = twin.settle().await;
+    assert!(r.plan.conflicts.is_empty());
+    let calls = twin.remote.calls() - before;
+    let expect = (twin.local_tree(), twin.remote_tree());
+    assert_eq!(expect.0, expect.1);
+
+    let mut cases = 0;
+    for fault in [
+        Fault::LoseAnswer,
+        Fault::Crash,
+        Fault::CrashAfter,
+        Fault::Fail(500),
+    ] {
+        for k in 1..=calls + 2 {
+            let s = Site::new();
+            scenario(&s).await;
+            s.remote.inject(s.remote.calls() + k, fault);
+            let first = s.run(&s.opts()).await;
+            let first_log = s.remote.log();
+            let pending = s.journal.pending_downloads().unwrap();
+            let r = s.settle().await;
+            let conflicts: Vec<_> = r
+                .plan
+                .conflicts
+                .iter()
+                .map(|c| (c.path.clone(), c.kind.clone()))
+                .collect();
+            assert!(
+                conflicts.is_empty(),
+                "{fault:?} at call {k}: {conflicts:?}\nfirst run crashed: {}\npending after it: {:?}\nlog: {first_log:?}",
+                first.is_none(),
+                pending
+                    .iter()
+                    .map(|p| p.item.path.as_str())
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                (s.local_tree(), s.remote_tree()),
+                expect,
+                "{fault:?} at call {k} ({:?})",
+                s.remote.log().get(usize::try_from(k).unwrap() - 1)
+            );
+            assert!(s.journal.pending_downloads().unwrap().is_empty());
+            cases += 1;
+        }
+    }
+    assert!(cases > 40, "only {cases} cases");
+}

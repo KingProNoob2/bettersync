@@ -10,7 +10,9 @@ pub mod logging;
 pub mod paths;
 pub mod secrets;
 
-pub use fs::{FileIdentity, TrashError, file_identity, is_case_sensitive, move_to_trash};
+pub use fs::{
+    FileIdentity, TrashError, file_identity, is_case_sensitive, move_to_trash, rename_noreplace,
+};
 pub use logging::{LogGuard, LogOptions, LoggingError};
 pub use paths::{AppDirs, AppDirsError};
 pub use secrets::{Secrets, SecretsError};

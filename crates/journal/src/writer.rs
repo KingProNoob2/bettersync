@@ -48,6 +48,33 @@ impl Writer {
         }
         WriteTicket { rx }
     }
+
+    pub(crate) fn handle(&self) -> WriteHandle {
+        WriteHandle {
+            tx: self.tx.clone(),
+        }
+    }
+}
+
+/// Queues writes to a journal from anywhere, including blocking threads, so
+/// a file operation and its record can be submitted in one step.
+///
+/// Keep handles short-lived: closing the journal waits until every handle
+/// is dropped.
+#[derive(Debug, Clone)]
+pub struct WriteHandle {
+    tx: Option<mpsc::Sender<Request>>,
+}
+
+impl WriteHandle {
+    /// Queue a batch, like [`crate::Journal::write`].
+    pub fn write(&self, ops: Vec<Op>) -> WriteTicket {
+        let (reply, rx) = oneshot::channel();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Request { ops, reply });
+        }
+        WriteTicket { rx }
+    }
 }
 
 impl Drop for Writer {
@@ -222,6 +249,55 @@ fn apply(tx: &Transaction<'_>, ops: &[Op]) -> Result<()> {
             }
             Op::RemoveUpload(path) => {
                 tx.prepare_cached("DELETE FROM uploads WHERE path = ?1")?
+                    .execute([path.as_str()])?;
+            }
+            Op::PutPendingDownload(p) => {
+                let (Some(l), Some(r)) = (&p.item.local, &p.item.remote) else {
+                    return Err(Error::InvalidOp(format!(
+                        "pending download of {} needs both states",
+                        p.item.path
+                    )));
+                };
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO pending_downloads (path, temp, device, inode, local_mtime_ns,
+                        local_size, file_id, etag, remote_mtime, remote_size, permissions, checksum)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )?
+                .execute(params![
+                    p.item.path.as_str(),
+                    p.temp.as_str(),
+                    to_sql_u64(l.device),
+                    to_sql_u64(l.inode),
+                    l.mtime_ns,
+                    to_sql_u64(l.size),
+                    r.file_id,
+                    r.etag,
+                    r.mtime,
+                    to_sql_u64(r.size),
+                    r.permissions,
+                    p.item.checksum.as_deref(),
+                ])?;
+            }
+            Op::RemovePendingDownload(path) => {
+                tx.prepare_cached("DELETE FROM pending_downloads WHERE path = ?1")?
+                    .execute([path.as_str()])?;
+            }
+            Op::PutError(e) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO errors (path, class, message, attempts, last_at, retry_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![
+                    e.path.as_str(),
+                    e.class,
+                    e.message,
+                    i64::from(e.attempts),
+                    e.last_at,
+                    e.retry_at,
+                ])?;
+            }
+            Op::RemoveError(path) => {
+                tx.prepare_cached("DELETE FROM errors WHERE path = ?1")?
                     .execute([path.as_str()])?;
             }
         }

@@ -7,9 +7,13 @@
 //! and `docs/ARCHITECTURE.md`).
 
 pub mod config;
+pub mod discovery;
+pub mod exec;
 pub mod hash;
 pub mod ignore;
 pub mod local;
 pub mod reconcile;
+pub mod remote;
+pub mod sync;
 
 pub use config::{Account, Config, ConfigError, FolderConfig};

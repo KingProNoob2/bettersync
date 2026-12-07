@@ -3,15 +3,21 @@
 //! [`World`] that plans with the real reconciler and applies plans with
 //! [`World::apply`], a model of the executor.
 //!
-//! The model executor checks every precondition the real one will
+//! The model executor checks every precondition the real one does
 //! (`If-Match`, local guards, "target must not exist"), so a plan that
-//! passes here is one the real executor (Phase 4) can run. When the real
-//! executor exists, its traits get in-memory implementations here too.
+//! passes here is one the real executor can run.
+//!
+//! [`MemRemote`] puts a [`MemServer`] behind the engine's `Remote` trait, so
+//! the real executor can run against it, and [`Faulty`] wraps any `Remote`
+//! (this one or the real server) to inject faults at chosen calls.
+
+mod remote;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use engine::ignore::IgnoreRules;
 use engine::reconcile::{self, Input, Item, Kind, LocalItem, Op, Options, Plan, RemoteItem};
+pub use remote::{CallLog, Fault, Faulty, MemRemote};
 use sha1::{Digest, Sha1};
 pub use sync_path::SyncPath;
 
@@ -775,7 +781,7 @@ impl World {
     #[allow(clippy::too_many_lines)]
     fn apply_op(&mut self, op: &Op) -> Result<(), String> {
         match op {
-            Op::MkdirLocal { path } => {
+            Op::MkdirLocal { path, .. } => {
                 let r = self.remote.get(path).ok_or(format!("remote: no {path}"))?;
                 if r.kind != Kind::Dir {
                     return Err(format!("remote: {path} is not a directory"));

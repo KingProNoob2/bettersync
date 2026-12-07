@@ -25,7 +25,7 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sync_path::SyncPath;
 
-pub use writer::WriteTicket;
+pub use writer::{WriteHandle, WriteTicket};
 
 /// Errors from the journal.
 #[derive(Debug, thiserror::Error)]
@@ -143,6 +143,37 @@ pub struct Upload {
     pub started_at: i64,
 }
 
+/// A download that was written to a temporary file, about to be renamed
+/// into place. If the process dies between the rename and recording the
+/// item, the next run finds this and records it (the file at `item.path`
+/// has the temporary file's identity), or removes the temporary file (the
+/// rename didn't happen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDownload {
+    /// The item to record once the file is in place. Its local state is the
+    /// temporary file's.
+    pub item: Item,
+    /// The temporary file, relative to the sync root.
+    pub temp: SyncPath,
+}
+
+/// The last error for a path, kept for backoff and to show in the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathError {
+    /// The item.
+    pub path: SyncPath,
+    /// The error class, for example `transient` or `item`.
+    pub class: String,
+    /// What went wrong.
+    pub message: String,
+    /// Runs in a row that failed for this path.
+    pub attempts: u32,
+    /// When it last failed, Unix seconds.
+    pub last_at: i64,
+    /// Don't try again before this, Unix seconds.
+    pub retry_at: i64,
+}
+
 /// One change to the journal. A batch of ops is applied atomically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
@@ -171,6 +202,14 @@ pub enum Op {
     PutUpload(Upload),
     /// Forget an upload (finished or abandoned).
     RemoveUpload(SyncPath),
+    /// Note a download about to be renamed into place.
+    PutPendingDownload(PendingDownload),
+    /// Forget a pending download (recorded or abandoned).
+    RemovePendingDownload(SyncPath),
+    /// Record or update the error for a path.
+    PutError(PathError),
+    /// Forget the error for a path.
+    RemoveError(SyncPath),
 }
 
 /// An open journal.
@@ -215,6 +254,11 @@ impl Journal {
     /// committed; await it, or call [`WriteTicket::wait`] from sync code.
     pub fn write(&self, ops: Vec<Op>) -> WriteTicket {
         self.writer.submit(ops)
+    }
+
+    /// A handle for queueing writes from other threads (see [`WriteHandle`]).
+    pub fn write_handle(&self) -> WriteHandle {
+        self.writer.handle()
     }
 
     /// Queue a batch and block until it is committed.
@@ -326,6 +370,49 @@ impl Journal {
         rows.map(|r| r?).collect()
     }
 
+    /// All pending downloads (normally none: see [`PendingDownload`]).
+    pub fn pending_downloads(&self) -> Result<Vec<PendingDownload>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT path, 0, {PENDING_ITEM_COLUMNS}, temp FROM pending_downloads ORDER BY path"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            let temp: String = r.get(12)?;
+            Ok(read_item(r)?.and_then(|item| {
+                let temp = SyncPath::new(&temp).map_err(|e| corrupt(&temp, e.to_string()))?;
+                Ok(PendingDownload { item, temp })
+            }))
+        })?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// The errors recorded for paths, in path order.
+    pub fn errors(&self) -> Result<Vec<PathError>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT path, class, message, attempts, last_at, retry_at FROM errors ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let path: String = r.get(0)?;
+            let attempts: i64 = r.get(3)?;
+            let rest = (r.get(1)?, r.get(2)?, r.get(4)?, r.get(5)?);
+            Ok((path, attempts, rest))
+        })?;
+        rows.map(|r| {
+            let (path, attempts, (class, message, last_at, retry_at)) = r?;
+            let p = SyncPath::new(&path).map_err(|e| corrupt(&path, e.to_string()))?;
+            Ok(PathError {
+                path: p,
+                class,
+                message,
+                attempts: u32::try_from(attempts).unwrap_or(0),
+                last_at,
+                retry_at,
+            })
+        })
+        .collect()
+    }
+
     /// The schema version of the open journal.
     pub fn schema_version(&self) -> Result<u32> {
         schema::user_version(&self.conn())
@@ -347,6 +434,10 @@ fn subtree_range(dir: &SyncPath) -> (String, Option<String>) {
 }
 
 const ITEM_COLUMNS: &str = "path, kind, device, inode, local_mtime_ns, local_size, \
+     file_id, etag, remote_mtime, remote_size, permissions, checksum";
+
+/// `ITEM_COLUMNS` after `path, kind`, as stored in `pending_downloads`.
+const PENDING_ITEM_COLUMNS: &str = "device, inode, local_mtime_ns, local_size, \
      file_id, etag, remote_mtime, remote_size, permissions, checksum";
 
 const UPLOAD_COLUMNS: &str =

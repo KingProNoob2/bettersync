@@ -98,6 +98,95 @@ pub fn is_case_sensitive(dir: &Path) -> io::Result<bool> {
     Ok(sensitive)
 }
 
+/// Rename `from` to `to`, failing with [`io::ErrorKind::AlreadyExists`] if
+/// something is at `to`. Unlike [`std::fs::rename`], a file that appeared at
+/// the target since it was checked is never replaced.
+///
+/// Atomic on macOS (`renamex_np` with `RENAME_EXCL`) and Linux (`renameat2`
+/// with `RENAME_NOREPLACE`, where the file system supports it). Elsewhere,
+/// and on file systems without support, the target is checked first, which
+/// leaves a short window.
+///
+/// A rename that only changes the case of a name on a case-insensitive
+/// volume is allowed: the "existing" target is the source itself.
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    match rename_excl(from, to) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && same_file(from, to)? => {
+            std::fs::rename(from, to)
+        }
+        other => other,
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    let ma = std::fs::symlink_metadata(a)?;
+    let mb = std::fs::symlink_metadata(b)?;
+    Ok(file_identity(a, &ma)? == file_identity(b, &mb)?)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let f = CString::new(from.as_os_str().as_bytes())?;
+    let t = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both pointers are valid NUL-terminated strings that outlive
+    // the call.
+    let r = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let f = CString::new(from.as_os_str().as_bytes())?;
+    let t = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both pointers are valid NUL-terminated strings that outlive
+    // the call; AT_FDCWD makes them relative to the working directory.
+    let r = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            f.as_ptr(),
+            libc::AT_FDCWD,
+            t.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    // Not supported by this file system (or kernel): check, then rename.
+    if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+        return rename_checked(from, to);
+    }
+    Err(e)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
+    rename_checked(from, to)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists", to.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::rename(from, to),
+        Err(e) => Err(e),
+    }
+}
+
 /// Moving a file to the trash failed.
 #[derive(Debug, thiserror::Error)]
 #[error("could not move {path} to the trash: {message}")]
@@ -149,6 +238,39 @@ mod tests {
         std::fs::write(&a, b"y").unwrap();
         let other = file_identity(&a, &std::fs::symlink_metadata(&a).unwrap()).unwrap();
         assert_ne!(before, other);
+    }
+
+    #[test]
+    fn rename_noreplace_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let err = rename_noreplace(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+        let c = dir.path().join("c");
+        rename_noreplace(&a, &c).unwrap();
+        assert_eq!(std::fs::read(&c).unwrap(), b"a");
+        // A directory too.
+        let d = dir.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        assert!(rename_noreplace(&d, &b).is_err());
+        rename_noreplace(&d, &dir.path().join("e")).unwrap();
+    }
+
+    #[test]
+    fn rename_noreplace_allows_a_case_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("readme");
+        std::fs::write(&a, b"x").unwrap();
+        rename_noreplace(&a, &dir.path().join("README")).unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["README"]);
     }
 
     #[test]

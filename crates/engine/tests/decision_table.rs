@@ -12,7 +12,7 @@ fn ops(plan: &Plan) -> Vec<String> {
         .ops
         .iter()
         .map(|o| match &o.op {
-            Op::MkdirLocal { path } => format!("mkdir-local {path}"),
+            Op::MkdirLocal { path, .. } => format!("mkdir-local {path}"),
             Op::MkdirRemote { path } => format!("mkdir-remote {path}"),
             Op::Upload { path, if_match, .. } => {
                 format!(

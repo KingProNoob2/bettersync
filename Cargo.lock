@@ -857,6 +857,8 @@ dependencies = [
  "clap",
  "engine",
  "futures",
+ "hex",
+ "journal",
  "nc-api",
  "open",
  "platform",
@@ -864,6 +866,7 @@ dependencies = [
  "sha1",
  "sync-path",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -1880,10 +1883,13 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 name = "engine"
 version = "0.0.1"
 dependencies = [
+ "bytes",
+ "fastrand 2.5.0",
  "futures",
  "globset",
  "hex",
  "journal",
+ "nc-api",
  "platform",
  "proptest",
  "rayon",
@@ -1893,7 +1899,10 @@ dependencies = [
  "tempfile",
  "testkit",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
  "toml 1.2.3+spec-1.1.0",
+ "tracing",
  "uuid",
 ]
 
@@ -4529,6 +4538,7 @@ dependencies = [
  "directories",
  "file-id",
  "keyring",
+ "libc",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -6392,10 +6402,14 @@ dependencies = [
 name = "testkit"
 version = "0.0.1"
 dependencies = [
+ "bytes",
  "engine",
  "hex",
+ "nc-api",
  "sha1",
  "sync-path",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -6552,6 +6566,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
