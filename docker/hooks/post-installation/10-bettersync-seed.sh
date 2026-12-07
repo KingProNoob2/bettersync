@@ -17,6 +17,8 @@ occ config:system:set trusted_proxies 0 --value='172.16.0.0/12'
 occ config:system:set trusted_proxies 1 --value='192.168.0.0/16'
 occ config:system:set trusted_proxies 2 --value='10.0.0.0/8'
 occ app:disable password_policy || true                  # allow simple test passwords
+# File locks in Redis, as recommended for production, instead of the database.
+occ config:system:set memcache.locking --value='\OC\Memcache\Redis'
 occ background:cron
 
 echo "[bettersync] installing notify_push"

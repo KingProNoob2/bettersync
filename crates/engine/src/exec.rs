@@ -74,11 +74,20 @@ pub struct ExecOptions {
     pub bulk_parallel: usize,
     /// Files larger than this are uploaded in chunks.
     pub chunk_threshold: u64,
-    /// Chunk size (raised for very large files to stay within the server's
-    /// chunk count limit).
+    /// Chunk size to start with, and the smallest (raised for very large
+    /// files to stay within the server's chunk count limit).
     pub chunk_size: u64,
-    /// Chunks of one file uploaded at a time.
+    /// The largest chunk size. Chunks grow towards it as fast uploads
+    /// show they would take [`CHUNK_TARGET`] or less (docs/PLAN.md §3.4).
+    pub max_chunk_size: u64,
+    /// Chunks of one file uploaded at a time, at most.
     pub parallel_chunks: usize,
+    /// Chunk data held in memory at a time by one upload: larger chunks
+    /// are sent fewer at a time.
+    pub chunk_memory: u64,
+    /// The measured upload rate, shared by the clones of these options so
+    /// it carries over from one run to the next.
+    pub chunk_rate: std::sync::Arc<ChunkRate>,
     /// Where local deletions go.
     pub trash: Trash,
 }
@@ -94,10 +103,58 @@ impl Default for ExecOptions {
             bulk_parallel: 2,
             chunk_threshold: nc_api::upload::DEFAULT_CHUNK_SIZE,
             chunk_size: nc_api::upload::DEFAULT_CHUNK_SIZE,
+            max_chunk_size: 64 << 20,
             parallel_chunks: 3,
+            chunk_memory: 64 << 20,
+            chunk_rate: std::sync::Arc::default(),
             trash: Trash::System,
         }
     }
+}
+
+/// How long a chunk should take to send: long enough that the per-request
+/// cost doesn't matter, short enough that a failed chunk costs little.
+pub const CHUNK_TARGET: Duration = Duration::from_secs(10);
+
+/// The upload rate of one connection, in bytes per second, as measured on
+/// whole chunks (a moving average).
+#[derive(Debug, Default)]
+pub struct ChunkRate(std::sync::Mutex<Option<f64>>);
+
+impl ChunkRate {
+    /// A chunk of `bytes` took `took` to send.
+    pub fn note(&self, bytes: u64, took: Duration) {
+        #[allow(clippy::cast_precision_loss)]
+        let rate = bytes as f64 / took.as_secs_f64().max(1e-3);
+        let mut avg = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *avg = Some(avg.map_or(rate, |a| a * 0.7 + rate * 0.3));
+    }
+
+    /// The rate so far, if any chunk was measured.
+    pub fn get(&self) -> Option<f64> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The chunk size for a new upload: what takes [`CHUNK_TARGET`] at `rate`,
+/// in whole MiB above one, between `min` and `max` (`min` with no rate yet).
+pub fn adaptive_chunk_size(rate: Option<f64>, min: u64, max: u64) -> u64 {
+    let Some(rate) = rate else { return min };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ideal = (rate * CHUNK_TARGET.as_secs_f64()).min(u64::MAX as f64) as u64;
+    let mib = 1 << 20;
+    let rounded = if ideal >= mib {
+        ideal / mib * mib
+    } else {
+        ideal
+    };
+    rounded.clamp(min, max.max(min))
 }
 
 /// Why an op didn't succeed.
@@ -108,8 +165,14 @@ pub enum FailClass {
     Changed,
     /// Network trouble, server overload, a locked file. Retry later.
     Transient,
-    /// Something about this item: permissions, quota, an invalid name.
+    /// Something about this item: permissions, an invalid name.
     Item,
+    /// The user's storage on the server is full (507). The run's other
+    /// uploads aren't sent; everything else goes ahead.
+    QuotaFull,
+    /// The local disk is full. The run's other downloads aren't started;
+    /// everything else goes ahead.
+    DiskFull,
     /// The credentials were rejected. Stops the run.
     Auth,
     /// Nothing will work (journal broken, server unusable). Stops the run.
@@ -128,6 +191,8 @@ impl FailClass {
             Self::Changed => "changed",
             Self::Transient => "transient",
             Self::Item => "item",
+            Self::QuotaFull => "quota",
+            Self::DiskFull => "disk-full",
             Self::Auth => "auth",
             Self::Fatal => "fatal",
         }
@@ -142,6 +207,9 @@ pub struct ExecError {
     pub class: FailClass,
     /// What went wrong.
     pub message: String,
+    /// The server said the item is locked (423): who holds the lock is
+    /// looked up for the message.
+    locked: bool,
 }
 
 impl ExecError {
@@ -149,7 +217,13 @@ impl ExecError {
         Self {
             class,
             message: message.into(),
+            locked: false,
         }
+    }
+
+    fn locked(mut self) -> Self {
+        self.locked = true;
+        self
     }
 
     fn changed(message: impl Into<String>) -> Self {
@@ -345,6 +419,11 @@ impl<'a, R: Remote> Executor<'a, R> {
         let mut bulk: Vec<usize> = Vec::new();
         let mut running: FuturesUnordered<BoxFuture<'_, (Lane, Batch)>> = FuturesUnordered::new();
         let (mut transfers, mut metadata, mut bulks) = (0usize, 0usize, 0usize);
+        // Once the server's storage or the local disk is full, the uploads
+        // or downloads still to come fail at once instead of being tried:
+        // those at least as large as the smallest that didn't fit.
+        let mut full = Full::default();
+        let mut not_sent: Batch = Vec::new();
         let mut out = Outcome {
             status: Vec::new(),
             stopped: None,
@@ -367,6 +446,10 @@ impl<'a, R: Remote> Executor<'a, R> {
                         continue;
                     }
                     let op = &plan.ops[i].op;
+                    if let Some(e) = full.no_room(op) {
+                        not_sent.push((i, Err(e)));
+                        continue;
+                    }
                     match lane(op) {
                         Lane::Journal => {
                             self.emit(Event::Started { op: i });
@@ -401,28 +484,33 @@ impl<'a, R: Remote> Executor<'a, R> {
                     running.push(self.bulk_upload(plan, batch).boxed());
                 }
             }
-            if running.is_empty() {
-                break;
-            }
-            let finished = tokio::select! {
-                () = cancel.cancelled() => {
-                    out.cancelled = true;
+            let results = if not_sent.is_empty() {
+                if running.is_empty() {
                     break;
                 }
-                f = running.next() => f,
-            };
-            let Some((lane, results)) = finished else {
-                break;
-            };
-            match lane {
-                Lane::Transfer => transfers -= 1,
-                Lane::Bulk => {
-                    transfers -= 1;
-                    bulks -= 1;
+                let finished = tokio::select! {
+                    () = cancel.cancelled() => {
+                        out.cancelled = true;
+                        break;
+                    }
+                    f = running.next() => f,
+                };
+                let Some((lane, results)) = finished else {
+                    break;
+                };
+                match lane {
+                    Lane::Transfer => transfers -= 1,
+                    Lane::Bulk => {
+                        transfers -= 1;
+                        bulks -= 1;
+                    }
+                    Lane::Meta => metadata -= 1,
+                    Lane::Journal => {}
                 }
-                Lane::Meta => metadata -= 1,
-                Lane::Journal => {}
-            }
+                results
+            } else {
+                std::mem::take(&mut not_sent)
+            };
             for (i, result) in results {
                 match result {
                     Ok((up, down)) => {
@@ -437,7 +525,13 @@ impl<'a, R: Remote> Executor<'a, R> {
                             }
                         }
                     }
-                    Err(e) => {
+                    Err(mut e) => {
+                        if e.locked
+                            && let Some(path) = server_path(&plan.ops[i].op)
+                            && let Some(holder) = self.remote.lock_holder(path).await
+                        {
+                            e.message = format!("{path} is {holder} on the server");
+                        }
                         if e.class == FailClass::Changed {
                             tracing::info!(op = i, "{e}");
                         } else {
@@ -445,6 +539,16 @@ impl<'a, R: Remote> Executor<'a, R> {
                         }
                         if e.class.stops_run() && out.stopped.is_none() {
                             out.stopped = Some(e.clone());
+                        }
+                        if full.note(&plan.ops[i].op, e.class) {
+                            // Uploads waiting for a bulk batch too.
+                            bulk.retain(|&b| match full.no_room(&plan.ops[b].op) {
+                                Some(e) => {
+                                    not_sent.push((b, Err(e)));
+                                    false
+                                }
+                                None => true,
+                            });
                         }
                         self.emit(Event::Finished {
                             op: i,
@@ -762,6 +866,14 @@ impl<'a, R: Remote> Executor<'a, R> {
                             .record_upload(&f.path, state, &stored, size, checksum, vec![])
                             .await
                             .map(|()| (size, 0)),
+                        // A file locked on the server is busy, not broken.
+                        Err(msg) if msg.to_ascii_lowercase().contains("locked") => {
+                            Err(ExecError::new(
+                                FailClass::Transient,
+                                format!("uploading {}: {msg}", f.path),
+                            )
+                            .locked())
+                        }
                         Err(msg) => Err(ExecError::new(
                             FailClass::Item,
                             format!("uploading {}: {msg}", f.path),
@@ -779,10 +891,12 @@ impl<'a, R: Remote> Executor<'a, R> {
     }
 
     fn chunk_size_for(&self, size: u64) -> u64 {
-        self.opts
-            .chunk_size
-            .max(1)
-            .max(size.div_ceil(u64::from(nc_api::upload::MAX_CHUNKS as u32)))
+        adaptive_chunk_size(
+            self.opts.chunk_rate.get(),
+            self.opts.chunk_size.max(1),
+            self.opts.max_chunk_size,
+        )
+        .max(size.div_ceil(u64::from(nc_api::upload::MAX_CHUNKS as u32)))
     }
 
     async fn upload_chunked(
@@ -887,11 +1001,18 @@ impl<'a, R: Remote> Executor<'a, R> {
                     let f = file.clone();
                     let r = range.clone();
                     let data = blocking(move || read_range(&f, r)).await?;
+                    let started = std::time::Instant::now();
                     self.retry("chunk upload", || {
                         self.remote.chunk_put(session, index, data.clone())
                     })
                     .await
                     .map_err(|e| remote_error(&format!("uploading {}", session.path), &e, &[]))?;
+                    // Only whole chunks: the last one is often short.
+                    if range.end - range.start == session.chunk_size {
+                        self.opts
+                            .chunk_rate
+                            .note(session.chunk_size, started.elapsed());
+                    }
                     let now = confirmed.fetch_add(
                         range.end - range.start,
                         std::sync::atomic::Ordering::Relaxed,
@@ -904,7 +1025,11 @@ impl<'a, R: Remote> Executor<'a, R> {
                     Ok::<(), ExecError>(())
                 }
             })
-            .buffer_unordered(self.opts.parallel_chunks.max(1))
+            .buffer_unordered(chunks_at_once(
+                session.chunk_size,
+                self.opts.chunk_memory,
+                self.opts.parallel_chunks,
+            ))
             .try_collect::<()>()
             .await?;
 
@@ -1215,8 +1340,57 @@ fn journal_error(e: journal::Error) -> ExecError {
 }
 
 /// Map a server error. Statuses in `changed` mean "not what the plan saw".
+/// The smallest upload the server had no room for, and the smallest
+/// download the disk had no room for, in this run.
+#[derive(Debug, Default)]
+struct Full {
+    server: Option<u64>,
+    disk: Option<u64>,
+}
+
+impl Full {
+    /// Note a failure of `op`. True if the server just got fuller.
+    fn note(&mut self, op: &Op, class: FailClass) -> bool {
+        let (slot, size) = match (op, class) {
+            (Op::Upload { local, .. }, FailClass::QuotaFull) => (&mut self.server, local.size),
+            (Op::Download { remote, .. }, FailClass::DiskFull) => (&mut self.disk, remote.size),
+            _ => return false,
+        };
+        if slot.is_some_and(|s| s <= size) {
+            return false;
+        }
+        *slot = Some(size);
+        class == FailClass::QuotaFull
+    }
+
+    /// The failure for `op` if it can't fit either, without trying it.
+    fn no_room(&self, op: &Op) -> Option<ExecError> {
+        match op {
+            Op::Upload { local, .. } if self.server.is_some_and(|s| local.size >= s) => {
+                Some(ExecError::new(
+                    FailClass::QuotaFull,
+                    "not uploaded: your storage on the server is full",
+                ))
+            }
+            Op::Download { remote, .. } if self.disk.is_some_and(|s| remote.size >= s) => Some(
+                ExecError::new(FailClass::DiskFull, "not downloaded: the disk is full"),
+            ),
+            _ => None,
+        }
+    }
+}
+
 fn remote_error(what: &str, e: &nc_api::Error, changed: &[u16]) -> ExecError {
+    if e.is_maintenance() {
+        // Nothing will work until it's over: stop, and try again later.
+        return ExecError::new(
+            FailClass::Fatal,
+            format!("{what}: the server is in maintenance mode"),
+        );
+    }
     let class = match e.status() {
+        _ if e.is_disk_full() => FailClass::DiskFull,
+        _ if e.is_quota_exceeded() => FailClass::QuotaFull,
         Some(s) if changed.contains(&s) || s == 412 => FailClass::Changed,
         _ => match e.class() {
             nc_api::ErrorClass::Transient => FailClass::Transient,
@@ -1225,7 +1399,26 @@ fn remote_error(what: &str, e: &nc_api::Error, changed: &[u16]) -> ExecError {
             nc_api::ErrorClass::Fatal => FailClass::Fatal,
         },
     };
-    ExecError::new(class, format!("{what}: {e}"))
+    let err = ExecError::new(class, format!("{what}: {e}"));
+    if e.is_locked() { err.locked() } else { err }
+}
+
+/// Chunks of `chunk_size` sent at a time within `memory`, at most `most`.
+fn chunks_at_once(chunk_size: u64, memory: u64, most: usize) -> usize {
+    usize::try_from(memory / chunk_size.max(1))
+        .unwrap_or(usize::MAX)
+        .clamp(1, most.max(1))
+}
+
+/// The server item an op writes to, for looking up a lock on it.
+fn server_path(op: &Op) -> Option<&SyncPath> {
+    match op {
+        Op::Upload { path, .. } | Op::MkdirRemote { path } | Op::DeleteRemote { path, .. } => {
+            Some(path)
+        }
+        Op::MoveRemote { from, .. } => Some(from),
+        _ => None,
+    }
 }
 
 fn io_error(what: &str, path: &Path, e: &io::Error) -> ExecError {
@@ -1234,6 +1427,7 @@ fn io_error(what: &str, path: &Path, e: &io::Error) -> ExecError {
         io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory => {
             FailClass::Changed
         }
+        _ if nc_api::error::is_disk_full(e) => FailClass::DiskFull,
         _ => FailClass::Item,
     };
     ExecError::new(class, format!("{what} {}: {e}", path.display()))
@@ -1358,13 +1552,7 @@ fn delete_local(
     match trash {
         Trash::System => {
             if let Err(e) = platform::move_to_trash(path) {
-                tracing::warn!("{e}; deleting it instead (the server keeps it in its trash bin)");
-                let r = if meta.is_dir() {
-                    std::fs::remove_dir_all(path)
-                } else {
-                    std::fs::remove_file(path)
-                };
-                r.map_err(|e| io_error("deleting", path, &e))?;
+                delete_without_trash(path, meta.is_dir(), &e.to_string())?;
             }
         }
         Trash::Folder(dir) => {
@@ -1378,6 +1566,30 @@ fn delete_local(
         }
     }
     Ok(())
+}
+
+/// What to do when the trash refuses `path` (no trash on that volume, or
+/// the item is in use). A file the guard found unchanged is deleted: the
+/// server keeps it in its trash bin. A folder is deleted only if it's
+/// empty. Whatever is inside may have arrived after the scan and never
+/// reached the server, so it's left in place with an error instead.
+fn delete_without_trash(path: &Path, is_dir: bool, why: &str) -> Result<(), ExecError> {
+    if !is_dir {
+        tracing::warn!("{why}; deleting it instead (the server keeps it in its trash bin)");
+        return std::fs::remove_file(path).map_err(|e| io_error("deleting", path, &e));
+    }
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ExecError::new(
+            FailClass::Item,
+            format!(
+                "{} was deleted on the server, but it couldn't be moved to the trash \
+                 ({why}) and it isn't empty, so it was left in place",
+                path.display()
+            ),
+        )),
+    }
 }
 
 /// Recover from a crash between placing a download and recording it: record
@@ -1472,4 +1684,61 @@ fn run_is_send(e: &Executor<'_, crate::remote::DavRemote>, p: &Plan) {
     let held = BTreeSet::new();
     let c = CancellationToken::new();
     send(e.run(p, &held, &c));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_grow_with_the_upload_rate() {
+        let mib = 1 << 20;
+        let (min, max) = (10 * mib, 64 * mib);
+        assert_eq!(adaptive_chunk_size(None, min, max), min);
+        // 0.5 MiB/s: 5 MiB in 10 s, so the smallest.
+        assert_eq!(adaptive_chunk_size(Some(0.5 * mib as f64), min, max), min);
+        // 3.3 MiB/s: 33 MiB, rounded down to whole MiB.
+        assert_eq!(
+            adaptive_chunk_size(Some(3.3 * mib as f64), min, max),
+            33 * mib
+        );
+        assert_eq!(adaptive_chunk_size(Some(1e12), min, max), max);
+        assert_eq!(adaptive_chunk_size(Some(f64::INFINITY), min, max), max);
+
+        let rate = ChunkRate::default();
+        rate.note(10 * mib, Duration::from_secs(1));
+        assert_eq!(rate.get(), Some(10.0 * mib as f64));
+        rate.note(10 * mib, Duration::from_secs(2));
+        assert_eq!(rate.get(), Some(8.5 * mib as f64));
+        // A chunk that took no measurable time doesn't divide by zero.
+        rate.note(mib, Duration::ZERO);
+        assert!(rate.get().unwrap().is_finite());
+
+        // Larger chunks, fewer at a time, within the memory budget.
+        assert_eq!(chunks_at_once(10 * mib, 64 * mib, 3), 3);
+        assert_eq!(chunks_at_once(32 * mib, 64 * mib, 3), 2);
+        assert_eq!(chunks_at_once(64 * mib, 64 * mib, 3), 1);
+        assert_eq!(chunks_at_once(100 * mib, 64 * mib, 3), 1);
+    }
+
+    #[test]
+    fn without_a_trash_only_files_and_empty_folders_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, b"x").unwrap();
+        delete_without_trash(&file, false, "no trash").unwrap();
+        assert!(!file.exists());
+
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        delete_without_trash(&empty, true, "no trash").unwrap();
+        assert!(!empty.exists());
+
+        let full = dir.path().join("full");
+        std::fs::create_dir(&full).unwrap();
+        std::fs::write(full.join("new.txt"), b"not on the server").unwrap();
+        let err = delete_without_trash(&full, true, "no trash").unwrap_err();
+        assert_eq!(err.class, FailClass::Item);
+        assert!(full.join("new.txt").exists());
+    }
 }

@@ -81,6 +81,7 @@ impl Fixture {
             local_unknown: &[],
             remote: &self.remote,
             remote_unknown: &[],
+            local_kept: &[],
             remote_scope_permissions: "RGDNVCK",
             journal_total: self.base.len(),
         }

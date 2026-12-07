@@ -1,0 +1,58 @@
+[package]
+name = "bettersync-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: fuzzing needs a nightly toolchain, the main build
+# doesn't. See fuzz/README.md.
+[workspace]
+members = ["."]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+nc-api = { path = "../crates/nc-api", features = ["fuzzing"] }
+sync-path = { path = "../crates/sync-path" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "listing"
+path = "fuzz_targets/listing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "error_body"
+path = "fuzz_targets/error_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "href"
+path = "fuzz_targets/href.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_path"
+path = "fuzz_targets/sync_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_name"
+path = "fuzz_targets/local_name.rs"
+test = false
+doc = false
+bench = false

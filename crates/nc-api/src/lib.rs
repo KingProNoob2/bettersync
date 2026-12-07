@@ -20,6 +20,9 @@ pub mod push;
 pub mod retry;
 pub mod upload;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz;
 mod http;
 mod tls;
 mod xml;

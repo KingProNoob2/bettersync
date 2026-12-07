@@ -15,7 +15,7 @@ use reqwest::{Method, StatusCode};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::io::StreamReader;
 
-use crate::client::{Client, decode_path, normalize_path};
+use crate::client::{Client, decode_path, normalize_path, split_path};
 use crate::error::{self, Error, Result};
 use crate::xml::{self, RawResponse};
 
@@ -84,7 +84,7 @@ impl Entry {
             .find(|c| c.algorithm.eq_ignore_ascii_case(algorithm))
     }
 
-    fn from_raw(raw: RawResponse, prefix: &str) -> Result<Self> {
+    pub(crate) fn from_raw(raw: RawResponse, prefix: &str) -> Result<Self> {
         let path = href_to_path(&raw.href, prefix)?;
         let p = raw.props;
         let kind = if p.is_collection {
@@ -236,6 +236,36 @@ pub struct Lock {
     pub timeout: Option<i64>,
     /// The lock token, for WebDAV locks.
     pub token: Option<String>,
+}
+
+impl Lock {
+    /// Who holds it, for the user: "locked by Ann", or "open in Nextcloud
+    /// Office by Ann" for a user who opened the file in an online editor,
+    /// or "open in Nextcloud Office" for a lock the app itself holds.
+    pub fn holder(&self) -> String {
+        let display = self.owner_display_name.as_deref().filter(|n| !n.is_empty());
+        let app_name = |id: &str| -> String {
+            match id {
+                "richdocuments" => "Nextcloud Office".into(),
+                "onlyoffice" => "ONLYOFFICE".into(),
+                "text" => "Nextcloud Text".into(),
+                other => other.into(),
+            }
+        };
+        match self.owner_type {
+            LockOwnerType::App => {
+                let app = display.map_or_else(|| app_name(&self.owner), str::to_owned);
+                format!("open in {app}")
+            }
+            LockOwnerType::User | LockOwnerType::Token => {
+                let who = display.unwrap_or(&self.owner);
+                match self.editor.as_deref().filter(|e| !e.is_empty()) {
+                    Some(editor) => format!("open in {} by {who}", app_name(editor)),
+                    None => format!("locked by {who}"),
+                }
+            }
+        }
+    }
 }
 
 /// Who holds a [`Lock`].
@@ -525,24 +555,36 @@ pub(crate) fn apply_write_headers(
 }
 
 /// Turn a PROPFIND href into a path relative to the user's root.
-fn href_to_path(href: &str, prefix: &str) -> Result<String> {
+pub(crate) fn href_to_path(href: &str, prefix: &str) -> Result<String> {
     // Some proxies return absolute URLs.
     let path_part = match url::Url::parse(href) {
         Ok(u) => u.path().to_owned(),
         Err(_) => href.to_owned(),
     };
-    let decoded = decode_path(&path_part);
-    let with_slash = if decoded.ends_with('/') {
-        decoded.clone()
-    } else {
-        format!("{decoded}/")
-    };
-    let rest = with_slash.strip_prefix(prefix).ok_or_else(|| {
+    // Decode each segment on its own: an encoded `/` (`%2F`) must not split
+    // a name, and a `.` or `..` must not climb out of where the server put
+    // the item. Nextcloud allows neither in a name.
+    let outside = || {
         Error::InvalidResponse(format!(
             "href {href:?} is outside the user's files ({prefix:?})"
         ))
-    })?;
-    Ok(normalize_path(rest))
+    };
+    let mut segments = split_path(&path_part).map(decode_path);
+    for want in split_path(prefix) {
+        if segments.next().as_deref() != Some(want) {
+            return Err(outside());
+        }
+    }
+    let rest: Vec<String> = segments.collect();
+    if let Some(bad) = rest
+        .iter()
+        .find(|s| s.contains('/') || *s == "." || *s == "..")
+    {
+        return Err(Error::InvalidResponse(format!(
+            "href {href:?} has an invalid name: {bad:?}"
+        )));
+    }
+    Ok(rest.join("/"))
 }
 
 /// ETags are quoted in headers and XML; store them without quotes.
@@ -580,6 +622,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lock_holders() {
+        let lock = |owner: &str, display: Option<&str>, ty, editor: Option<&str>| Lock {
+            owner: owner.into(),
+            owner_display_name: display.map(Into::into),
+            owner_type: ty,
+            editor: editor.map(Into::into),
+            time: None,
+            timeout: None,
+            token: None,
+        };
+        use LockOwnerType::{App, Token, User};
+        assert_eq!(
+            lock("ann", Some("Ann"), User, None).holder(),
+            "locked by Ann"
+        );
+        assert_eq!(lock("ann", None, User, None).holder(), "locked by ann");
+        assert_eq!(
+            lock("ann", Some("Ann"), User, Some("richdocuments")).holder(),
+            "open in Nextcloud Office by Ann"
+        );
+        assert_eq!(
+            lock("richdocuments", None, App, None).holder(),
+            "open in Nextcloud Office"
+        );
+        assert_eq!(
+            lock("richdocuments", Some("Collabora"), App, None).holder(),
+            "open in Collabora"
+        );
+        assert_eq!(
+            lock("bob", Some("Bob"), Token, None).holder(),
+            "locked by Bob"
+        );
+    }
+
+    #[test]
     fn hrefs_to_paths() {
         let p = "/remote.php/dav/files/alice/";
         assert_eq!(href_to_path("/remote.php/dav/files/alice/", p).unwrap(), "");
@@ -601,6 +678,12 @@ mod tests {
             "Ünï"
         );
         assert!(href_to_path("/remote.php/dav/files/bob/x", p).is_err());
+        assert!(href_to_path("/remote.php/dav/files/alicex/y", p).is_err());
+        // Encoded slashes and dot names would put the item somewhere else.
+        assert!(href_to_path("/remote.php/dav/files/alice/a%2Fb", p).is_err());
+        assert!(href_to_path("/remote.php/dav/files/alice/%2E%2E/bob/x", p).is_err());
+        assert!(href_to_path("/remote.php/dav/files/alice/a/%2e", p).is_err());
+        assert!(href_to_path("/remote.php/dav/files/alice%2Fx/y", p).is_err());
     }
 
     #[test]

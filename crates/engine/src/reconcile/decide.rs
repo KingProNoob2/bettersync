@@ -214,6 +214,14 @@ impl Decider<'_, '_> {
         if self.frozen(n) {
             return false;
         }
+        if gone_on == Side::Remote
+            && self.g.nodes[n]
+                .local
+                .is_some_and(|l| self.input.local_kept.contains(&l.path))
+        {
+            self.problem[n] = Some(ProblemKind::HoldsUnsyncable);
+            return false;
+        }
         let other = gone_on.other();
         let node = &self.g.nodes[n];
         if node.present(other) {
@@ -314,7 +322,7 @@ impl Decider<'_, '_> {
                 continue;
             };
             let key = if ci {
-                place.name.to_lowercase()
+                sync_path::case_fold(&place.name)
             } else {
                 place.name.clone()
             };
@@ -404,9 +412,21 @@ impl Decider<'_, '_> {
             };
             let needs_local_name =
                 node.local.is_none() || node.local_place.as_ref() != Some(&place);
+            if needs_local_name && sync_path::name_too_long(&place.name) {
+                self.problem[n] = Some(ProblemKind::InvalidName(sync_path::NameProblem::TooLong));
+                continue;
+            }
             if self.opts.windows_names
                 && needs_local_name
                 && let Some(problem) = sync_path::portable_name_problem(&place.name)
+            {
+                self.problem[n] = Some(ProblemKind::InvalidName(problem));
+                continue;
+            }
+            let needs_remote_name =
+                node.remote.is_none() || node.remote_place.as_ref() != Some(&place);
+            if needs_remote_name
+                && let Some(problem) = self.opts.server_names.and_then(|r| r.problem(&place.name))
             {
                 self.problem[n] = Some(ProblemKind::InvalidName(problem));
                 continue;

@@ -29,10 +29,10 @@ use tokio_util::sync::CancellationToken;
 use crate::backend::{Backend, ConnectError, DavBackend};
 use crate::config::{Account, Config, FolderConfig};
 use crate::conflicts::{self, Resolution, Resolved};
-use crate::exec::{Event, OpStatus, PlannedTransfer};
+use crate::exec::{Event, FailClass, OpStatus, PlannedTransfer};
 use crate::ignore::IgnoreRules;
 use crate::reconcile::{Guard, Op};
-use crate::runner::{FolderRunner, RunnerEvent, RunnerOptions};
+use crate::runner::{FolderRunner, RunEnd, RunnerEvent, RunnerOptions};
 use crate::selective::{self, ExcludeCheck, LocalCopy, Subfolder};
 use crate::sync::{Folder, Report, op_path};
 use crate::watch::{LocalWatcher, Trigger};
@@ -145,6 +145,11 @@ pub struct FolderStatus {
     pub conflicts: usize,
     /// Paths that failed and are retried later.
     pub errors: usize,
+    /// Of those, uploads that failed because the user's storage on the
+    /// server is full.
+    pub server_full: usize,
+    /// Of those, downloads that failed because the disk here is full.
+    pub disk_full: usize,
     /// New large server folders waiting for the user to include them.
     pub waiting: usize,
     /// A safety check stopped the last run; nothing was changed. The user
@@ -152,6 +157,142 @@ pub struct FolderStatus {
     pub guard: Option<Guard>,
     /// Transfers running now.
     pub transfers: Vec<Transfer>,
+    /// Items that aren't synced until something about them changes (a
+    /// name, a permission, a clash), at most [`NOT_SYNCED_SHOWN`] of them.
+    /// Unlike errors, nothing here is retried.
+    pub not_synced: Vec<NotSynced>,
+    /// How many there are in all.
+    pub not_synced_total: usize,
+}
+
+/// How many [`FolderStatus::not_synced`] entries are published.
+pub const NOT_SYNCED_SHOWN: usize = 200;
+
+/// An item that isn't synced, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotSynced {
+    /// Where, as the user sees it (`/dir/name`).
+    pub path: String,
+    /// Whether it's only local, only on the server, or both.
+    pub side: NotSyncedSide,
+    /// Why, for the user.
+    pub why: String,
+}
+
+/// Where a [`NotSynced`] item is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSyncedSide {
+    /// On this computer.
+    Local,
+    /// On the server.
+    Server,
+    /// On both, or it's about the pair (a clash, a permission).
+    Both,
+}
+
+/// The scanner's and the server's not-synced items, kept between runs
+/// that only look at part of the folder.
+#[derive(Debug, Default, Clone)]
+struct NotSyncedParts {
+    /// From the reconciler. A run only sees the problems where it looked.
+    plan: Vec<PlanProblem>,
+    /// From the scanner, with the path that places them.
+    local: Vec<(SyncPath, NotSynced)>,
+    /// From server listings, with the directory listing them.
+    remote: Vec<(SyncPath, NotSynced)>,
+}
+
+/// A reconciler problem, with where it is on each side.
+#[derive(Debug, Clone)]
+struct PlanProblem {
+    path: SyncPath,
+    local: Option<SyncPath>,
+    remote: Option<SyncPath>,
+    shown: NotSynced,
+}
+
+impl NotSyncedParts {
+    fn update(&mut self, report: &Report) {
+        // A scan replaces what it found under the folders it scanned.
+        let scanned = |p: &SyncPath| {
+            report
+                .scanned_roots
+                .iter()
+                .any(|r| r == p || r.is_ancestor_of(p))
+        };
+        let listed = |p: &SyncPath| {
+            p.parent()
+                .is_some_and(|dir| report.listed_dirs.contains(&dir))
+        };
+        // The reconciler's problems: a run replaces those it could see, on
+        // a side it looked at. (A targeted run, or a server folder that
+        // didn't change, doesn't see the others again.)
+        let new: Vec<PlanProblem> = report
+            .plan
+            .problems
+            .iter()
+            .map(|p| PlanProblem {
+                path: p.path.clone(),
+                local: p.local.clone(),
+                remote: p.remote.clone(),
+                shown: NotSynced {
+                    path: p.path.to_string(),
+                    side: match (&p.local, &p.remote) {
+                        (Some(_), None) => NotSyncedSide::Local,
+                        (None, Some(_)) => NotSyncedSide::Server,
+                        _ => NotSyncedSide::Both,
+                    },
+                    why: p.kind.to_string(),
+                },
+            })
+            .collect();
+        self.plan.retain(|old| {
+            let seen = old.local.as_ref().is_some_and(&scanned)
+                || old.remote.as_ref().is_some_and(&listed);
+            !seen && !new.iter().any(|n| n.path == old.path)
+        });
+        self.plan.extend(new);
+        self.plan.sort_by(|a, b| a.path.cmp(&b.path));
+        self.local.retain(|(p, _)| !scanned(p));
+        self.local.extend(report.local_problems.iter().map(|p| {
+            (
+                p.path().clone(),
+                NotSynced {
+                    path: p.shown_path(),
+                    side: NotSyncedSide::Local,
+                    why: p.describe(),
+                },
+            )
+        }));
+        // A listing replaces what it found in that directory.
+        self.remote
+            .retain(|(dir, _)| !report.listed_dirs.contains(dir));
+        self.remote
+            .extend(report.remote_unusable.iter().map(|(dir, u)| {
+                (
+                    dir.clone(),
+                    NotSynced {
+                        path: u
+                            .path
+                            .as_ref()
+                            .map_or_else(|| format!("/{}", u.server_path), ToString::to_string),
+                        side: NotSyncedSide::Server,
+                        why: u.why.clone(),
+                    },
+                )
+            }));
+    }
+
+    fn apply(&self, status: &mut FolderStatus) {
+        let all = self
+            .plan
+            .iter()
+            .map(|p| &p.shown)
+            .chain(self.local.iter().map(|(_, n)| n))
+            .chain(self.remote.iter().map(|(_, n)| n));
+        status.not_synced_total = self.plan.len() + self.local.len() + self.remote.len();
+        status.not_synced = all.take(NOT_SYNCED_SHOWN).cloned().collect();
+    }
 }
 
 /// What a folder is doing.
@@ -165,6 +306,8 @@ pub enum SyncState {
     Syncing,
     /// Paused by the user.
     Paused,
+    /// Held back to save power ("the battery is low"); goes on by itself.
+    Held(String),
     /// The last attempt failed (often: no network); it's tried again.
     Retrying(String),
     /// The account needs to log in again.
@@ -261,7 +404,11 @@ impl EngineStatus {
             Overall::Syncing
         } else if any(&|f| matches!(f.state, SyncState::Retrying(_))) {
             Overall::Offline
-        } else if self.folders.iter().all(|f| f.state == SyncState::Paused) {
+        } else if self
+            .folders
+            .iter()
+            .all(|f| matches!(f.state, SyncState::Paused | SyncState::Held(_)))
+        {
             Overall::Paused
         } else {
             Overall::Synced
@@ -699,6 +846,7 @@ struct Slot<R> {
     planned: HashMap<usize, PlannedTransfer>,
     running: BTreeMap<usize, Transfer>,
     conflict_paths: BTreeSet<SyncPath>,
+    not_synced: NotSyncedParts,
     /// Use size and modification time on the first run (a folder adopted
     /// without the official client's journal).
     adopt: bool,
@@ -735,6 +883,10 @@ fn folder_status(account: &Account, f: &FolderConfig) -> FolderStatus {
         waiting: 0,
         guard: None,
         transfers: Vec::new(),
+        not_synced: Vec::new(),
+        not_synced_total: 0,
+        server_full: 0,
+        disk_full: 0,
     }
 }
 
@@ -898,6 +1050,7 @@ impl<B: Backend> Shared<B> {
             planned: HashMap::new(),
             running: BTreeMap::new(),
             conflict_paths: BTreeSet::new(),
+            not_synced: NotSyncedParts::default(),
             adopt,
         };
         if !folder.paused {
@@ -1339,10 +1492,13 @@ impl<B: Backend> FolderTask<B> {
         let (ev_tx, ev_rx) = unbounded_channel();
         let events = self.handle_events(ev_rx, &journal);
         // Boxed, as in `resolve`.
-        let run: futures::future::BoxFuture<'_, ()> =
+        let run: futures::future::BoxFuture<'_, RunEnd> =
             Box::pin(runner.run(triggers, Some(ev_tx), &self.cancel));
-        tokio::join!(run, events);
-        Ok(())
+        match tokio::join!(run, events).0 {
+            RunEnd::Cancelled => Ok(()),
+            // The password was revoked or expired after connecting.
+            RunEnd::NeedsLogin(m) => Err(SyncState::NeedsLogin(m)),
+        }
     }
 
     async fn handle_events(&self, mut rx: UnboundedReceiver<RunnerEvent>, journal: &Journal) {
@@ -1362,6 +1518,8 @@ impl<B: Backend> FolderTask<B> {
                         retry_in.as_secs()
                     )));
                 }
+                RunnerEvent::Held { why } => self.set(SyncState::Held(why)),
+                RunnerEvent::Resumed => self.set(SyncState::Idle),
                 RunnerEvent::Guard(guard) => {
                     self.shared.update(&id, self.generation, |slot| {
                         slot.status.guard = Some(guard.clone());
@@ -1441,7 +1599,7 @@ impl<B: Backend> FolderTask<B> {
                             continue;
                         }
                     },
-                    OpStatus::Failed(e) if e.class != crate::exec::FailClass::Changed => {
+                    OpStatus::Failed(e) if e.class != FailClass::Changed => {
                         ActivityKind::Failed(e.to_string())
                     }
                     _ => continue,
@@ -1477,6 +1635,8 @@ impl<B: Backend> FolderTask<B> {
                     .cloned(),
             );
             slot.conflict_paths = counts.conflict_paths;
+            slot.not_synced.update(report);
+            slot.not_synced.apply(&mut slot.status);
             slot.planned.clear();
             slot.running.clear();
             slot.adopt = false;
@@ -1499,17 +1659,23 @@ impl<B: Backend> FolderTask<B> {
 struct Counts {
     conflict_paths: BTreeSet<SyncPath>,
     errors: usize,
+    server_full: usize,
+    disk_full: usize,
     waiting: usize,
 }
 
 impl Counts {
     fn read(journal: &Journal) -> Self {
+        let errors = journal.errors().unwrap_or_default();
+        let of_class = |c: FailClass| errors.iter().filter(|e| e.class == c.as_str()).count();
         Self {
             conflict_paths: journal
                 .conflicts()
                 .map(|c| c.into_iter().map(|c| c.path).collect())
                 .unwrap_or_default(),
-            errors: journal.errors().map_or(0, |e| e.len()),
+            errors: errors.len(),
+            server_full: of_class(FailClass::QuotaFull),
+            disk_full: of_class(FailClass::DiskFull),
             waiting: journal.selective().map_or(0, |s| {
                 s.iter()
                     .filter(|e| e.selection == Selection::Undecided)
@@ -1521,6 +1687,8 @@ impl Counts {
     fn apply(&self, status: &mut FolderStatus) {
         status.conflicts = self.conflict_paths.len();
         status.errors = self.errors;
+        status.server_full = self.server_full;
+        status.disk_full = self.disk_full;
         status.waiting = self.waiting;
     }
 }

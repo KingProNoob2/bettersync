@@ -4,8 +4,10 @@
 //! The scope directory is always listed. Below it, a directory whose ETag
 //! and file id match the journal is unchanged, contents included (a
 //! directory's ETag changes whenever anything inside it does), so its
-//! subtree is filled in from the journal without a request. Everything else
-//! is listed, up to [`MAX_CONCURRENT_LISTINGS`] at a time.
+//! subtree is as in the journal and isn't requested. It is only named in
+//! [`RemoteSnapshot::unchanged`]: [`crate::reconcile::trim`] fills in from
+//! the journal what the reconciler needs of it. Everything else is listed,
+//! up to [`MAX_CONCURRENT_LISTINGS`] at a time.
 //!
 //! A listing that fails makes that directory *unknown*: the reconciler
 //! leaves everything in it alone. It is never treated as empty.
@@ -26,10 +28,20 @@ pub const MAX_CONCURRENT_LISTINGS: usize = 8;
 pub struct RemoteSnapshot {
     /// The scope directory itself (its ETag and permissions).
     pub scope: RemoteItem,
-    /// Everything strictly inside the scope, sorted by path.
+    /// Everything strictly inside the scope that was listed, sorted by
+    /// path. Not what is inside [`unchanged`](Self::unchanged) folders.
     pub items: Vec<RemoteItem>,
-    /// Directories whose contents are unknown (their listing failed).
+    /// Folders whose contents are as in the journal (their ETag didn't
+    /// change), sorted. Each is in `items`; nothing inside it is.
+    pub unchanged: Vec<SyncPath>,
+    /// Paths whose state on the server is unknown: directories whose
+    /// listing failed, and the places of items that can't be synced.
     pub unknown: Vec<SyncPath>,
+    /// Server items that can't be synced, with the directory they're in.
+    pub unusable: Vec<(SyncPath, crate::remote::Unusable)>,
+    /// Directories actually listed this time (the others were unchanged
+    /// and filled in from the journal).
+    pub listed_dirs: Vec<SyncPath>,
     /// Directories listed (requests made).
     pub listed: usize,
 }
@@ -57,7 +69,10 @@ pub async fn discover<R: Remote>(
     let mut snap = RemoteSnapshot {
         scope: first.dir.clone(),
         items: Vec::new(),
+        unchanged: Vec::new(),
         unknown: Vec::new(),
+        unusable: Vec::new(),
+        listed_dirs: Vec::new(),
         listed: 1,
     };
     let mut pending = Vec::new();
@@ -85,12 +100,13 @@ pub async fn discover<R: Remote>(
         }
     }
     snap.items.sort_by(|a, b| a.path.cmp(&b.path));
+    snap.unchanged.sort();
     snap.unknown.sort();
     Ok(snap)
 }
 
-/// Add a listing's children; queue the changed directories, fill the
-/// unchanged ones from the journal.
+/// Add a listing's children; queue the changed directories, note the
+/// unchanged ones.
 fn take_listing(
     journal: &Journal,
     listing: crate::remote::Listing,
@@ -98,23 +114,20 @@ fn take_listing(
     snap: &mut RemoteSnapshot,
     pending: &mut Vec<SyncPath>,
 ) -> Result<(), journal::Error> {
-    if !listing.unusable.is_empty() {
-        tracing::warn!(
-            dir = %listing.dir.path,
-            names = ?listing.unusable,
-            "server items that can't be synced; leaving the folder alone"
-        );
-        snap.unknown.push(listing.dir.path.clone());
-        return Ok(());
+    snap.listed_dirs.push(listing.dir.path.clone());
+    // Each one freezes only the place it would have: its siblings sync.
+    // One with no usable name has no place here.
+    for u in listing.unusable {
+        tracing::warn!(item = %u.server_path, why = %u.why, "server item that can't be synced");
+        if let Some(p) = &u.path {
+            snap.unknown.push(p.clone());
+        }
+        snap.unusable.push((listing.dir.path.clone(), u));
     }
     for child in listing.children {
         if child.kind == Kind::Dir && !excluded.iter().any(|e| e == &child.path) {
             if unchanged(journal, &child)? {
-                for item in journal.descendants(&child.path)? {
-                    if let Some(r) = remote_item(&item) {
-                        snap.items.push(r);
-                    }
-                }
+                snap.unchanged.push(child.path.clone());
             } else {
                 pending.push(child.path.clone());
             }
@@ -131,19 +144,4 @@ fn unchanged(journal: &Journal, dir: &RemoteItem) -> Result<bool, journal::Error
                 !r.etag.is_empty() && r.etag == dir.etag && r.file_id == dir.file_id
             })
     }))
-}
-
-/// The server item a journal row stands for (it was unchanged).
-fn remote_item(item: &journal::Item) -> Option<RemoteItem> {
-    let r = item.remote.as_ref()?;
-    Some(RemoteItem {
-        path: item.path.clone(),
-        kind: item.kind,
-        file_id: r.file_id.clone(),
-        etag: r.etag.clone(),
-        mtime: r.mtime,
-        size: r.size,
-        permissions: r.permissions.clone(),
-        checksum: item.checksum.clone(),
-    })
 }

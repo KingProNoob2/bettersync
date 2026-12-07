@@ -47,7 +47,8 @@ impl RetryPolicy {
         half + half.mul_f64(fastrand::f64())
     }
 
-    /// Run `op`, retrying transient errors. A server's `Retry-After` is
+    /// Run `op`, retrying transient errors (but not maintenance mode, which
+    /// lasts minutes at least). A server's `Retry-After` is
     /// honoured when it asks for longer than our own delay (capped at
     /// `max_delay`). Only use this for idempotent operations.
     pub async fn run<T, F, Fut>(&self, what: &str, mut op: F) -> Result<T>
@@ -59,7 +60,11 @@ impl RetryPolicy {
         loop {
             match op().await {
                 Ok(v) => return Ok(v),
-                Err(err) if err.is_transient() && attempt + 1 < self.max_attempts => {
+                Err(err)
+                    if err.is_transient()
+                        && !err.is_maintenance()
+                        && attempt + 1 < self.max_attempts =>
+                {
                     let delay = self.delay_for(&err, attempt);
                     tracing::warn!(%err, attempt = attempt + 1, ?delay, "{what} failed, retrying");
                     tokio::time::sleep(delay).await;

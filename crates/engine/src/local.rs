@@ -101,6 +101,33 @@ pub enum Problem {
 }
 
 impl Problem {
+    /// The item, for the user: `/dir/name`.
+    pub fn shown_path(&self) -> String {
+        match self {
+            Problem::InvalidName { parent, name, .. } if parent.is_root() => format!("/{name}"),
+            Problem::InvalidName { parent, name, .. } => format!("{parent}/{name}"),
+            other => other.path().to_string(),
+        }
+    }
+
+    /// What's wrong, for the user.
+    pub fn describe(&self) -> String {
+        match self {
+            Problem::Unreadable { message, .. } => {
+                format!("this folder couldn't be read: {message}")
+            }
+            Problem::Stat { message, .. } => format!("this file couldn't be read: {message}"),
+            Problem::InvalidName { error, .. } => format!("its name can't be synced: {error}"),
+            Problem::Symlink { .. } => "symbolic links aren't synced".to_owned(),
+            Problem::Special { .. } => {
+                "special files (sockets, pipes, devices) aren't synced".to_owned()
+            }
+            Problem::NormalizationClash { .. } => {
+                "two names here differ only in their Unicode form; neither is synced".to_owned()
+            }
+        }
+    }
+
     /// The path the problem is about (the parent for invalid names).
     pub fn path(&self) -> &SyncPath {
         match self {
@@ -185,6 +212,9 @@ pub struct ScanOptions {
     /// Worker threads. Listing directories is latency-bound, so more threads
     /// than cores can help on network and spinning disks.
     pub threads: usize,
+    /// How many entries to expect (the journal knows): room for them is
+    /// made up front, instead of growing the list by doubling. Only a hint.
+    pub expected: usize,
 }
 
 impl Default for ScanOptions {
@@ -192,6 +222,7 @@ impl Default for ScanOptions {
         let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
         Self {
             threads: cores.clamp(2, 16),
+            expected: 0,
         }
     }
 }
@@ -236,7 +267,10 @@ pub fn scan(
         .thread_name(|i| format!("scanner-{i}"))
         .build()
         .map_err(|e| ScanError::Threads(e.to_string()))?;
-    let out = Collector::default();
+    let out = Collector {
+        entries: Mutex::new(Vec::with_capacity(opts.expected)),
+        ..Collector::default()
+    };
     let walker = Walker {
         root,
         rules,

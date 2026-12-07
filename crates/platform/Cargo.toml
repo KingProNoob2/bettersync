@@ -1,6 +1,6 @@
 [package]
 name = "platform"
-description = "OS-specific helpers: app directories, logging, the keychain, the trash and filesystem probes."
+description = "OS-specific helpers: app directories, logging, the keychain, the trash, filesystem probes and the power source."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

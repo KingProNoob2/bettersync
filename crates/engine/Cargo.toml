@@ -33,6 +33,8 @@ uuid.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 testkit.workspace = true
+# examples/bench.rs: logs with BETTERSYNC_LOG.
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

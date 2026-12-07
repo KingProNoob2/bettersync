@@ -56,7 +56,14 @@ pub(crate) fn overall(s: &EngineStatus) -> String {
                 "Syncing…".into()
             }
         }
-        Overall::Paused => "Paused".into(),
+        Overall::Paused => s
+            .folders
+            .iter()
+            .find_map(|f| match &f.state {
+                SyncState::Held(why) => Some(format!("Waiting: {why}")),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Paused".into()),
         Overall::Offline => "Can't reach the server".into(),
         Overall::Conflict => {
             if conflicts == 1 {
@@ -76,7 +83,9 @@ pub(crate) fn folder_state(f: &FolderStatus) -> String {
     }
     match &f.state {
         SyncState::Starting => "Starting…".into(),
-        SyncState::Idle if f.conflicts > 0 || f.errors > 0 => {
+        SyncState::Idle if f.server_full > 0 => "Your server storage is full".into(),
+        SyncState::Idle if f.disk_full > 0 => "The disk is full".into(),
+        SyncState::Idle if f.conflicts > 0 || f.errors > 0 || f.not_synced_total > 0 => {
             "Synced, except the items below".into()
         }
         SyncState::Idle => match f.last_synced {
@@ -85,6 +94,7 @@ pub(crate) fn folder_state(f: &FolderStatus) -> String {
         },
         SyncState::Syncing => "Syncing…".into(),
         SyncState::Paused => "Paused".into(),
+        SyncState::Held(why) => format!("Waiting to sync: {why}"),
         SyncState::Retrying(m) | SyncState::NeedsLogin(m) | SyncState::Error(m) => m.clone(),
     }
 }

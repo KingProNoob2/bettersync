@@ -182,7 +182,7 @@ impl SyncPath {
     /// Key for detecting names that clash on case-insensitive file systems
     /// (APFS default, NTFS): two paths clash if their keys are equal.
     pub fn case_key(&self) -> String {
-        self.0.to_lowercase()
+        case_fold(&self.0)
     }
 
     /// The local path under `root`, using these exact (NFC) names. When the
@@ -272,8 +272,33 @@ fn check_name(name: &str) -> Result<(), PathError> {
     Ok(())
 }
 
+/// A name in a form that equals the folded form of every name it clashes
+/// with on a case-insensitive file system. Lowercasing alone isn't quite
+/// that: a final sigma (`ς`) lowercases apart from `σ`, but they're the same
+/// letter to APFS and NTFS.
+pub fn case_fold(name: &str) -> String {
+    name.to_lowercase().replace('ς', "σ")
+}
+
+/// The longest name this computer's file systems take: 255 UTF-16 units on
+/// macOS (APFS, HFS+) and Windows (NTFS), 255 bytes of UTF-8 on Linux and
+/// the others (ext4, Btrfs, ...).
+pub const MAX_NAME: usize = 255;
+
+/// Whether names are measured in UTF-16 units here, not bytes.
+const NAME_IN_UTF16: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Whether `name` is longer than local file systems allow ([`MAX_NAME`]).
+pub fn name_too_long(name: &str) -> bool {
+    if NAME_IN_UTF16 {
+        name.encode_utf16().count() > MAX_NAME
+    } else {
+        name.len() > MAX_NAME
+    }
+}
+
 /// Why a name can't be created on Windows (and, to keep folders portable,
-/// is flagged on every OS when the engine is asked to).
+/// is flagged on every OS when the engine is asked to), or here at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameProblem {
     /// One of `< > : " \ | ? *`.
@@ -283,6 +308,14 @@ pub enum NameProblem {
     ReservedName,
     /// Ends in a dot or a space, which Windows silently strips.
     TrailingDotOrSpace,
+    /// Longer than this computer's file system allows ([`MAX_NAME`]).
+    TooLong,
+    /// A name the server refuses ([`ServerNames`]).
+    ServerName,
+    /// Contains a character the server refuses.
+    ServerChar(char),
+    /// Ends in an extension the server refuses.
+    ServerExtension,
 }
 
 impl fmt::Display for NameProblem {
@@ -293,7 +326,81 @@ impl fmt::Display for NameProblem {
             Self::TrailingDotOrSpace => {
                 f.write_str("ends in a dot or space, which Windows doesn't allow")
             }
+            Self::ServerName => f.write_str("is a name the server doesn't allow"),
+            Self::ServerChar(c) => write!(f, "contains {c:?}, which the server doesn't allow"),
+            Self::ServerExtension => f.write_str("has an extension the server doesn't allow"),
+            Self::TooLong => write!(
+                f,
+                "is longer than this computer's file system allows ({MAX_NAME} {})",
+                if NAME_IN_UTF16 { "characters" } else { "bytes" }
+            ),
         }
+    }
+}
+
+/// The names a Nextcloud server refuses, from its capabilities
+/// (`files.forbidden_filename*`, Nextcloud 30 and newer). Compared without
+/// regard to case, as the server does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerNames {
+    names: Vec<String>,
+    basenames: Vec<String>,
+    chars: Vec<char>,
+    extensions: Vec<String>,
+}
+
+impl ServerNames {
+    /// From the capability lists. `chars` holds one character per entry.
+    pub fn new(
+        names: &[String],
+        basenames: &[String],
+        chars: &[String],
+        extensions: &[String],
+    ) -> Self {
+        let lower = |v: &[String]| -> Vec<String> {
+            v.iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_lowercase())
+                .collect()
+        };
+        Self {
+            names: lower(names),
+            basenames: lower(basenames),
+            chars: chars.iter().filter_map(|s| s.chars().next()).collect(),
+            extensions: lower(extensions),
+        }
+    }
+
+    /// Whether there are no rules.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+            && self.basenames.is_empty()
+            && self.chars.is_empty()
+            && self.extensions.is_empty()
+    }
+
+    /// Why the server would refuse `name`, if it would.
+    pub fn problem(&self, name: &str) -> Option<NameProblem> {
+        if let Some(c) = name.chars().find(|c| self.chars.contains(c)) {
+            return Some(NameProblem::ServerChar(c));
+        }
+        let lower = name.to_lowercase();
+        if self.names.contains(&lower) {
+            return Some(NameProblem::ServerName);
+        }
+        // The server's basename: up to the first dot that isn't the first
+        // character.
+        let base = match lower.char_indices().skip(1).find(|&(_, c)| c == '.') {
+            Some((i, _)) => &lower[..i],
+            None => lower.as_str(),
+        };
+        if self.basenames.iter().any(|b| b == base) {
+            return Some(NameProblem::ServerName);
+        }
+        if self.extensions.iter().any(|e| lower.ends_with(e.as_str())) {
+            return Some(NameProblem::ServerExtension);
+        }
+        None
     }
 }
 
@@ -307,10 +414,22 @@ pub fn portable_name_problem(name: &str) -> Option<NameProblem> {
     }
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
-    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.len() == 4
-            && upper.as_bytes()[3].is_ascii_digit());
+    // COM and LPT take a digit, or a superscript ¹ ² ³ (Windows counts
+    // those as digits too).
+    let device_number = |rest: &str| {
+        let mut c = rest.chars();
+        matches!(
+            (c.next(), c.next()),
+            (Some('0'..='9' | '¹' | '²' | '³'), None)
+        )
+    };
+    let reserved = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+        .is_some_and(device_number);
     reserved.then_some(NameProblem::ReservedName)
 }
 
@@ -437,6 +556,53 @@ mod tests {
             p("docs/readme.md").case_key()
         );
         assert_ne!(p("a").case_key(), p("b").case_key());
+        // Final and medial sigma are one letter to case-insensitive disks.
+        assert_eq!(p("ΟΔΟΣ").case_key(), p("οδοσ").case_key());
+        assert_eq!(p("οδος").case_key(), p("ΟΔΟΣ").case_key());
+    }
+
+    #[test]
+    fn server_name_rules() {
+        let v = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // What Nextcloud 35 sends by default, and a stricter admin's lists.
+        let rules = ServerNames::new(
+            &v(&[".htaccess"]),
+            &v(&["con", "desktop"]),
+            &v(&["\\", "/", "\n", ":"]),
+            &v(&[".filepart", ".part"]),
+        );
+        assert_eq!(rules.problem(".HTACCESS"), Some(NameProblem::ServerName));
+        assert_eq!(rules.problem("Desktop.ini"), Some(NameProblem::ServerName));
+        assert_eq!(rules.problem("con"), Some(NameProblem::ServerName));
+        assert_eq!(rules.problem(".con"), None);
+        assert_eq!(rules.problem("a:b"), Some(NameProblem::ServerChar(':')));
+        assert_eq!(
+            rules.problem("back\\slash"),
+            Some(NameProblem::ServerChar('\\'))
+        );
+        assert_eq!(
+            rules.problem("video.mp4.PART"),
+            Some(NameProblem::ServerExtension)
+        );
+        assert_eq!(rules.problem("part"), None);
+        assert_eq!(rules.problem("desktops.txt"), None);
+        assert_eq!(rules.problem("normal.txt"), None);
+        assert!(ServerNames::default().is_empty());
+        assert_eq!(ServerNames::default().problem(".htaccess"), None);
+    }
+
+    #[test]
+    fn name_lengths() {
+        assert!(!name_too_long(&"a".repeat(255)));
+        assert!(name_too_long(&"a".repeat(256)));
+        // 100 characters, 300 bytes: fine on the server, too long on
+        // Linux (bytes), fine on macOS and Windows (UTF-16 units).
+        assert_eq!(name_too_long(&"字".repeat(100)), !NAME_IN_UTF16);
+        assert_eq!(name_too_long(&"字".repeat(255)), !NAME_IN_UTF16);
+        // Outside the BMP each is two UTF-16 units (and four bytes): 128
+        // are too long everywhere, 127 fit macOS and Windows.
+        assert!(name_too_long(&"😀".repeat(128)));
+        assert_eq!(name_too_long(&"😀".repeat(127)), !NAME_IN_UTF16);
     }
 
     #[test]
@@ -475,6 +641,15 @@ mod tests {
         );
         assert_eq!(portable_name_problem("console.log"), None);
         assert_eq!(portable_name_problem("COM10"), None);
+        for name in ["COM¹", "lpt².txt", "Com³", "CONIN$", "conout$.log"] {
+            assert_eq!(
+                portable_name_problem(name),
+                Some(NameProblem::ReservedName),
+                "{name}"
+            );
+        }
+        assert_eq!(portable_name_problem("COM⁴"), None);
+        assert_eq!(portable_name_problem("CONIN"), None);
         assert_eq!(portable_name_problem("normal file (1).txt"), None);
     }
 }

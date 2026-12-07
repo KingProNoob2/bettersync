@@ -3,18 +3,19 @@
 //! of a second.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine::exec::{ExecOptions, Trash};
 use engine::ignore::IgnoreRules;
-use engine::runner::{FolderRunner, RunnerEvent, RunnerOptions};
+use engine::runner::{FolderRunner, PowerCheck, RunEnd, RunnerEvent, RunnerOptions};
 use engine::sync::{Folder, Report, SyncOptions};
 use engine::watch::{LocalWatcher, Trigger};
 use journal::Journal;
 use nc_api::RetryPolicy;
-use testkit::{MemRemote, p};
+use testkit::{Faulty, MemRemote, p};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -22,7 +23,7 @@ struct Site {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     journal: Journal,
-    remote: MemRemote,
+    remote: Faulty<MemRemote>,
     rules: IgnoreRules,
     opts: RunnerOptions,
 }
@@ -33,6 +34,8 @@ struct Log {
     started: Vec<bool>,
     finished: Vec<Report>,
     failed: Vec<String>,
+    /// Held back for power (why), or resumed (None).
+    held: Vec<Option<String>>,
 }
 
 impl Site {
@@ -65,12 +68,13 @@ impl Site {
             system_every: Duration::from_secs(3600),
             retry: Duration::from_millis(200),
             max_retry: Duration::from_secs(1),
+            power: PowerCheck::never(),
         };
         Self {
             _tmp: tmp,
             root,
             journal,
-            remote: MemRemote::default(),
+            remote: Faulty::new(MemRemote::default()),
             rules: IgnoreRules::new("").unwrap(),
             opts,
         }
@@ -166,6 +170,8 @@ impl Site {
                         RunnerEvent::Finished(r) => l.finished.push(*r),
                         RunnerEvent::Failed { error, .. } => l.failed.push(error),
                         RunnerEvent::Guard(g) => l.failed.push(format!("guard: {g:?}")),
+                        RunnerEvent::Held { why } => l.held.push(Some(why)),
+                        RunnerEvent::Resumed => l.held.push(None),
                         RunnerEvent::Exec(_) => {}
                     }
                 }
@@ -480,5 +486,109 @@ async fn soak_with_random_edits_on_both_sides() {
         })
         .await;
     assert!(log.failed.is_empty(), "{:?}", log.failed);
+    assert_eq!(s.local_tree(), s.remote_tree());
+}
+
+/// Run the runner until it returns by itself; `meanwhile` runs alongside.
+/// Fails if that takes over 10 s.
+async fn run_until_it_ends(s: &Site, meanwhile: impl Future<Output = ()>) -> RunEnd {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let _watcher = LocalWatcher::start(&s.root, s.rules.clone(), tx).unwrap();
+    let folder = Folder {
+        root: s.root.clone(),
+        journal: &s.journal,
+        ignore: &s.rules,
+    };
+    let runner = FolderRunner::new(folder, &s.remote, s.opts.clone());
+    let cancel = CancellationToken::new();
+    let both = async { tokio::join!(runner.run(rx, None, &cancel), meanwhile).0 };
+    tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the runner kept going")
+}
+
+/// A password revoked while syncing, seen by a run: the runner ends with
+/// NeedsLogin instead of retrying with it.
+#[tokio::test]
+async fn a_revoked_login_ends_the_runner_at_the_next_run() {
+    let s = Site::new();
+    s.write("a.txt", "a");
+    let end = run_until_it_ends(&s, async {
+        until("the first upload", || s.server_read("a.txt").is_some()).await;
+        s.remote.fail_all(Some(401));
+        s.write("b.txt", "b");
+    })
+    .await;
+    assert!(matches!(end, RunEnd::NeedsLogin(_)), "{end:?}");
+    assert_eq!(s.server_read("b.txt"), None);
+}
+
+/// The same, seen by the server poll while nothing changes locally.
+#[tokio::test]
+async fn a_revoked_login_ends_the_runner_at_the_next_poll() {
+    let s = Site::new();
+    s.write("a.txt", "a");
+    let end = run_until_it_ends(&s, async {
+        until("the first upload", || s.server_read("a.txt").is_some()).await;
+        s.remote.fail_all(Some(401));
+    })
+    .await;
+    assert!(matches!(end, RunEnd::NeedsLogin(_)), "{end:?}");
+}
+
+/// While the battery is low, runs wait and changes pile up; "sync now"
+/// still runs, and everything syncs once power is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn low_power_holds_runs_back_until_it_is_over() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let low = Arc::new(AtomicBool::new(true));
+    let mut site = Site::new();
+    site.opts.system_every = Duration::from_millis(200);
+    site.opts.power = {
+        let low = low.clone();
+        PowerCheck::new(move || {
+            low.load(Ordering::SeqCst)
+                .then(|| "the battery is low".to_owned())
+        })
+    };
+    let s = &site;
+    s.write("a.txt", "a");
+    s.server_write("b.txt", "b");
+    let low_in = low.clone();
+    let log = s
+        .with_runner(move |tx, log| async move {
+            // Held from the start: not even the startup sync.
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert!(log.lock().unwrap().started.is_empty());
+            assert_eq!(s.server_read("a.txt"), None);
+            s.write("c.txt", "c");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(log.lock().unwrap().started.is_empty());
+
+            // Asked for: runs anyway, and is held again after.
+            tx.send(Trigger::Full).unwrap();
+            until("the asked-for sync", || {
+                s.server_read("c.txt").is_some() && s.read("b.txt").is_some()
+            })
+            .await;
+            settled(&log, Duration::from_millis(400)).await;
+            let runs = log.lock().unwrap().started.len();
+            s.write("d.txt", "d");
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!(log.lock().unwrap().started.len(), runs, "held again");
+
+            low_in.store(false, Ordering::SeqCst);
+            until("power back, d.txt synced", || {
+                s.server_read("d.txt").is_some()
+            })
+            .await;
+            settled(&log, Duration::from_millis(400)).await;
+        })
+        .await;
+    assert!(log.failed.is_empty(), "{:?}", log.failed);
+    let why = Some("the battery is low".to_owned());
+    assert_eq!(log.held.first(), Some(&why));
+    assert_eq!(log.held.last(), Some(&None), "resumed: {:?}", log.held);
     assert_eq!(s.local_tree(), s.remote_tree());
 }

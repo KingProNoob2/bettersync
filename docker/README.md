@@ -40,4 +40,6 @@ Empty folder/
 
 - **Server setup:** the official `nextcloud` image runs our post-installation hook once. The hook disables brute-force protection, rate limiting and the password policy (to allow simple test passwords). It installs the notify_push app, creates the users and seeds the files.
 - **notify_push** runs in its own container, straight from the binary that ships inside the app, reading the shared `config.php`. Clients connect to it directly on port 7867. There's no reverse proxy, so `occ notify_push:setup` is skipped and `base_endpoint` is set by hand.
+- **Speed over durability:** MariaDB doesn't flush to disk on every commit, and file locks are in Redis. Under Docker Desktop each disk flush is slow, and a single PUT used to take 1.4 s. Fine for test data; see [docs/BENCHMARKS.md](../docs/BENCHMARKS.md).
+- **Benchmark data** lives under `bench/` in alice's files, created by the benchmark suite.
 - **Resetting:** the hook only runs on a fresh install. To reseed, run `down -v` and then `up` again.

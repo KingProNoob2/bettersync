@@ -163,6 +163,35 @@ impl Error {
         }
     }
 
+    /// The server is in maintenance mode: a 503 saying so (Nextcloud's
+    /// `ServerMaintenanceMode` exception), or `status.php` reporting it.
+    pub fn is_maintenance(&self) -> bool {
+        let says = |m: &Option<String>| {
+            m.as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("maintenance"))
+        };
+        match self {
+            Self::Http {
+                status: 503,
+                message,
+                exception,
+                ..
+            } => says(message) || says(exception),
+            Self::ServerUnavailable(m) => m.to_ascii_lowercase().contains("maintenance"),
+            _ => false,
+        }
+    }
+
+    /// 507: the user's storage on the server is full (quota exceeded).
+    pub fn is_quota_exceeded(&self) -> bool {
+        self.status() == Some(507)
+    }
+
+    /// Writing a download to the local disk failed for lack of space.
+    pub fn is_disk_full(&self) -> bool {
+        matches!(self, Self::Io(e) if is_disk_full(e))
+    }
+
     /// 404: the item does not exist (any more).
     pub fn is_not_found(&self) -> bool {
         self.status() == Some(404)
@@ -172,6 +201,12 @@ impl Error {
     /// item changed on the server since we last looked.
     pub fn is_precondition_failed(&self) -> bool {
         self.status() == Some(412)
+    }
+
+    /// 423: the item is locked, by another client's upload in progress or
+    /// by a user or app (files_lock).
+    pub fn is_locked(&self) -> bool {
+        self.status() == Some(423)
     }
 
     /// How long the server asked us to wait before retrying.
@@ -291,9 +326,47 @@ pub(crate) async fn expect(
     }
 }
 
+/// Whether a local I/O error means the disk (or the user's disk quota) is
+/// full.
+pub fn is_disk_full(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_out_and_maintenance() {
+        let http = |status, message: &str, exception: Option<&str>| Error::Http {
+            method: "PROPFIND".into(),
+            path: "/x".into(),
+            status,
+            message: Some(message.into()),
+            exception: exception.map(Into::into),
+            retry_after: None,
+        };
+        // What Nextcloud 35 sends (checked against a real server).
+        let m = http(
+            503,
+            "System is in maintenance mode.",
+            Some(r"OCA\DAV\Exception\ServerMaintenanceMode"),
+        );
+        assert!(m.is_maintenance() && m.is_transient());
+        assert!(!http(503, "Service Unavailable", None).is_maintenance());
+        assert!(!http(500, "maintenance", None).is_maintenance());
+        assert!(
+            Error::ServerUnavailable("the server is in maintenance mode".into()).is_maintenance()
+        );
+        assert!(http(507, "Insufficient Storage", None).is_quota_exceeded());
+        assert!(!http(503, "x", None).is_quota_exceeded());
+        assert!(Error::Io(std::io::ErrorKind::StorageFull.into()).is_disk_full());
+        assert!(Error::Io(std::io::ErrorKind::QuotaExceeded.into()).is_disk_full());
+        assert!(!Error::Io(std::io::ErrorKind::PermissionDenied.into()).is_disk_full());
+    }
 
     #[test]
     fn status_classes() {

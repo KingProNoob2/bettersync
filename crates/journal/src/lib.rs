@@ -385,7 +385,66 @@ impl Journal {
 
     /// Every item, in path order.
     pub fn all(&self) -> Result<Vec<Item>> {
-        self.descendants(&SyncPath::root())
+        self.all_except(&[])
+    }
+
+    /// Every item except those strictly inside the folders `skip`, in path
+    /// order. (A sync run doesn't need what is inside folders it knows are
+    /// unchanged on both sides.)
+    pub fn all_except(&self, skip: &[SyncPath]) -> Result<Vec<Item>> {
+        if skip.iter().any(SyncPath::is_root) {
+            return Ok(Vec::new());
+        }
+        // The ranges left out, as path bounds, without nested ones: those
+        // that start inside an earlier one.
+        let mut gaps: Vec<(String, String)> = skip
+            .iter()
+            .map(|d| {
+                let (lo, hi) = subtree_range(d);
+                (lo, hi.unwrap_or_default())
+            })
+            .collect();
+        gaps.sort();
+        let mut merged: Vec<(String, String)> = Vec::with_capacity(gaps.len());
+        for (lo, hi) in gaps {
+            match merged.last() {
+                Some((_, last_hi)) if lo < *last_hi => {}
+                _ => merged.push((lo, hi)),
+            }
+        }
+        // What is read: everything between them.
+        let mut ranges: Vec<(String, Option<String>)> = Vec::with_capacity(merged.len() + 1);
+        let mut from = String::new();
+        for (lo, hi) in merged {
+            ranges.push((std::mem::replace(&mut from, hi), Some(lo)));
+        }
+        ranges.push((from, None));
+
+        let conn = self.conn();
+        let mut count = conn.prepare_cached(
+            "SELECT count(*) FROM items
+             WHERE path >= ?1 AND (?2 IS NULL OR path < ?2) AND path != ''",
+        )?;
+        // Room for all of them at once: grown by doubling, the vector would
+        // hold up to twice what the rows need (with 100 000 items, 18 MB),
+        // and both copies while it moves.
+        let mut expected = 0usize;
+        for (lo, hi) in &ranges {
+            let n: i64 = count.query_row(params![lo, hi], |r| r.get(0))?;
+            expected += usize::try_from(n).unwrap_or(0);
+        }
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items
+             WHERE path >= ?1 AND (?2 IS NULL OR path < ?2) AND path != ''
+             ORDER BY path"
+        ))?;
+        let mut out = Vec::with_capacity(expected);
+        for (lo, hi) in &ranges {
+            for row in stmt.query_map(params![lo, hi], read_item)? {
+                out.push(row??);
+            }
+        }
+        Ok(out)
     }
 
     /// Number of items.

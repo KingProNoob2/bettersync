@@ -16,6 +16,7 @@ pub mod instance;
 pub mod logging;
 pub mod official;
 pub mod paths;
+pub mod power;
 pub mod secrets;
 
 pub use device::device_name;

@@ -18,6 +18,10 @@
 //!   when they're due. A run that couldn't start (the server is unreachable)
 //!   is retried with a growing delay.
 //!
+//! - **Power:** while the battery is low (or macOS Low Power Mode is on),
+//!   runs are held back and their triggers collected; checked with the
+//!   system check. "Sync now" still runs. See [`PowerCheck`].
+//!
 //! Idle, the runner wakes only for its timers: the system check once a
 //! minute, and the poll when notify_push isn't connected.
 
@@ -58,6 +62,46 @@ pub struct RunnerOptions {
     pub retry: Duration,
     /// Longest delay between retries.
     pub max_retry: Duration,
+    /// Whether to hold runs back to save power; asked at startup and with
+    /// each system check.
+    pub power: PowerCheck,
+}
+
+/// Whether syncing should wait to save power, and why ("the battery is
+/// low"). Called on a blocking thread.
+#[derive(Clone)]
+pub struct PowerCheck(std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>);
+
+impl PowerCheck {
+    /// Ask `f`.
+    pub fn new(f: impl Fn() -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    /// Never hold (tests, or a user who turned it off).
+    pub fn never() -> Self {
+        Self::new(|| None)
+    }
+
+    /// This computer's power source: hold while on battery at `low` percent
+    /// or less, and in Low Power Mode.
+    pub fn battery(low: u8) -> Self {
+        Self::new(move || platform::power::read()?.hold_reason(low).map(str::to_owned))
+    }
+
+    async fn check(&self) -> Option<String> {
+        let f = self.0.clone();
+        tokio::task::spawn_blocking(move || f())
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+impl std::fmt::Debug for PowerCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PowerCheck")
+    }
 }
 
 impl Default for RunnerOptions {
@@ -72,6 +116,7 @@ impl Default for RunnerOptions {
             system_every: Duration::from_secs(60),
             retry: Duration::from_secs(15),
             max_retry: Duration::from_secs(600),
+            power: PowerCheck::battery(20),
         }
     }
 }
@@ -99,8 +144,27 @@ pub enum RunnerEvent {
     /// when there's a new reason to sync, and stop at the guard again while
     /// it still applies, until a [`Trigger::Confirm`].
     Guard(Guard),
+    /// Runs are held back to save power (until [`RunnerEvent::Resumed`]);
+    /// what changes meanwhile is synced then. Also sent again after a run
+    /// the user asked for while held.
+    Held {
+        /// Why: "the battery is low", "Low Power Mode is on".
+        why: String,
+    },
+    /// Power is back: held runs go ahead.
+    Resumed,
     /// Progress of the running run's ops.
     Exec(Event),
+}
+
+/// Why [`FolderRunner::run`] returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunEnd {
+    /// The cancellation token fired.
+    Cancelled,
+    /// The server refused the credentials. Nothing more is tried with
+    /// them: no runs, no polling. Start a new runner after logging in again.
+    NeedsLogin(String),
 }
 
 /// What the next run has to look at.
@@ -111,6 +175,8 @@ struct Pending {
     confirm: bool,
     /// Retry failed paths now ([`Trigger::RetryNow`]).
     retry_now: bool,
+    /// The user asked: runs even while held back for power.
+    forced: bool,
     dirs: BTreeSet<SyncPath>,
     remote: bool,
     /// When the first and the latest trigger arrived.
@@ -140,6 +206,7 @@ impl Pending {
         }
         self.confirm |= other.confirm;
         self.retry_now |= other.retry_now;
+        self.forced |= other.forced;
         self.dirs.extend(other.dirs);
         self.remote |= other.remote;
         self.touch(now);
@@ -179,12 +246,16 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
     /// notify_push is expected (a [`PushWatcher`](crate::watch::PushWatcher)
     /// is running); until it sends [`Trigger::PushConnected`] the server is
     /// polled.
+    ///
+    /// Returns when `cancel` fires, or when the server refuses the login
+    /// ([`RunEnd::NeedsLogin`]): retrying with credentials the server
+    /// rejects only gets the client throttled.
     pub async fn run(
         &self,
         mut triggers: UnboundedReceiver<Trigger>,
         events: Option<UnboundedSender<RunnerEvent>>,
         cancel: &CancellationToken,
-    ) {
+    ) -> RunEnd {
         let emit = |e: RunnerEvent| {
             if let Some(tx) = &events {
                 let _ = tx.send(e);
@@ -210,12 +281,21 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
         let mut later = Pending::default();
         let mut later_at: Option<Instant> = None;
         let mut failures = 0u32;
+        // Runs in a row that stopped (a fatal error): their retry backs off.
+        let mut stops = 0u32;
         // Startup runs at once; later runs wait for the triggers to settle.
         let mut immediate = true;
+        // Held back to save power, and why.
+        let mut held = o.power.check().await;
+        if let Some(why) = &held {
+            tracing::info!("holding syncs back: {why}");
+            emit(RunnerEvent::Held { why: why.clone() });
+        }
         let mut adopt = o.sync.adopt;
 
         loop {
-            let run_at = (!pending.is_empty() && retry_at.is_none()).then(|| {
+            let may_run = held.is_none() || pending.forced;
+            let run_at = (!pending.is_empty() && retry_at.is_none() && may_run).then(|| {
                 if immediate {
                     Instant::now()
                 } else {
@@ -226,7 +306,7 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
             });
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => return,
+                () = cancel.cancelled() => return RunEnd::Cancelled,
                 t = triggers.recv(), if triggers_open => {
                     let now = Instant::now();
                     match t {
@@ -239,15 +319,18 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                         // The user asked: an error backoff doesn't hold these.
                         Some(Trigger::Full) => {
                             retry_at = None;
+                            pending.forced = true;
                             pending.full("asked for", now);
                         }
                         Some(Trigger::Confirm) => {
                             retry_at = None;
+                            pending.forced = true;
                             pending.confirm = true;
                             pending.full("confirmed past a safety check", now);
                         }
                         Some(Trigger::RetryNow) => {
                             retry_at = None;
+                            pending.forced = true;
                             pending.retry_now = true;
                             pending.full("retrying failed items", now);
                         }
@@ -308,7 +391,7 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                         tokio::join!(run, forward).0
                     };
                     if cancel.is_cancelled() {
-                        return;
+                        return RunEnd::Cancelled;
                     }
                     match result {
                         Ok(report) => {
@@ -316,16 +399,30 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                             adopt = false;
                             case_sensitive = Some(report.case_sensitive);
                             server_etag = Some(report.remote_etag.clone());
+                            let stop = report.outcome.as_ref().and_then(|o| o.stopped.clone());
+                            stops = if stop.is_some() { stops + 1 } else { 0 };
+                            let wait = retry_delay(o, stops);
                             if report.stopped_by_guard() {
                                 if let Some(g) = &report.plan.guard {
                                     emit(RunnerEvent::Guard(g.clone()));
                                 }
                             } else {
-                                self.follow_up(&report, &mut later, &mut later_at, &mut retry_at);
+                                self.follow_up(&report, wait, &mut later, &mut later_at, &mut retry_at);
                             }
                             emit(RunnerEvent::Finished(Box::new(report)));
+                            match stop {
+                                Some(e) if e.class == FailClass::Auth => {
+                                    return RunEnd::NeedsLogin(e.message);
+                                }
+                                // Shown as "retrying", not as in sync.
+                                Some(e) => emit(RunnerEvent::Failed { error: e.message, retry_in: wait }),
+                                None => {}
+                            }
                         }
                         Err(e) => {
+                            if let Some(m) = auth_failure(&e) {
+                                return RunEnd::NeedsLogin(m);
+                            }
                             failures += 1;
                             let delay = retry_delay(o, failures);
                             emit(RunnerEvent::Failed { error: error_text(&e), retry_in: delay });
@@ -333,6 +430,10 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                             pending.touch(Instant::now());
                             retry_at = Some(Instant::now() + delay);
                         }
+                    }
+                    // A run the user asked for while held: still held.
+                    if let Some(why) = &held {
+                        emit(RunnerEvent::Held { why: why.clone() });
                     }
                 }
                 () = sleep_until(retry_at.unwrap_or(now).into()), if retry_at.is_some() => {
@@ -353,6 +454,9 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                             pending.touch(Instant::now());
                         }
                         Ok(_) => {}
+                        Err(e) if e.class() == nc_api::ErrorClass::Auth => {
+                            return RunEnd::NeedsLogin(e.to_string());
+                        }
                         Err(e) => tracing::debug!("polling the server: {e}"),
                     }
                 }
@@ -373,6 +477,22 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                         failures = 0;
                         pending.full(why, Instant::now());
                     }
+                    let now_held = o.power.check().await;
+                    if now_held != held {
+                        match &now_held {
+                            Some(why) => {
+                                tracing::info!("holding syncs back: {why}");
+                                emit(RunnerEvent::Held { why: why.clone() });
+                            }
+                            None => {
+                                tracing::info!("power is back: syncing");
+                                emit(RunnerEvent::Resumed);
+                                // What waited has waited long enough.
+                                immediate = true;
+                            }
+                        }
+                        held = now_held;
+                    }
                 }
             }
         }
@@ -384,6 +504,7 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
     fn follow_up(
         &self,
         report: &Report,
+        stop_wait: Duration,
         later: &mut Pending,
         later_at: &mut Option<Instant>,
         retry_at: &mut Option<Instant>,
@@ -424,9 +545,9 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
             }
         }
         if outcome.stopped.is_some() {
-            // Auth or a fatal error: don't hammer the server.
+            // A fatal error: don't hammer the server. (Auth ends the runner.)
             later.full.get_or_insert("retrying after the run stopped");
-            let at = now + self.opts.retry;
+            let at = now + stop_wait;
             soonest(at);
             *retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
         }
@@ -443,7 +564,24 @@ fn retry_delay(o: &RunnerOptions, failures: u32) -> Duration {
         .min(o.max_retry)
 }
 
+/// The server's message, if `e` is the server refusing the login.
+fn auth_failure(e: &SyncError) -> Option<String> {
+    match e {
+        SyncError::Discovery(crate::discovery::DiscoveryError::Remote(r))
+            if r.class() == nc_api::ErrorClass::Auth =>
+        {
+            Some(r.to_string())
+        }
+        _ => None,
+    }
+}
+
 fn error_text(e: &SyncError) -> String {
+    if let SyncError::Discovery(crate::discovery::DiscoveryError::Remote(r)) = e
+        && r.is_maintenance()
+    {
+        return "the server is in maintenance mode".into();
+    }
     let mut s = e.to_string();
     let mut source = std::error::Error::source(e);
     while let Some(inner) = source {

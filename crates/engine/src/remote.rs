@@ -7,6 +7,7 @@
 
 use std::future::Future;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use nc_api::dav::PutOptions;
@@ -28,9 +29,20 @@ pub struct Listing {
     /// Its children.
     pub children: Vec<RemoteItem>,
     /// Children that can't be synced: no file id, or a name that isn't a
-    /// valid NFC path segment. Discovery treats the directory as unknown, so
-    /// nothing in it is deleted because of them.
-    pub unusable: Vec<String>,
+    /// valid NFC path segment. Discovery leaves the path each would have
+    /// alone, so nothing there is deleted or replaced because of them.
+    pub unusable: Vec<Unusable>,
+}
+
+/// A server item that can't be synced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unusable {
+    /// Its path on the server, relative to the user's root, as listed.
+    pub server_path: String,
+    /// The path it would have in the folder, if its name can be one.
+    pub path: Option<SyncPath>,
+    /// Why it can't be synced, for the user.
+    pub why: String,
 }
 
 /// What the server stored.
@@ -130,6 +142,20 @@ pub trait Remote: Send + Sync + 'static {
     /// Whether [`bulk`](Self::bulk) works on this server.
     fn bulk_supported(&self) -> bool;
 
+    /// The names the server refuses, if it says.
+    fn name_rules(&self) -> Option<&sync_path::ServerNames> {
+        None
+    }
+
+    /// Who holds the lock on `path`, for a write the server refused with
+    /// 423 Locked: "locked by Ann", "open in Nextcloud Office by Ann". None
+    /// if the server doesn't say (another client's upload in progress, or
+    /// no files_lock app).
+    fn lock_holder(&self, path: &SyncPath) -> impl Future<Output = Option<String>> + Send {
+        let _ = path;
+        async { None }
+    }
+
     /// Upload new small files in one request. They are created or replaced
     /// without checks, so this is only for files the server doesn't have.
     /// Returns one result per file, in order.
@@ -191,6 +217,7 @@ pub struct DavRemote {
     /// either end; empty for the whole account.
     base: String,
     bulk: bool,
+    names: Option<Arc<sync_path::ServerNames>>,
 }
 
 impl DavRemote {
@@ -202,7 +229,21 @@ impl DavRemote {
             client,
             base: nc_api::client::normalize_path(base),
             bulk,
+            names: None,
         }
+    }
+
+    /// Refuse to upload names the server refuses (`caps.forbidden_*`), so
+    /// they're listed as not synced instead of failing again and again.
+    pub fn with_name_rules(mut self, caps: &nc_api::Capabilities) -> Self {
+        let rules = sync_path::ServerNames::new(
+            &caps.forbidden_filenames,
+            &caps.forbidden_filename_basenames,
+            &caps.forbidden_filename_characters,
+            &caps.forbidden_filename_extensions,
+        );
+        self.names = (!rules.is_empty()).then(|| Arc::new(rules));
+        self
     }
 
     /// The client.
@@ -234,17 +275,36 @@ impl DavRemote {
     }
 
     fn item(&self, e: &Entry) -> Option<RemoteItem> {
-        let rel = self.rel(&e.path)?;
-        let path = SyncPath::new(&rel).ok()?;
+        self.classify(e).ok()
+    }
+
+    /// `e` as an item, or why it can't be one.
+    fn classify(&self, e: &Entry) -> std::result::Result<RemoteItem, Unusable> {
+        let unusable = |path: Option<SyncPath>, why: &str| Unusable {
+            server_path: e.path.clone(),
+            path,
+            why: why.to_owned(),
+        };
+        let rel = self
+            .rel(&e.path)
+            .ok_or_else(|| unusable(None, "the server listed it outside the folder"))?;
+        let path = SyncPath::new(&rel).map_err(|err| unusable(None, &err.to_string()))?;
         // A name that isn't NFC on the server can't be addressed by its
-        // SyncPath.
+        // SyncPath. (Nextcloud stores names it receives as NFC; these come
+        // from storage changed behind its back.)
         if path.as_str() != rel {
-            return None;
+            return Err(unusable(
+                Some(path),
+                "its name isn't in the usual Unicode form (NFC) on the server",
+            ));
         }
-        Some(RemoteItem {
+        let Some(file_id) = e.file_id.clone() else {
+            return Err(unusable(Some(path), "the server gave it no file id"));
+        };
+        Ok(RemoteItem {
             path,
             kind: if e.is_dir() { Kind::Dir } else { Kind::File },
-            file_id: e.file_id.clone()?,
+            file_id,
             etag: e.etag.clone(),
             mtime: e.mtime.unwrap_or(0),
             size: e.size,
@@ -286,6 +346,10 @@ fn checksum_header(c: &str) -> Option<Checksum> {
 }
 
 impl Remote for DavRemote {
+    fn name_rules(&self) -> Option<&sync_path::ServerNames> {
+        self.names.as_deref()
+    }
+
     async fn list(&self, dir: &SyncPath) -> Result<Listing> {
         let entries = self.client.propfind(&self.full(dir), Depth::One).await?;
         let mut entries = entries.into_iter();
@@ -299,9 +363,14 @@ impl Remote for DavRemote {
         let mut children = Vec::new();
         let mut unusable = Vec::new();
         for e in entries {
-            match self.item(&e) {
-                Some(i) if i.path.parent().as_ref() == Some(dir) => children.push(i),
-                _ => unusable.push(e.path),
+            match self.classify(&e) {
+                Ok(i) if i.path.parent().as_ref() == Some(dir) => children.push(i),
+                Ok(i) => unusable.push(Unusable {
+                    server_path: e.path,
+                    path: None,
+                    why: format!("the server listed it in /{dir} but it's at {}", i.path),
+                }),
+                Err(u) => unusable.push(u),
             }
         }
         Ok(Listing {
@@ -318,6 +387,11 @@ impl Remote for DavRemote {
         })?;
         item.path = path.clone();
         Ok(item)
+    }
+
+    async fn lock_holder(&self, path: &SyncPath) -> Option<String> {
+        let lock = self.client.stat(&self.full(path)).await.ok()?.lock?;
+        Some(lock.holder())
     }
 
     async fn get(

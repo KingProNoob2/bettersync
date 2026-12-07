@@ -48,7 +48,11 @@ RemoteWatcher ┼─► Scheduler ─► Discovery ─► Reconciler ─► Exec
 - **`SyncPath`** is how the engine names an item: relative to the sync root, `/`-separated, no leading or trailing slash, `""` for the root. Every segment is checked (no empty, `.`/`..` or control characters) and normalized to NFC, the form the server and macOS use.
 - **Ordering is byte order**, which is what SQLite's `BINARY` collation uses. A sorted list of paths and a journal range query therefore agree, and a subtree is the range `[dir/, dir0)`, since `0` is the byte after `/`.
 - **Local names that aren't NFC** (common on Linux, where file systems don't normalize) are kept beside the `SyncPath` (`LocalEntry::local_rel`), so the file can be found again under its real name.
-- `portable_name_problem` reports names Windows can't store (reserved characters and names, a trailing dot or space). The reconciler will use it for downloads to Windows.
+- **Names that can't be created** are reported by the reconciler as problems (listed as "not synced", never retried, never deleted):
+  - `name_too_long`: over 255 UTF-16 units on macOS and Windows, or 255 bytes on Linux. A server name can fit the server and not the disk (100 CJK characters are 300 bytes, too long for ext4).
+  - `portable_name_problem`: what Windows can't store (reserved characters, reserved device names including `COM¹`–`³`, `LPT¹`–`³`, `CONIN$` and `CONOUT$`, a trailing dot or space). Checked for downloads on Windows.
+  - `ServerNames`: what the server refuses, from its capabilities (`files.forbidden_filename*`, Nextcloud 30+). Checked for uploads. The server answers some of these with a 500, which would otherwise look transient and be retried for ever.
+- **Case clashes** compare `case_fold` keys: lowercase, plus `ς` folded to `σ`, which lowercasing keeps apart but APFS and NTFS don't.
 
 ## Journal
 
@@ -80,7 +84,7 @@ One SQLite database per sync folder, in the data directory (`journal` crate).
 
 ## Discovery
 
-`engine::discovery::discover` builds the remote snapshot for the reconciler. It lists the scope folder, then every folder below it, up to 8 listings at a time. A folder whose ETag and file id match the journal is not listed: its subtree is filled in from the journal, so a sync where nothing changed lists only the root. A listing that fails, or that holds entries that can't be synced (no file id, a name that isn't valid NFC), makes that folder *unknown*, and the reconciler then deletes nothing in it.
+`engine::discovery::discover` builds the remote snapshot for the reconciler. It lists the scope folder, then every folder below it, up to 8 listings at a time. A folder whose ETag and file id match the journal is not listed: its subtree is as in the journal, so a sync where nothing changed lists only the root. Such folders are only named (`RemoteSnapshot::unchanged`); their contents aren't copied out of the journal (see trimming below). A listing that fails makes that folder *unknown*, and the reconciler then deletes nothing in it. An entry that can't be synced (no file id, a name that isn't valid NFC, a path outside the folder) makes only its own place unknown, and is listed with the reason (`Listing::unusable`).
 
 ## Executor
 
@@ -89,24 +93,34 @@ One SQLite database per sync folder, in the data directory (`journal` crate).
 - **Scheduling:** an op starts when the ops it depends on are done. Journal-only ops run at once, server and disk metadata ops 4 at a time, transfers 6 at a time. An op whose dependency failed is skipped, and the run reports why.
 - **One journal commit per op**, so a crash loses at most the op in flight. Before anything else, every run calls `exec::recover`, which deals with what a crashed run left behind.
 - **Downloads** go to a temporary `.~bsync-<hex>.part` file next to the target. The checksum is verified and the server mtime set. The local file is checked again just before the rename: a local edit is never overwritten. The rename and the journal record happen in one blocking step: the pending download is written to the journal first (`pending_downloads`), so `recover` can record a download that was renamed, or remove a temporary file that wasn't.
-- **Uploads:** an edit is sent with `If-Match`, and a new file with "create only". The local file is read and checked to be unchanged, its size and mtime both before and after. New files up to 1 MiB go through bulk upload, 100 per request and at most 2 requests at a time: parallel bulk requests into the same folders contend for the same database rows when the server updates folder ETags. Files above 10 MiB are uploaded in chunks, 3 at a time, and resume from the chunks the server already has (`uploads` table).
+- **Uploads:** an edit is sent with `If-Match`, and a new file with "create only". The local file is read and checked to be unchanged, its size and mtime both before and after. New files up to 1 MiB go through bulk upload, 100 per request and at most 2 requests at a time: parallel bulk requests into the same folders contend for the same database rows when the server updates folder ETags. Files above 10 MiB are uploaded in chunks and resume from the chunks the server already has (`uploads` table). Chunks start at 10 MiB. Each new upload sizes them from the rate measured on earlier whole chunks (`ExecOptions::chunk_rate`, shared across runs): what takes about 10 s at that rate, up to 64 MiB. A session keeps its size, so resuming isn't affected. Chunk data is read into memory, so larger chunks are sent fewer at a time: 3 of 10 MiB, 2 of 32 MiB, 1 from 64 MiB (`chunk_memory`, 64 MiB).
+- **Locked files (423):** transient, so retried with backoff. The executor then asks who holds the lock (`Remote::lock_holder`, a PROPFIND of the files_lock properties) and says so in the error: "/report.docx is open in Nextcloud Office by Ann on the server". A bulk-upload file refused as locked counts as transient too.
 - **Lost answers:** when an upload fails, the server copy is checked; if it already has the right checksum, the upload counts as done. A delete that finds nothing (404) counts as done. Nextcloud keeps no checksum for bulk uploads, or for uploads from the browser. So the next run downloads and hashes the server copy of a file that is new on both sides, has the same size and has no server checksum, and records it instead of reporting a conflict.
 - **Deletes:** local deletes go to the system trash. A server folder is deleted only if its ETag still matches the plan's. Nextcloud rejects `If-Match` on folders, so the executor checks the ETag itself. When the ETag isn't known (the plan changed something inside the folder), it lists the folder tree and compares it with the journal.
 - **Moves** never replace an existing target: `platform::rename_noreplace` locally, and `Overwrite: F` on the server.
-- **Errors** are classified as `Changed` (a guard failed, so the next run will see why; not an error), `Transient` (retried inside the op with backoff), `Item` (only this path fails), `Auth` or `Fatal` (both stop the run). A path that keeps failing waits before its next attempt: 10 s for transient errors (a lock, a 5xx, the network) and 1 minute for item errors, doubling up to 6 hours (`errors` table).
+- **Errors** are classified as:
+  - `Changed`: a guard failed, so the next run will see why. Not an error.
+  - `Transient`: retried inside the op with backoff.
+  - `Item`: only this path fails.
+  - `QuotaFull` (507) and `DiskFull` (`ENOSPC`, `EDQUOT`): the server's storage or the local disk is full. The rest of the run goes ahead, but uploads (or downloads) at least as large as the smallest that didn't fit fail at once instead of being sent. Smaller ones might still fit.
+  - `Auth` or `Fatal`: both stop the run. Maintenance mode (a 503 with Nextcloud's `ServerMaintenanceMode`) is `Fatal`: it isn't retried inside the op, and the runner tries again later with a growing delay.
+
+  A path that keeps failing waits before its next attempt (`errors` table): 10 s for transient errors (a lock, a 5xx, the network) and 1 minute for the others, doubling up to 6 hours, or 30 minutes for a full disk or server, since space is often freed soon.
+- **Without a trash** (the system trash refused, for example on a network volume), a file the server deleted is deleted outright, and a folder only if it's empty. A folder with contents is left in place and reported.
 
 ## One sync run
 
 `engine::sync::sync_once` is one run of a folder:
 1. `recover`.
 2. Scan and discover.
-3. Hash the candidate files.
-4. Reconcile.
-5. Compare checksum-less files created on both sides.
-6. Stop if a guard tripped (unless the user confirmed) or if it's a dry run.
-7. Execute, and record errors.
+3. Trim (`reconcile::trim`): leave out the contents of folders that are settled on every side, and fill in from the journal what is known to be as in it (unchanged server folders, and the unscanned rest of a targeted run) only where it isn't left out.
+4. Hash the candidate files.
+5. Reconcile.
+6. Compare checksum-less files created on both sides.
+7. Stop if a guard tripped (unless the user confirmed) or if it's a dry run.
+8. Execute, and record errors.
 
-- **Full or targeted.** A run always reconciles the whole folder. A *full* run scans all of it. A *targeted* run (`LocalScope::Dirs`) scans only the folders the watcher reported, plus the folders whose contents changed on the server (the parents of new, changed, moved and deleted server items). Everything else comes from the journal as it was last synced. Keeping the whole folder in scope means moves between folders and the safety guards still work. The executor's guards check the real files before changing anything, so a local change nobody reported is never overwritten: it waits for the next full run.
+- **Full or targeted.** A run always reconciles the whole folder. A *full* run scans all of it. A *targeted* run (`LocalScope::Dirs`) scans only the folders the watcher reported, plus the folders whose contents changed on the server (the parents of new, changed, moved and deleted server items). Everything else comes from the journal as it was last synced. Keeping the whole folder in scope means moves between folders and the safety guards still work. What can't change the plan isn't loaded or reconciled, though: a targeted run reads no journal rows inside server folders that are unchanged and not scanned, and trimming leaves out every settled folder's contents, so a run that only checks the server holds a few hundred items, not the whole folder. The executor's guards check the real files before changing anything, so a local change nobody reported is never overwritten: it waits for the next full run.
 - **Settling:** a file modified less than `min_age` ago (2 s in continuous sync) isn't uploaded yet, since it may still be being written. The report lists it, and the runner comes back for it.
 - `bsync sync LOCAL REMOTE` runs one full run with a progress line. Ctrl-C cancels cleanly, and when a guard trips the CLI asks before running again. On a first sync, a missing local or server folder is created.
 
@@ -120,8 +134,10 @@ One SQLite database per sync folder, in the data directory (`journal` crate).
 - **Debounce:** a run starts once triggers have been quiet for 1 s, or 10 s after the first one at the latest. One run at a time; triggers that arrive during a run wait for the next one.
 - **Full runs** happen at startup, when the watcher lost events, after a wake or a network change, and every 6 hours.
 - **Without notify_push**, or while it's disconnected, the runner checks the server folder's ETag every 30 s.
-- **Follow-ups:** files that were too new to upload, ops that found something changed, and paths waiting for an error backoff each get another run when they're due. A run that couldn't start (the server unreachable) is retried after 15 s, doubling up to 10 minutes.
+- **Follow-ups:** files that were too new to upload, ops that found something changed, and paths waiting for an error backoff each get another run when they're due. A run that couldn't start (the server unreachable, in maintenance) or that stopped is retried after 15 s, doubling up to 10 minutes, and reported as `RunnerEvent::Failed` so the UI says "retrying", not "up to date".
+- **A rejected login ends the runner** (`RunEnd::NeedsLogin`): a 401 in a run, in discovery or in the poll. Retrying a revoked app password would only fill the server's log.
 - **Wake and network changes** (`platform::SystemWatch`) are noticed once a minute by comparing snapshots. The wall clock moving much further than the monotonic clock means the computer slept. A change in the set of IP addresses means the network changed. Native notifications (NSWorkspace and NWPathMonitor, Windows power and network events, logind and NetworkManager) can replace this later.
+- **Power** (`platform::power`, asked with the same once-a-minute check through `RunnerOptions::power`): on battery at 20 % or less, or in macOS Low Power Mode, runs are held back and their triggers collected (`RunnerEvent::Held`, `SyncState::Held`, "Waiting to sync: the battery is low"). "Sync now" still runs. When power is back (`RunnerEvent::Resumed`), what waited syncs at once. macOS reads `pmset`, Linux `/sys/class/power_supply`; Windows and metered networks aren't detected yet.
 - **Idle,** the runner wakes only for that once-a-minute check and, without notify_push, the 30 s poll. Measured on `bsync daemon`: 0.01 s of CPU in 50 s.
 - `bsync daemon LOCAL REMOTE` runs one folder in the foreground and prints a line for every run that changed something. The desktop app runs every configured folder through `EngineHandle` (see [Engine handle](#engine-handle)).
 
@@ -174,10 +190,11 @@ Taking over a folder that already has the files, without transferring them (`eng
 `engine::supervisor::EngineHandle` is what the desktop app holds: every folder in `config.toml`, run together. It's cheap to clone, and its calls work from any executor.
 
 - **Its own runtime.** The engine runs on two tokio worker threads; the UI thread never blocks on it. Each call spawns its work there and returns a future the UI awaits. `spawn` runs other network calls (the login) on that runtime too.
-- **One task per folder.** It opens the journal, reads the ignore rules and connects through a `Backend`. While the server can't be reached it retries, doubling from 15 s to 10 minutes. A 401 means "log in again", and the folder waits for `add_account`. Once connected, it runs a `FolderRunner` with the local watcher and notify_push. Generations stop a stopped folder's late events from touching its restarted successor.
+- **One task per folder.** It opens the journal, reads the ignore rules and connects through a `Backend`. While the server can't be reached it retries, doubling from 15 s to 10 minutes. A 401, when connecting or later while running, means "log in again", and the folder waits for `add_account`. A server in maintenance mode is shown as retrying, with that reason (a 503 from the capabilities is checked against `status.php`). Once connected, it runs a `FolderRunner` with the local watcher and notify_push. Generations stop a stopped folder's late events from touching its restarted successor.
 - **Status out:** one `EngineStatus` through a `watch` channel. It holds:
   - accounts
-  - folders: state, last sync, conflicts, errors, waiting folders, a tripped safety check, transfers with progress
+  - folders: state, last sync, conflicts, errors (and how many of them are a full server or disk), waiting folders, a tripped safety check, transfers with progress
+  - per folder, what can't be synced and why (`not_synced`, at most 200 shown): names the disk, Windows or the server refuse, symbolic links, server entries that can't be used, folders kept because of them. Each run replaces what it looked at: the plan's problems, the local folders it scanned, the server folders it listed.
   - the last 100 activities
   - the overall state for the tray icon
   Progress is published at most every 100 ms. Events that deserve a notification (new conflicts, a safety check, a lost login) go out through a `broadcast` channel.
@@ -202,8 +219,9 @@ Taking over a folder that already has the files, without transferring them (`eng
 ## nc-api (protocol client)
 
 - **One `Client` per account.** It's cheap to clone and shares one connection pool. `Client::connect` checks the server version against `MIN_SERVER_MAJOR` and looks up the user id for DAV paths, which can differ from the login name.
-- **Errors say what to do.** Every error has an `ErrorClass` (`Transient`, `Auth`, `Item`, `Fatal`), following §3.4 of the plan. `nc-api` never retries behind the caller's back. `RetryPolicy::run` retries transient errors where the caller decides an operation is safe to repeat.
+- **Errors say what to do.** Every error has an `ErrorClass` (`Transient`, `Auth`, `Item`, `Fatal`), following §3.4 of the plan. `nc-api` never retries behind the caller's back. `RetryPolicy::run` retries transient errors where the caller decides an operation is safe to repeat, except maintenance mode, which lasts minutes at least. `is_maintenance`, `is_quota_exceeded`, `is_disk_full` and `is_locked` pick out the cases the engine treats specially. `crates/nc-api/tests/http_errors.rs` checks the rare answers against a mock server (`wiremock`): 401, 423, 429 and 503 with `Retry-After` (seconds and dates), maintenance mode, 507, 412, a 200 where a 207 belongs, and an 8 MB error body.
 - **Listings fail loudly.** PROPFIND responses are parsed while they stream in. A cut-off or malformed response is an error, never a shorter listing, so the engine can't read missing entries as deletions.
+- **Fuzzed:** the listing parser (also checking that the result doesn't depend on how the body arrives in chunks), error bodies, hrefs and path conversion. See [fuzz/README.md](../fuzz/README.md). An href is decoded segment by segment, and a decoded `/`, `.` or `..` is refused, so no href names a path outside the folder.
 - **Paths** are relative to the user's root, `/`-separated, with no leading or trailing slash. Each segment is percent-encoded on the way out and decoded on the way back. Unicode normalization is the engine's job.
 - **Uploads:** a single `PUT` with `If-Match` or `If-None-Match: *` for normal files. `ChunkedUpload` for large files; it can be resumed from its id after a restart. `bulk_upload` for many small new files; it has no ETag checks, so it's only for files that don't exist on the server yet.
 - **TLS** is rustls with aws-lc-rs, which includes post-quantum key exchange. Certificates are checked by the OS verifier, so a server the user's browser trusts is trusted here. The same config is used for HTTP and for the notify_push WebSocket.

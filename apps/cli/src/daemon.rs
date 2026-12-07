@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use engine::exec::{ExecOptions, FailClass, OpStatus};
-use engine::runner::{FolderRunner, RunnerEvent, RunnerOptions};
+use engine::runner::{FolderRunner, RunEnd, RunnerEvent, RunnerOptions};
 use engine::sync::{Report, SyncOptions};
 use engine::watch::{LocalWatcher, PushWatcher};
 use tokio::sync::mpsc;
@@ -92,7 +92,15 @@ pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> an
             let _ = out.flush();
         }
     };
-    tokio::join!(runner.run(rx, Some(ev_tx), &cancel), show);
+    let (end, ()) = tokio::join!(runner.run(rx, Some(ev_tx), &cancel), show);
+    if let RunEnd::NeedsLogin(m) = end {
+        writeln!(out, "The server refused the login: {m}")?;
+        writeln!(
+            out,
+            "Log in again with `bsync login`, then restart the daemon."
+        )?;
+        return Err(anyhow::anyhow!("the server refused the login"));
+    }
     writeln!(out, "Stopped.")?;
     Ok(())
 }
@@ -107,6 +115,8 @@ fn describe(event: &RunnerEvent) -> Option<String> {
             format::duration(*retry_in)
         )),
         RunnerEvent::Guard(_) => Some("stopped by a safety check:".to_owned()),
+        RunnerEvent::Held { why } => Some(format!("waiting to sync: {why}")),
+        RunnerEvent::Resumed => Some("syncing again".to_owned()),
     }
 }
 

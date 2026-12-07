@@ -1,5 +1,6 @@
 //! The conflicts window (both versions side by side, settle each) and the
-//! errors window (what failed and why, retry now).
+//! errors window (what failed and why, retry now; and what isn't synced at
+//! all, and why).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt};
 
 use engine::conflicts::Resolution;
-use engine::supervisor::EngineStatus;
+use engine::supervisor::{EngineStatus, NotSyncedSide};
 use journal::{ConflictRecord, ConflictSide, Kind as ItemKind, PathError};
 
 use crate::app::{self, Kind, Status};
@@ -427,10 +428,12 @@ impl Issues {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let loaded = self.loaded.get(&f.id)?;
-        if loaded.count == 0 {
+        let not_synced = self.show == Show::Errors && f.not_synced_total > 0;
+        if loaded.count == 0 && !not_synced {
             return None;
         }
         let body: AnyElement = match &loaded.items {
+            _ if loaded.count == 0 => div().into_any_element(),
             Err(e) if e.is_empty() => muted("Loading…", cx).into_any_element(),
             Err(e) => div()
                 .text_sm()
@@ -465,9 +468,86 @@ impl Issues {
                     )
                 })
                 .child(body)
+                .when(not_synced, |el| el.child(not_synced_rows(f, cx)))
                 .into_any_element(),
         )
     }
+}
+
+/// Items left out of the sync until something about them changes.
+fn not_synced_rows(f: &engine::supervisor::FolderStatus, cx: &App) -> AnyElement {
+    let shown = f.not_synced.len();
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .child(format!("Not synced ({})", f.not_synced_total)),
+        )
+        .child(muted(
+            "These stay as they are, here and on the server, until what the message \
+             describes changes. Nothing is retried.",
+            cx,
+        ))
+        .children(f.not_synced.iter().enumerate().map(|(i, n)| {
+            let file = PathBuf::from(&f.local_path).join(n.path.trim_start_matches('/'));
+            let where_ = match n.side {
+                NotSyncedSide::Local => "On this computer",
+                NotSyncedSide::Server => "On the server",
+                NotSyncedSide::Both => "Here and on the server",
+            };
+            let name = n.path.rsplit('/').next().unwrap_or_default().to_owned();
+            div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .text_color(cx.theme().warning)
+                        .size_4(),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .truncate()
+                                .child(n.path.clone()),
+                        )
+                        .child(div().text_sm().child(n.why.clone()))
+                        .child(muted(where_, cx)),
+                )
+                .when(n.side != NotSyncedSide::Server && file.exists(), |el| {
+                    el.child(
+                        Button::new(SharedString::from(format!("ns-show-{}-{i}", f.id)))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Search)
+                            .tooltip("Show in the file manager")
+                            .accessibility_label(format!("Show {name} in the file manager"))
+                            .on_click(move |_, _, _| app::reveal(&file)),
+                    )
+                })
+        }))
+        .when(f.not_synced_total > shown, |el| {
+            el.child(muted(
+                format!("… and {} more.", f.not_synced_total - shown),
+                cx,
+            ))
+        })
+        .into_any_element()
 }
 
 /// `5 min`, `2 h`.
@@ -496,9 +576,10 @@ impl Render for Issues {
             ),
             Show::Errors => (
                 "Sync problems",
-                "These items couldn't be synced. BetterSync tries again by itself; fix \
-                 what the message says, or retry now.",
-                "Nothing failed.",
+                "Items that failed are tried again by themselves; fix what the message \
+                 says, or retry now. Items that can't be synced at all are listed after \
+                 them.",
+                "Nothing failed, and everything can be synced.",
             ),
         };
         div()

@@ -350,6 +350,56 @@ async fn two_copies_stay_in_sync() {
     account.cleanup().await;
 }
 
+#[tokio::test]
+async fn names_the_server_forbids_are_listed_not_retried() {
+    let server = server_or_skip!();
+    let account = Account::new(&server).await;
+    let base = account.dir.clone();
+    // The server really refuses it.
+    let refused = account
+        .client
+        .put(
+            &format!("{base}/.htaccess"),
+            b"deny".to_vec(),
+            &nc_api::dav::PutOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    // (Nextcloud 35 says 500 "Invalid path", which looks transient: without
+    // the rules from the capabilities it would be retried for ever.)
+    assert!(
+        matches!(refused.status(), Some(400 | 403 | 500)),
+        "{refused}"
+    );
+
+    let caps = account.client.capabilities().await.unwrap();
+    let mut a = Copy::new(&account, &base);
+    a.remote =
+        Faulty::new(DavRemote::new(account.client.clone(), &base, true).with_name_rules(&caps));
+    a.write(".htaccess", b"deny");
+    a.write("fine.txt", b"fine");
+    let r = a.settle().await;
+    assert!(
+        r.plan
+            .problems
+            .iter()
+            .any(|p| p.path.as_str() == ".htaccess"),
+        "{:?}",
+        r.plan.problems
+    );
+    assert!(a.journal.errors().unwrap().is_empty());
+    let listing = engine::remote::Remote::list(&a.remote, &sync_path::SyncPath::root())
+        .await
+        .unwrap();
+    let names: Vec<_> = listing
+        .children
+        .iter()
+        .map(|i| i.path.as_str().to_owned())
+        .collect();
+    assert_eq!(names, ["fine.txt"]);
+    account.cleanup().await;
+}
+
 async fn scenario(account: &Account, base: &str) -> Copy {
     let c = Copy::new(account, base);
     c.write("up/small.txt", b"s");
@@ -521,6 +571,7 @@ async fn soak_with_the_runner() {
         debounce: Duration::from_millis(500),
         min_age: Duration::from_secs(1),
         poll_every: Duration::from_secs(5),
+        power: engine::runner::PowerCheck::never(),
         ..RunnerOptions::default()
     };
     let folder = Folder {
@@ -562,7 +613,7 @@ async fn soak_with_the_runner() {
                     }
                     RunnerEvent::Failed { error, .. } => failed.lock().unwrap().push(error),
                     RunnerEvent::Guard(g) => failed.lock().unwrap().push(format!("{g:?}")),
-                    RunnerEvent::Exec(_) => {}
+                    RunnerEvent::Held { .. } | RunnerEvent::Resumed | RunnerEvent::Exec(_) => {}
                 }
             }
         })
@@ -629,7 +680,7 @@ async fn soak_with_the_runner() {
         stop.cancel();
         n_edits
     };
-    let ((), n_edits) = tokio::join!(runner.run(rx, Some(ev_tx), &cancel), edits);
+    let (_, n_edits) = tokio::join!(runner.run(rx, Some(ev_tx), &cancel), edits);
     collect.await.unwrap();
     let failed = failed.lock().unwrap().clone();
     assert!(failed.is_empty(), "{failed:#?}");

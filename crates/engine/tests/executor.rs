@@ -432,7 +432,7 @@ async fn item_errors_wait_before_the_next_attempt() {
     s.write("f", "f");
     s.write("g", "g");
     let base = s.remote.calls();
-    s.remote.inject(base + 2, Fault::Fail(507));
+    s.remote.inject(base + 2, Fault::Fail(403));
     let r = s.sync().await;
     let out = r.outcome.unwrap();
     assert_eq!(out.failures().count(), 1);
@@ -462,6 +462,191 @@ async fn item_errors_wait_before_the_next_attempt() {
         .unwrap();
     assert!(r.clean());
     assert!(s.journal.errors().unwrap().is_empty());
+    s.assert_in_sync();
+}
+
+fn failed_with(r: &Report, class: FailClass) -> BTreeSet<String> {
+    let out = r.outcome.as_ref().unwrap();
+    r.plan
+        .ops
+        .iter()
+        .zip(&out.status)
+        .filter(|(_, st)| matches!(st, OpStatus::Failed(e) if e.class == class))
+        .map(|(o, _)| engine::sync::op_path(&o.op).as_str().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_full_server_stops_the_uploads_that_dont_fit() {
+    let mut s = Site::with_remote(MemRemote::default().without_bulk());
+    // One at a time, so the order is known: by path.
+    s.exec.transfers = 1;
+    for (name, size) in [("a", 10), ("b", 30), ("c", 20), ("d", 5)] {
+        s.write(name, &"x".repeat(size));
+    }
+    s.server_write("down", "from the server");
+    // The server takes nothing of 20 bytes or more.
+    s.remote.fail_named("put", Some(Fault::Fail(507)));
+    let r = s.sync().await;
+    // a (10) is refused: b (30) and c (20) aren't even tried; d (5) is.
+    assert_eq!(count(&s.remote.log(), "put"), 2);
+    let failed = failed_with(&r, FailClass::QuotaFull);
+    assert_eq!(failed, ["a", "b", "c", "d"].map(String::from).into());
+    assert!(r.outcome.as_ref().unwrap().stopped.is_none());
+    // Everything else went ahead.
+    assert_eq!(s.read("down").as_deref(), Some("from the server"));
+    let errors = s.journal.errors().unwrap();
+    assert_eq!(errors.len(), 4);
+    assert!(errors.iter().all(|e| e.class == "quota"), "{errors:?}");
+    // Space was freed: the next attempt sends them all.
+    s.remote.fail_named("put", None);
+    let r = s
+        .run(&SyncOptions {
+            retry_now: true,
+            ..s.opts()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.clean(), "{:#?}", r.plan.ops);
+    assert!(s.journal.errors().unwrap().is_empty());
+    s.assert_in_sync();
+}
+
+/// Chunks grow once an upload shows the connection is fast: the next
+/// upload (also in a later run) sends fewer, larger chunks.
+#[tokio::test]
+async fn chunks_grow_after_a_fast_upload() {
+    let mut s = Site::new();
+    s.exec.max_chunk_size = 64;
+    s.write("a.bin", &big("a"));
+    s.settle().await;
+    let first = count(&s.remote.log(), "chunk_put");
+    assert_eq!(first, 13, "16-byte chunks for 200 bytes");
+
+    // The in-memory server is instant, so the next upload uses the
+    // largest chunks.
+    s.write("b.bin", &big("b"));
+    s.settle().await;
+    let second = count(&s.remote.log(), "chunk_put") - first;
+    assert_eq!(second, 4, "64-byte chunks for 200 bytes");
+    assert_eq!(s.server_read("b.bin"), Some(big("b")));
+}
+
+/// A file locked on the server (files_lock, or another client's upload)
+/// waits and is tried again; the error says who has it, if the server says.
+#[tokio::test]
+async fn a_file_locked_on_the_server_waits_and_says_who_has_it() {
+    let s = Site::with_remote(MemRemote::default().without_bulk());
+    s.write("report.txt", "v1");
+    s.write("notes.txt", "v1");
+    s.write("old.txt", "v1");
+    s.settle().await;
+    let server = s.remote.inner();
+    server.lock_file(&p("report.txt"), Some("open in Nextcloud Office by Ann"));
+    server.lock_file(&p("notes.txt"), None);
+    server.lock_file(&p("old.txt"), Some("locked by Bob"));
+    s.write("report.txt", "v2 from here");
+    s.write("notes.txt", "v2 from here");
+    std::fs::remove_file(s.path("old.txt")).unwrap();
+
+    let r = s.sync().await;
+    let failed = failed_with(&r, FailClass::Transient);
+    assert_eq!(failed.len(), 3, "{:#?}", r.outcome);
+    let errors = s.journal.errors().unwrap();
+    let message = |path: &str| {
+        errors
+            .iter()
+            .find(|e| e.path == p(path))
+            .map(|e| e.message.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        message("report.txt"),
+        "/report.txt is open in Nextcloud Office by Ann on the server"
+    );
+    assert_eq!(
+        message("old.txt"),
+        "/old.txt is locked by Bob on the server"
+    );
+    assert!(message("notes.txt").contains("is locked"), "{errors:?}");
+    assert!(errors.iter().all(|e| e.class == "transient"), "{errors:?}");
+    assert_eq!(s.server_read("report.txt").as_deref(), Some("v1"));
+    assert_eq!(s.server_read("old.txt").as_deref(), Some("v1"));
+
+    for f in ["report.txt", "notes.txt", "old.txt"] {
+        server.unlock_file(&p(f));
+    }
+    let r = s
+        .run(&SyncOptions {
+            retry_now: true,
+            ..s.opts()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.clean(), "{:#?}", r.outcome);
+    assert_eq!(s.server_read("report.txt").as_deref(), Some("v2 from here"));
+    assert_eq!(s.server_read("old.txt"), None);
+    assert!(s.journal.errors().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_full_disk_stops_the_downloads_that_dont_fit() {
+    let mut s = Site::new();
+    s.exec.transfers = 1;
+    for (name, size) in [("a", 10), ("b", 30), ("c", 5)] {
+        s.server_write(name, &"x".repeat(size));
+    }
+    s.write("up", "from here");
+    s.remote.fail_named("get", Some(Fault::DiskFull));
+    let r = s.sync().await;
+    // a is refused, b isn't tried, c is.
+    assert_eq!(count(&s.remote.log(), "get"), 2);
+    assert_eq!(
+        failed_with(&r, FailClass::DiskFull),
+        ["a", "b", "c"].map(String::from).into()
+    );
+    assert_eq!(s.server_read("up").as_deref(), Some("from here"));
+    assert!(
+        s.journal
+            .errors()
+            .unwrap()
+            .iter()
+            .all(|e| e.class == "disk-full")
+    );
+    s.remote.fail_named("get", None);
+    let r = s
+        .run(&SyncOptions {
+            retry_now: true,
+            ..s.opts()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.clean(), "{:#?}", r.plan.ops);
+    s.assert_in_sync();
+}
+
+#[tokio::test]
+async fn maintenance_mode_stops_the_run() {
+    let s = Site::with_remote(MemRemote::default().without_bulk());
+    s.write("a", "a");
+    s.write("b", "b");
+    let base = s.remote.calls();
+    s.remote.inject(base + 2, Fault::Maintenance);
+    let r = s.sync().await;
+    let stopped = r.outcome.unwrap().stopped.unwrap();
+    assert_eq!(stopped.class, FailClass::Fatal);
+    assert!(stopped.message.contains("maintenance mode"), "{stopped}");
+    // Not the files' fault: nothing is held back for them.
+    assert!(s.journal.errors().unwrap().is_empty());
+    // A server in maintenance from the start: discovery fails.
+    s.remote.fail_all_with(Some(Fault::Maintenance));
+    let e = s.run(&s.opts()).await.unwrap().unwrap_err();
+    assert!(e.to_string().contains("maintenance") || format!("{e:?}").contains("maintenance"));
+    s.remote.fail_all_with(None);
+    s.settle().await;
     s.assert_in_sync();
 }
 
@@ -742,4 +927,159 @@ async fn files_modified_just_now_wait() {
     assert!(s.server_read("f").is_none());
     s.sync().await;
     assert_eq!(s.server_read("f").as_deref(), Some("f"));
+}
+
+/// A server item that can't be synced (here: a name that isn't NFC, at the
+/// place of `a/x.txt`) holds only its own place: `a/x.txt` isn't deleted
+/// locally although the server no longer lists it, and its siblings sync.
+#[tokio::test]
+async fn an_unusable_server_item_holds_only_its_place() {
+    let s = Site::new();
+    s.write("a/x.txt", "x");
+    s.write("a/y.txt", "y");
+    s.settle().await;
+
+    s.remote.with(|srv| srv.remove(&p("a/x.txt"))).unwrap();
+    s.remote
+        .inner()
+        .add_unusable(&p("a"), Some(p("a/x.txt")), "not NFC");
+    s.server_write("a/y.txt", "y from the server");
+    s.write("a/z.txt", "new here");
+    let r = s.settle().await;
+
+    assert_eq!(s.read("a/x.txt").as_deref(), Some("x"), "deleted locally");
+    assert_eq!(s.read("a/y.txt").as_deref(), Some("y from the server"));
+    assert_eq!(s.server_read("a/z.txt").as_deref(), Some("new here"));
+    assert!(r.plan.ops.is_empty());
+}
+
+/// The place an unusable server item holds stays held in later runs, also
+/// when nothing else in its folder changes: a local file there is never
+/// uploaded over it.
+#[tokio::test]
+async fn an_unusable_server_item_holds_its_place_in_later_runs() {
+    let s = Site::new();
+    s.write("a/y.txt", "y");
+    s.settle().await;
+
+    s.remote
+        .inner()
+        .add_unusable(&p("a"), Some(p("a/x.txt")), "not NFC");
+    // Its arrival changes the folder's ETag, as on a real server.
+    s.server_write("a/w.txt", "w");
+    s.write("a/x.txt", "only here");
+    let first = s.settle().await;
+    assert_eq!(s.read("a/w.txt").as_deref(), Some("w"));
+    assert!(first.listed > 1, "a/ listed: {first:?}");
+    let r = s.settle().await;
+    let r2 = s.settle().await;
+
+    assert_eq!(s.server_read("a/x.txt"), None);
+    assert!(r.listed > 1 && r2.listed > 1, "a/ listed again: {r:?}");
+    assert!(r.plan.ops.is_empty() && r2.plan.ops.is_empty());
+}
+
+/// A local name that can't be synced (a control character) doesn't hold
+/// up the rest of its folder, and keeps the folder (as it is) from being
+/// deleted here when the server deletes it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unsyncable_local_name_keeps_only_its_folder() {
+    use engine::reconcile::ProblemKind;
+
+    let s = Site::new();
+    s.write("a/ok.txt", "ok");
+    s.write("a/bad\u{1}name.txt", "only here");
+    s.settle().await;
+    assert_eq!(s.server_read("a/ok.txt").as_deref(), Some("ok"));
+
+    s.remote.with(|srv| srv.remove(&p("a"))).unwrap();
+    let r = s.settle().await;
+    assert_eq!(s.read("a/bad\u{1}name.txt").as_deref(), Some("only here"));
+    // The folder stays as it is, with a problem saying why.
+    assert_eq!(s.read("a/ok.txt").as_deref(), Some("ok"));
+    assert!(r.plan.ops.is_empty());
+    assert!(
+        r.plan
+            .problems
+            .iter()
+            .any(|pr| pr.path == p("a") && pr.kind == ProblemKind::HoldsUnsyncable),
+        "{:?}",
+        r.plan.problems
+    );
+}
+
+#[tokio::test]
+async fn a_server_name_too_long_for_this_disk_is_not_downloaded() {
+    let s = Site::new();
+    // 130 emoji, 264 UTF-16 units and 524 bytes: the server takes it, no
+    // local file system does.
+    let long = format!("{}.txt", "😀".repeat(130));
+    s.server_write(&long, "far away");
+    s.server_write("short.txt", "near");
+    let r = s.settle().await;
+    assert_eq!(s.read("short.txt").as_deref(), Some("near"));
+    assert!(
+        r.plan.problems.iter().any(|pr| pr.path == p(&long)
+            && pr.kind
+                == engine::reconcile::ProblemKind::InvalidName(sync_path::NameProblem::TooLong)),
+        "{:?}",
+        r.plan.problems
+    );
+    // Listed, not failed: nothing to retry, no download tried.
+    assert!(s.journal.errors().unwrap().is_empty());
+    assert_eq!(count(&s.remote.log(), "get"), 1);
+}
+
+#[tokio::test]
+async fn names_the_server_refuses_are_not_uploaded() {
+    let v = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let rules = sync_path::ServerNames::new(&v(&[".htaccess"]), &[], &v(&[":"]), &v(&[".blocked"]));
+    let s = Site::with_remote(MemRemote::default().with_name_rules(rules));
+    s.write("ok.txt", "ok");
+    s.write(".htaccess", "deny");
+    s.write("a:b.txt", "colon");
+    s.write("movie.BLOCKED", "half");
+    let r = s.settle().await;
+    assert_eq!(s.server_read("ok.txt").as_deref(), Some("ok"));
+    let refused: BTreeSet<String> = r
+        .plan
+        .problems
+        .iter()
+        .filter(|pr| matches!(pr.kind, engine::reconcile::ProblemKind::InvalidName(_)))
+        .map(|pr| pr.path.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        refused,
+        [".htaccess", "a:b.txt", "movie.BLOCKED"]
+            .map(String::from)
+            .into()
+    );
+    assert_eq!(s.server_read(".htaccess"), None);
+    assert!(s.journal.errors().unwrap().is_empty());
+    // Kept here.
+    assert_eq!(s.read("a:b.txt").as_deref(), Some("colon"));
+}
+
+/// A new local `readme` and a new server `README`: one name on this disk.
+/// Both are kept: `readme` is uploaded (the server tells them apart), and
+/// `README` stays on the server, listed as a case clash. Nothing is
+/// overwritten on either side.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn names_new_on_both_sides_that_differ_in_case_are_both_kept() {
+    let s = Site::new();
+    s.write("readme", "mine");
+    s.server_write("README", "theirs");
+    let r = s.settle().await;
+    assert!(r.plan.conflicts.is_empty());
+    assert!(
+        r.plan.problems.iter().any(|pr| pr.path == p("README")
+            && matches!(pr.kind, engine::reconcile::ProblemKind::CaseClash { .. })),
+        "{:?}",
+        r.plan.problems
+    );
+    assert_eq!(s.server_read("readme").as_deref(), Some("mine"));
+    assert_eq!(s.server_read("README").as_deref(), Some("theirs"));
+    assert_eq!(s.read("readme").as_deref(), Some("mine"));
 }

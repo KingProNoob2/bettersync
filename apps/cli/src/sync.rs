@@ -136,7 +136,8 @@ pub(crate) async fn prepare(
         }
     }
     let root = absolute(local)?;
-    let dav = DavRemote::new(client.clone(), remote, caps.bulk_upload.is_some());
+    let dav =
+        DavRemote::new(client.clone(), remote, caps.bulk_upload.is_some()).with_name_rules(&caps);
     Ok(Setup {
         client,
         caps,
@@ -422,7 +423,22 @@ fn print_report(r: &Report, dry_run: bool, out: &mut impl Write) -> anyhow::Resu
         )?;
     }
     for pr in &r.plan.problems {
-        writeln!(out, "can't sync {}: {:?}", p(&pr.path), pr.kind)?;
+        writeln!(out, "can't sync {}: {}", p(&pr.path), pr.kind)?;
+    }
+    for pr in &r.local_problems {
+        writeln!(
+            out,
+            "can't sync {} (here): {}",
+            pr.shown_path(),
+            pr.describe()
+        )?;
+    }
+    for (_, u) in &r.remote_unusable {
+        writeln!(
+            out,
+            "can't sync /{} (on the server): {}",
+            u.server_path, u.why
+        )?;
     }
     if !r.plan.held.is_empty() {
         writeln!(

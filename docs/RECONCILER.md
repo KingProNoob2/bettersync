@@ -13,7 +13,7 @@ let plan = reconcile(&Input { scope, base, local, local_unknown, remote, remote_
                               remote_scope_permissions, journal_total }, &Options { … });
 ```
 
-- **`scope`**: the directory being reconciled (the root for a full run). All three sides cover it completely. Discovery fills unchanged remote subtrees in from the journal, so an item missing from `remote` really is gone from the server.
+- **`scope`**: the directory being reconciled (the root for a full run). All three sides cover it completely, so an item missing from `remote` really is gone from the server. One exception: the contents of a folder that is *settled* all the way down may be left out of all three sides together (see Trimming).
 - **`local_unknown` / `remote_unknown`**: subtrees that couldn't be read (unreadable folders, failed listings, symlinks and other scanner problems). Nothing at or below them changes on either side, and the plan is not `complete`.
 - **`Options`**: ignore rules, selective-sync exclusions, whether the local disk is case-insensitive, whether to refuse names Windows can't store, `trust_size_and_mtime` (for adopting folders in Phase 6), and the mass-delete thresholds.
 
@@ -39,6 +39,14 @@ The plan:
 | `DeleteLocal { guard }` | Move to the OS trash; files only if unchanged since the scan. |
 | `DeleteRemote { if_match }` | `DELETE` (to the server trash bin) with `If-Match`. A folder's ETag covers everything inside, so nothing changed since the listing is lost. `if_match: None` when this plan's own earlier ops changed something inside the folder: the executor lists it again and deletes only if it holds nothing unexpected. |
 | `Record`, `JournalMove`, `Forget` | Journal only: both sides already agree. |
+
+## Trimming (`trim.rs`)
+
+Before reconciling, the engine passes the three sides through `reconcile::trim`. An item is *settled* when the journal has it, and both sides have it at the same path, with the same kind and exactly the recorded state (local: device, inode, size, mtime; server: file id, ETag, mtime, size, permissions). A settled folder whose whole subtree is settled on every side, with nothing unknown or kept in it, needs nothing, so its contents are left out of all three sides. The folder itself stays, so its name still takes part in clashes.
+
+This doesn't change the plan. Anything moved, deleted or created on any side makes its old and new parents (and their ancestors) unsettled, so they keep all their contents: deletions are still checked against everything inside, a new name against all its siblings, and a move is matched by inode or file id against its journal row. `trim` also fills in what the engine only knows to be as in the journal (server folders whose ETag didn't change, and the unscanned rest of a targeted run), and only where it isn't left out. With 100,000 files and little changed, the reconciler sees a few hundred items.
+
+The property tests check that trimming doesn't change any plan (below).
 
 ## Pipeline
 
@@ -224,6 +232,7 @@ Unit tests in `crates/engine/src/reconcile/tests.rs` cover hash candidates, subt
 3. **Convergence.** Both sides and the journal agree on everything outside conflicts, problems and held items.
 4. **Completeness.** `complete` is true whenever nothing was left out.
 5. **No loss.** Every file content that existed after the edits still exists on some side or in a trash.
+6. **Trimming changes nothing.** The plan with settled folders left out (`World::plan`, as the engine plans) equals the plan from the whole input. About half the generated cases have something to leave out.
 
 A second property, `edits_during_a_run_lose_nothing`, makes more edits between planning and executing, the way a user would while a sync runs. The guards must catch them, and nothing may be lost.
 

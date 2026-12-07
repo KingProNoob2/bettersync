@@ -19,7 +19,12 @@ x-db-env: &db-env
 services:
   db:
     image: mariadb:lts
-    command: --transaction-isolation=READ-COMMITTED --log-bin=binlog --binlog-format=ROW
+    # Test data only: don't flush to disk on every commit. Under Docker
+    # Desktop each flush is slow, and a single PUT (many commits) took 1.4 s
+    # instead of 0.2 s, which made benchmarks measure the database.
+    command: >-
+      --transaction-isolation=READ-COMMITTED --log-bin=binlog --binlog-format=ROW
+      --innodb-flush-log-at-trx-commit=2 --sync-binlog=0
     environment:
       <<: *db-env
       MARIADB_ROOT_PASSWORD: root-test

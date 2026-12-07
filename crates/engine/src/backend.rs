@@ -58,6 +58,10 @@ impl ConnectError {
             Some(401) => Self::NeedsLogin(format!(
                 "the server refused the app password ({context}); log in again"
             )),
+            // Nothing to add: the message says it all.
+            _ if e.is_maintenance() => {
+                Self::Unreachable("the server is in maintenance mode".into())
+            }
             _ if e.is_transient() => Self::Unreachable(text),
             _ => Self::Failed(text),
         }
@@ -168,10 +172,24 @@ impl Backend for DavBackend {
         triggers: UnboundedSender<Trigger>,
     ) -> Result<Connected<DavRemote>, ConnectError> {
         let client = self.client(account).await?;
-        let caps = client
-            .capabilities()
-            .await
-            .map_err(|e| ConnectError::from_api("reading the server's capabilities", &e))?;
+        let caps = match client.capabilities().await {
+            Ok(c) => c,
+            Err(e) => {
+                // A 503 says nothing more on this endpoint: ask status.php
+                // whether the server is down for maintenance or an upgrade.
+                if e.status() == Some(503)
+                    && let Ok(server) = nc_api::Url::parse(&account.server)
+                    && let Ok(status) = nc_api::ocs::ServerStatus::fetch(&server).await
+                    && let Err(why) = status.check_available()
+                {
+                    return Err(ConnectError::from_api("connecting", &why));
+                }
+                return Err(ConnectError::from_api(
+                    "reading the server's capabilities",
+                    &e,
+                ));
+            }
+        };
         let dir = nc_api::client::normalize_path(&folder.remote_path);
         if !dir.is_empty() {
             match client.stat(&dir).await {
@@ -209,7 +227,8 @@ impl Backend for DavBackend {
             client.clone(),
             &folder.remote_path,
             caps.bulk_upload.is_some(),
-        );
+        )
+        .with_name_rules(&caps);
         let watch = caps.notify_push.as_ref().map(|np| {
             Box::new(PushWatcher::start(
                 np.websocket.clone(),

@@ -179,7 +179,9 @@ fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
                     .label(button)
                     .on_click(move |_, _, cx| match id {
                         "conflicts" => crate::issues::open_conflicts(cx),
-                        "errors" => crate::issues::open_errors(cx),
+                        "errors" | "not-synced" | "server-full" | "disk-full" => {
+                            crate::issues::open_errors(cx);
+                        }
                         "login" => crate::setup::open_login_again(cx),
                         _ => crate::settings::open(cx),
                     }),
@@ -209,12 +211,50 @@ fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
             banner("guard", "A safety check stopped a sync".into(), "Review…").into_any_element(),
         );
     }
-    let errors: usize = s.folders.iter().map(|f| f.errors).sum();
+    let server_full: usize = s.folders.iter().map(|f| f.server_full).sum();
+    if server_full > 0 {
+        out.push(
+            banner(
+                "server-full",
+                format!("Your server storage is full: {server_full} file(s) not uploaded"),
+                "Details…",
+            )
+            .into_any_element(),
+        );
+    }
+    let disk_full: usize = s.folders.iter().map(|f| f.disk_full).sum();
+    if disk_full > 0 {
+        out.push(
+            banner(
+                "disk-full",
+                format!("The disk is full: {disk_full} file(s) not downloaded"),
+                "Details…",
+            )
+            .into_any_element(),
+        );
+    }
+    // The rest: what the banners above don't already say.
+    let errors: usize = s
+        .folders
+        .iter()
+        .map(|f| f.errors.saturating_sub(f.server_full + f.disk_full))
+        .sum();
     if errors > 0 {
         out.push(
             banner(
                 "errors",
-                format!("{errors} item(s) couldn't be synced"),
+                format!("{errors} item(s) failed and will be tried again"),
+                "Details…",
+            )
+            .into_any_element(),
+        );
+    }
+    let not_synced: usize = s.folders.iter().map(|f| f.not_synced_total).sum();
+    if not_synced > 0 {
+        out.push(
+            banner(
+                "not-synced",
+                format!("{not_synced} item(s) can't be synced"),
                 "Details…",
             )
             .into_any_element(),

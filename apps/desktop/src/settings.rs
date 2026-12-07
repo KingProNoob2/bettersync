@@ -516,31 +516,43 @@ impl Settings {
                         ),
                 )
             })
-            .when(f.conflicts > 0 || f.errors > 0, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .when(f.conflicts > 0, |el| {
-                            el.child(
-                                Button::new(key("conflicts"))
-                                    .small()
-                                    .icon(IconName::TriangleAlert)
-                                    .label(format!("{} conflict(s)…", f.conflicts))
-                                    .on_click(|_, _, cx| crate::issues::open_conflicts(cx)),
-                            )
-                        })
-                        .when(f.errors > 0, |el| {
-                            el.child(
-                                Button::new(key("errors"))
-                                    .small()
-                                    .icon(IconName::CircleX)
-                                    .label(format!("{} item(s) failed…", f.errors))
-                                    .on_click(|_, _, cx| crate::issues::open_errors(cx)),
-                            )
-                        }),
-                )
-            })
+            .when(
+                f.conflicts > 0 || f.errors > 0 || f.not_synced_total > 0,
+                |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .when(f.conflicts > 0, |el| {
+                                el.child(
+                                    Button::new(key("conflicts"))
+                                        .small()
+                                        .icon(IconName::TriangleAlert)
+                                        .label(format!("{} conflict(s)…", f.conflicts))
+                                        .on_click(|_, _, cx| crate::issues::open_conflicts(cx)),
+                                )
+                            })
+                            .when(f.errors > 0, |el| {
+                                el.child(
+                                    Button::new(key("errors"))
+                                        .small()
+                                        .icon(IconName::CircleX)
+                                        .label(format!("{} item(s) failed…", f.errors))
+                                        .on_click(|_, _, cx| crate::issues::open_errors(cx)),
+                                )
+                            })
+                            .when(f.not_synced_total > 0, |el| {
+                                el.child(
+                                    Button::new(key("not-synced"))
+                                        .small()
+                                        .icon(IconName::Info)
+                                        .label(format!("{} not synced…", f.not_synced_total))
+                                        .on_click(|_, _, cx| crate::issues::open_errors(cx)),
+                                )
+                            }),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()

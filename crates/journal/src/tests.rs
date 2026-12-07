@@ -121,6 +121,23 @@ fn children_and_descendants() {
         ["a", "a b", "a!", "a-b", "ab", "b"]
     );
     assert_eq!(j.all().unwrap().len(), names.len());
+
+    // Everything but the insides of some folders, still in path order.
+    let skip = |dirs: &[&str]| {
+        let dirs: Vec<SyncPath> = dirs.iter().map(|d| p(d)).collect();
+        let items = j.all_except(&dirs).unwrap();
+        paths(&items)
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(skip(&["a/y", "a"]), ["a", "a b", "a!", "a-b", "ab", "b"]);
+    assert_eq!(
+        skip(&["a/y/z", "b"]),
+        ["a", "a b", "a!", "a-b", "a/x", "a/y", "a/y/z", "ab", "b"]
+    );
+    assert_eq!(skip(&["nothing/here"]).len(), names.len());
+    assert!(skip(&[""]).is_empty());
 }
 
 #[test]

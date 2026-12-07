@@ -7,6 +7,8 @@
 //! 3. Both sides agree, apart from items in conflict or with a problem.
 //! 4. Nothing new is lost: every file content written since the last sync
 //!    still exists on one side or in a trash.
+//! 5. Leaving out settled folders (`reconcile::trim`) doesn't change the
+//!    plan.
 //!
 //! More cases: `PROPTEST_CASES=5000 cargo test --release -p engine --test convergence`.
 
@@ -306,6 +308,8 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
     apply_local(&mut w, &case.both, &mut c);
     apply_remote(&mut w, &case.both, &mut c);
     let fresh: BTreeSet<String> = contents_now(&w).difference(&before).cloned().collect();
+    // Leaving out settled folders changes nothing.
+    prop_assert_eq!(w.plan_with(true), w.plan_with(false));
 
     let plan = w.sync_until_quiet(6).map_err(TestCaseError::fail)?;
     // A further run still has nothing to do, and the same conflicts.
@@ -379,6 +383,7 @@ fn run_racy(case: &RacyCase) -> Result<(), TestCaseError> {
     apply_remote(&mut w, &case.base.both, &mut c);
 
     let plan = w.plan();
+    prop_assert_eq!(&plan, &w.plan_with(false));
     apply_local(&mut w, &case.local_during, &mut c);
     apply_remote(&mut w, &case.remote_during, &mut c);
     let fresh: BTreeSet<String> = contents_now(&w).difference(&before).cloned().collect();

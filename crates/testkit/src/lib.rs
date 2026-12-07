@@ -16,7 +16,9 @@ mod remote;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use engine::ignore::IgnoreRules;
-use engine::reconcile::{self, Input, Item, Kind, LocalItem, Op, Options, Plan, RemoteItem};
+use engine::reconcile::{
+    self, Input, Item, Kind, Known, LocalItem, Op, Options, Plan, RemoteItem, Sides,
+};
 pub use remote::{CallLog, Fault, Faulty, MemRemote};
 use sha1::{Digest, Sha1};
 pub use sync_path::SyncPath;
@@ -634,6 +636,8 @@ pub struct World {
     pub local_unknown: Vec<SyncPath>,
     /// Paths reported as unknown on the remote side.
     pub remote_unknown: Vec<SyncPath>,
+    /// Local directories holding unsyncable names.
+    pub local_kept: Vec<SyncPath>,
     /// Refuse names Windows can't store.
     pub windows_names: bool,
 }
@@ -650,17 +654,48 @@ impl World {
             excluded: vec![],
             local_unknown: vec![],
             remote_unknown: vec![],
+            local_kept: vec![],
             windows_names: false,
         }
     }
 
-    /// Plan like the engine will: reconcile, hash the candidates,
-    /// reconcile again with their checksums.
+    /// Plan like the engine will: leave out settled folders
+    /// ([`reconcile::trim`]), reconcile, hash the candidates, reconcile
+    /// again with their checksums.
     pub fn plan(&self) -> Plan {
+        self.plan_with(true)
+    }
+
+    /// [`plan`](Self::plan), with or without leaving out settled folders.
+    /// The plans must be the same.
+    pub fn plan_with(&self, trim: bool) -> Plan {
         let scope = SyncPath::root();
-        let mut local = self.local.snapshot();
-        let remote = self.remote.snapshot();
-        let base = self.journal.items();
+        let mut sides = Sides {
+            base: self.journal.items(),
+            local: self.local.snapshot(),
+            remote: self.remote.snapshot(),
+        };
+        let journal_total = sides.base.len();
+        if trim {
+            let frozen: Vec<SyncPath> = self
+                .local_unknown
+                .iter()
+                .chain(&self.remote_unknown)
+                .chain(&self.local_kept)
+                .cloned()
+                .collect();
+            let known = Known {
+                local_scanned: &[SyncPath::root()],
+                remote_unchanged: &[],
+                frozen: &frozen,
+            };
+            sides = reconcile::trim(sides, &known);
+        }
+        let Sides {
+            base,
+            mut local,
+            remote,
+        } = sides;
         let mut opts = Options::new(&self.ignore);
         opts.excluded = &self.excluded;
         opts.case_insensitive = self.local.case_insensitive;
@@ -673,8 +708,9 @@ impl World {
                 local_unknown: &self.local_unknown,
                 remote: &remote,
                 remote_unknown: &self.remote_unknown,
+                local_kept: &self.local_kept,
                 remote_scope_permissions: &self.remote.root_permissions,
-                journal_total: base.len(),
+                journal_total,
             };
             reconcile::reconcile(&input, &opts)
         };
@@ -686,8 +722,9 @@ impl World {
                 local_unknown: &self.local_unknown,
                 remote: &remote,
                 remote_unknown: &self.remote_unknown,
+                local_kept: &self.local_kept,
                 remote_scope_permissions: &self.remote.root_permissions,
-                journal_total: base.len(),
+                journal_total,
             };
             reconcile::hash_candidates(&input, &opts)
         };

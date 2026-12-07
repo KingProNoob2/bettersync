@@ -3,7 +3,7 @@
 A fast, reliable, cross-platform desktop sync client for [Nextcloud](https://nextcloud.com),
 written entirely in Rust, with a native GPU-rendered interface built on [GPUI](https://crates.io/crates/gpui).
 
-> **Status: early development (Phase 8 of 10 done).** `bsync daemon LOCAL REMOTE` keeps a folder in sync continuously: it watches the folder, listens for server changes (notify_push, or a check every 30 s without it), and syncs what changed, a second or so later. `bsync sync` runs one sync. `bsync exclude` and `bsync include` choose which server folders are synced, and `bsync adopt` takes over a folder from the official client without downloading it again. Conflicts are left as they are until you choose: `bsync conflicts` lists them, with the server's version to compare, and `bsync resolve` keeps yours, the server's or both. The desktop app (`cargo run -p bettersync-desktop`; on macOS `apps/desktop/macos/bundle.sh` builds a `.app`) sets up an account and folders, shows status, conflicts and errors, and changes settings, all without the CLI. See [docs/PLAN.md](docs/PLAN.md); how it works is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/RECONCILER.md](docs/RECONCILER.md).
+> **Status: early development (Phase 8 of 10 done).** `bsync daemon LOCAL REMOTE` keeps a folder in sync continuously: it watches the folder, listens for server changes (notify_push, or a check every 30 s without it), and syncs what changed, a second or so later. `bsync sync` runs one sync. `bsync exclude` and `bsync include` choose which server folders are synced, and `bsync adopt` takes over a folder from the official client without downloading it again. Conflicts are left as they are until you choose: `bsync conflicts` lists them, with the server's version to compare, and `bsync resolve` keeps yours, the server's or both. The desktop app (`cargo run -p bettersync-desktop`; on macOS `apps/desktop/macos/bundle.sh` builds a `.app`) sets up an account and folders, shows status, conflicts and errors, and changes settings, all without the CLI. Phase 9 (hardening) is under way: fuzzing, edge cases and a benchmark suite ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)). See [docs/PLAN.md](docs/PLAN.md); how it works is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/RECONCILER.md](docs/RECONCILER.md).
 >
 > BetterSync is an independent project and is not affiliated with or endorsed by Nextcloud GmbH.
 
@@ -27,7 +27,9 @@ written entirely in Rust, with a native GPU-rendered interface built on [GPUI](h
 | `apps/cli` | `bsync` command-line client |
 | `apps/desktop` | Desktop app: GPUI window and tray icon (`bettersync` binary) |
 | `docker/` | Local Nextcloud with notify_push for integration tests |
-| `docs/` | Plan, architecture and the reconciler's decision table |
+| `docs/` | Plan, architecture, the reconciler's decision table, benchmarks |
+| `fuzz/` | Fuzz targets for the server's responses and path handling (nightly, its own workspace) |
+| `scripts/` | Helper scripts, such as timing server changes for any sync client |
 
 ## Building
 

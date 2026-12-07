@@ -27,6 +27,11 @@ pub enum Fault {
     Crash,
     /// Do it, then stop the run the same way.
     CrashAfter,
+    /// Fail as Nextcloud does in maintenance mode (503,
+    /// `ServerMaintenanceMode`).
+    Maintenance,
+    /// Fail as if writing to the local disk ran out of space.
+    DiskFull,
 }
 
 /// Which calls were made, by name.
@@ -42,8 +47,22 @@ struct Session {
 #[derive(Debug, Default)]
 struct State {
     server: MemServer,
+    /// Items listings report as unusable, by directory.
+    unusable: HashMap<SyncPath, Vec<engine::remote::Unusable>>,
     sessions: HashMap<String, Session>,
     next_session: u64,
+    /// Locked items (files_lock), with who holds the lock, if known.
+    locks: HashMap<SyncPath, Option<String>>,
+}
+
+impl State {
+    /// 423 if `path` is locked, as Nextcloud answers a write to it.
+    fn check_lock(&self, method: &str, path: &SyncPath) -> Result<()> {
+        if self.locks.contains_key(path) {
+            return Err(http(method, path, 423, &format!("\"{path}\" is locked")));
+        }
+        Ok(())
+    }
 }
 
 /// An in-memory server behind the [`Remote`] trait. Clones share the server.
@@ -51,6 +70,7 @@ struct State {
 pub struct MemRemote {
     state: Arc<Mutex<State>>,
     bulk: bool,
+    names: Option<Arc<sync_path::ServerNames>>,
 }
 
 impl Default for MemRemote {
@@ -80,6 +100,22 @@ fn from_message(method: &str, path: &SyncPath, msg: &str) -> nc_api::Error {
     http(method, path, status, msg)
 }
 
+fn fault_error_for(fault: Fault) -> Option<nc_api::Error> {
+    match fault {
+        Fault::Fail(status) => Some(fault_error(status)),
+        Fault::Maintenance => Some(nc_api::Error::Http {
+            method: "INJECTED".into(),
+            path: String::new(),
+            status: 503,
+            message: Some("System is in maintenance mode.".into()),
+            exception: Some(r"OCA\DAV\Exception\ServerMaintenanceMode".into()),
+            retry_after: None,
+        }),
+        Fault::DiskFull => Some(nc_api::Error::Io(std::io::ErrorKind::StorageFull.into())),
+        Fault::LoseAnswer | Fault::Crash | Fault::CrashAfter => None,
+    }
+}
+
 fn fault_error(status: u16) -> nc_api::Error {
     if status == 0 {
         nc_api::Error::Interrupted("injected: connection dropped".into())
@@ -104,7 +140,16 @@ impl MemRemote {
                 ..State::default()
             })),
             bulk: true,
+            names: None,
         }
+    }
+
+    /// Announce `rules` as the names this server refuses. (It doesn't
+    /// enforce them; the engine shouldn't send such names at all.)
+    #[must_use]
+    pub fn with_name_rules(mut self, rules: sync_path::ServerNames) -> Self {
+        self.names = Some(Arc::new(rules));
+        self
     }
 
     /// Without bulk upload support.
@@ -128,6 +173,35 @@ impl MemRemote {
         self.lock().server.clone()
     }
 
+    /// Lock `path` (as files_lock does), held by `holder` ("locked by Ann",
+    /// as [`Remote::lock_holder`] says it); `None` for a lock the server
+    /// says nothing about. Writes, moves and deletes of it fail with 423.
+    pub fn lock_file(&self, path: &SyncPath, holder: Option<&str>) {
+        self.lock()
+            .locks
+            .insert(path.clone(), holder.map(str::to_owned));
+    }
+
+    /// Release the lock on `path`.
+    pub fn unlock_file(&self, path: &SyncPath) {
+        self.lock().locks.remove(path);
+    }
+
+    /// From now on, listings of `dir` also report an item that can't be
+    /// synced (as a real server does for a name that isn't NFC), which
+    /// would sit at `path`.
+    pub fn add_unusable(&self, dir: &SyncPath, path: Option<SyncPath>, why: &str) {
+        self.lock()
+            .unusable
+            .entry(dir.clone())
+            .or_default()
+            .push(engine::remote::Unusable {
+                server_path: format!("{dir}/(unusable)"),
+                path,
+                why: why.to_owned(),
+            });
+    }
+
     async fn call<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
         f(&mut self.lock())
     }
@@ -136,6 +210,11 @@ impl MemRemote {
 #[derive(Debug, Default)]
 struct Faults {
     planned: BTreeMap<u64, Fault>,
+    /// Every call fails with this status (a revoked password, a server
+    /// down for maintenance) until cleared.
+    always: Option<Fault>,
+    /// Every call of this name fails so, until cleared.
+    named: HashMap<&'static str, Fault>,
     calls: u64,
     log: CallLog,
     crash: Option<CancellationToken>,
@@ -173,6 +252,29 @@ impl<R: Remote> Faulty<R> {
         self.lock().planned.insert(call, fault);
     }
 
+    /// Fail every call from now on with `status`, or stop doing so with
+    /// `None`.
+    pub fn fail_all(&self, status: Option<u16>) {
+        self.lock().always = status.map(Fault::Fail);
+    }
+
+    /// Fail every call from now on with `fault` (one that fails before the
+    /// call: [`Fault::Fail`], [`Fault::Maintenance`], [`Fault::DiskFull`]),
+    /// or stop doing so with `None`.
+    pub fn fail_all_with(&self, fault: Option<Fault>) {
+        self.lock().always = fault;
+    }
+
+    /// Fail every call named `name` (as in [`Self::log`]) with `fault`, or
+    /// stop doing so with `None`.
+    pub fn fail_named(&self, name: &'static str, fault: Option<Fault>) {
+        let mut f = self.lock();
+        match fault {
+            Some(fault) => f.named.insert(name, fault),
+            None => f.named.remove(name),
+        };
+    }
+
     /// Calls made so far.
     pub fn calls(&self) -> u64 {
         self.lock().calls
@@ -206,15 +308,17 @@ impl<R: Remote> Faulty<R> {
             f.calls += 1;
             f.log.push(name);
             let n = f.calls;
-            f.planned.remove(&n)
+            f.planned
+                .remove(&n)
+                .or_else(|| f.named.get(name).copied())
+                .or(f.always)
         };
-        match fault {
-            Some(Fault::Fail(status)) => return Err(fault_error(status)),
-            Some(Fault::Crash) => {
-                self.crash_now();
-                return std::future::pending().await;
-            }
-            _ => {}
+        if let Some(e) = fault.and_then(fault_error_for) {
+            return Err(e);
+        }
+        if fault == Some(Fault::Crash) {
+            self.crash_now();
+            return std::future::pending().await;
         }
         let r = call.await;
         match fault {
@@ -264,6 +368,15 @@ impl<R: Remote> Remote for Faulty<R> {
 
     fn bulk_supported(&self) -> bool {
         self.inner.bulk_supported()
+    }
+
+    fn name_rules(&self) -> Option<&sync_path::ServerNames> {
+        self.inner.name_rules()
+    }
+
+    // Not a numbered call: fault plans stay as they were.
+    async fn lock_holder(&self, path: &SyncPath) -> Option<String> {
+        self.inner.lock_holder(path).await
     }
 
     async fn bulk(&self, files: &[BulkFile]) -> Result<Vec<Result<Stored, String>>> {
@@ -410,7 +523,7 @@ impl Remote for MemRemote {
             Ok(Listing {
                 dir: dir_item,
                 children,
-                unusable: vec![],
+                unusable: st.unusable.get(dir).cloned().unwrap_or_default(),
             })
         })
         .await
@@ -449,12 +562,23 @@ impl Remote for MemRemote {
 
     async fn put(&self, path: &SyncPath, data: Bytes, args: &PutArgs) -> Result<Stored> {
         let content = text(path, &data)?;
-        self.call(|st| store(&mut st.server, path, &content, args, true))
-            .await
+        self.call(|st| {
+            st.check_lock("PUT", path)?;
+            store(&mut st.server, path, &content, args, true)
+        })
+        .await
     }
 
     fn bulk_supported(&self) -> bool {
         self.bulk
+    }
+
+    fn name_rules(&self) -> Option<&sync_path::ServerNames> {
+        self.names.as_deref()
+    }
+
+    async fn lock_holder(&self, path: &SyncPath) -> Option<String> {
+        self.lock().locks.get(path).cloned().flatten()
     }
 
     async fn bulk(&self, files: &[BulkFile]) -> Result<Vec<Result<Stored, String>>> {
@@ -473,6 +597,9 @@ impl Remote for MemRemote {
                         checksum: crate::checksum(c),
                         if_match: st.server.get(&f.path).map(|n| n.etag.clone()),
                     };
+                    if st.locks.contains_key(&f.path) {
+                        return Err(format!("\"{}\" is locked", f.path));
+                    }
                     store(&mut st.server, &f.path, c, &args, false).map_err(|e| e.to_string())
                 })
                 .collect())
@@ -540,6 +667,7 @@ impl Remote for MemRemote {
                 return Err(http("MOVE", &session.path, 400, "incomplete upload"));
             }
             let content = text(&session.path, &data)?;
+            st.check_lock("MOVE", &session.path)?;
             let stored = store(&mut st.server, &session.path, &content, args, true)?;
             st.sessions.remove(&session.id);
             Ok(stored)
@@ -572,6 +700,8 @@ impl Remote for MemRemote {
 
     async fn rename(&self, from: &SyncPath, to: &SyncPath) -> Result<()> {
         self.call(|st| {
+            st.check_lock("MOVE", from)?;
+            st.check_lock("MOVE", to)?;
             st.server
                 .rename(from, to)
                 .map_err(|m| from_message("MOVE", from, &m))
@@ -581,6 +711,7 @@ impl Remote for MemRemote {
 
     async fn delete(&self, path: &SyncPath, if_match: Option<&str>) -> Result<()> {
         self.call(|st| {
+            st.check_lock("DELETE", path)?;
             let n = st
                 .server
                 .get(path)

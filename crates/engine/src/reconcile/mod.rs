@@ -36,10 +36,12 @@ mod decide;
 mod schedule;
 #[cfg(test)]
 mod tests;
+mod trim;
 
 pub use journal::{Item, Kind, LocalState, RemoteState};
 pub use sync_path::NameProblem;
 use sync_path::SyncPath;
+pub use trim::{Known, Sides, trim};
 
 use crate::ignore::IgnoreRules;
 use crate::local::LocalEntry;
@@ -78,6 +80,20 @@ impl LocalItem {
         LocalGuard {
             size: self.size,
             mtime_ns: self.mtime_ns,
+        }
+    }
+}
+
+impl From<LocalEntry> for LocalItem {
+    fn from(e: LocalEntry) -> Self {
+        Self {
+            path: e.path,
+            kind: e.kind,
+            size: e.size,
+            mtime_ns: e.mtime_ns,
+            device: e.device,
+            inode: e.inode,
+            checksum: None,
         }
     }
 }
@@ -132,9 +148,11 @@ impl RemoteItem {
 }
 
 /// What the reconciler looks at. All three sides cover the same subtree,
-/// `scope`, completely: the discovery layer fills unchanged remote subtrees
-/// in from the journal, so an item missing from `remote` really is gone
-/// from the server.
+/// `scope`, completely, so an item missing from `remote` really is gone
+/// from the server. The one exception: the contents of a folder that is
+/// settled on every side, all the way down, may be left out of all three
+/// together ([`trim`] does that, and fills in what the engine knows is
+/// as in the journal).
 #[derive(Debug, Clone, Copy)]
 pub struct Input<'a> {
     /// The directory being reconciled (the sync root for a full run). The
@@ -148,6 +166,10 @@ pub struct Input<'a> {
     /// read, and paths the scanner reported problems for (symlinks, special
     /// files). Nothing at or below them is changed on either side.
     pub local_unknown: &'a [SyncPath],
+    /// Local directories holding items that can't be synced (names the
+    /// scanner can't use). They sync as usual, but aren't deleted locally
+    /// when the server deletes them: the unsynced items would go with them.
+    pub local_kept: &'a [SyncPath],
     /// The remote listing of `scope`.
     pub remote: &'a [RemoteItem],
     /// Remote paths whose listing failed.
@@ -170,6 +192,8 @@ pub struct Options<'a> {
     pub case_insensitive: bool,
     /// Refuse remote names Windows can't store.
     pub windows_names: bool,
+    /// Names the server refuses: not uploaded.
+    pub server_names: Option<&'a sync_path::ServerNames>,
     /// Treat two files with the same size and modification time (to the
     /// second) as equal when no checksums decide it. Used when adopting a
     /// folder (Phase 6).
@@ -186,6 +210,7 @@ impl<'a> Options<'a> {
             excluded: &[],
             case_insensitive: cfg!(any(target_os = "macos", target_os = "windows")),
             windows_names: cfg!(windows),
+            server_names: None,
             trust_size_and_mtime: false,
             mass_delete: MassDelete::default(),
         }
@@ -412,6 +437,30 @@ pub enum ProblemKind {
         /// What was refused: "create", "modify", "delete", "move".
         action: &'static str,
     },
+    /// A folder deleted on the server that holds local items with names
+    /// that can't be synced. It stays here as it is, so they aren't lost.
+    HoldsUnsyncable,
+}
+
+impl std::fmt::Display for ProblemKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CaseClash { other } => write!(
+                f,
+                "its name differs from {other} only in upper and lower case, which this \
+                 disk can't tell apart"
+            ),
+            Self::InvalidName(problem) => write!(f, "its name {problem}"),
+            Self::ReadOnly { action } => write!(
+                f,
+                "the server doesn't allow you to {action} it (a read-only share)"
+            ),
+            Self::HoldsUnsyncable => f.write_str(
+                "deleted on the server, but kept here: it holds items whose names \
+                 can't be synced",
+            ),
+        }
+    }
 }
 
 /// An item left as it is, on both sides, because it can't be synced.

@@ -199,7 +199,7 @@ Inputs: the base (journal), the local snapshot and the remote snapshot for the a
 - **Uploads:**
   - Files ≤ 1 MiB are batched through **bulk upload** (`POST /remote.php/dav/bulk`, multipart, with `X-File-Path`, `X-File-MD5` and `X-File-Mtime` per part).
   - Medium files use a single `PUT` with `X-OC-Mtime` and `OC-Checksum`, and `If-Match: <etag>` when overwriting so a newer server version is never clobbered silently.
-  - Large files use **chunked upload v2**: `MKCOL /remote.php/dav/uploads/<user>/<id>` with `Destination`, chunk `PUT`s (default 10 MiB, adaptive up to 100 MiB based on throughput), then `MOVE .file` with `OC-Total-Length` and `X-OC-Mtime`. Progress is stored in the `uploads` table, so after a restart an upload resumes from the last confirmed chunk.
+  - Large files use **chunked upload v2**: `MKCOL /remote.php/dav/uploads/<user>/<id>` with `Destination`, chunk `PUT`s (default 10 MiB, adaptive up to 64 MiB based on throughput, fewer at a time as they grow so memory stays near 64 MiB), then `MOVE .file` with `OC-Total-Length` and `X-OC-Mtime`. Progress is stored in the `uploads` table, so after a restart an upload resumes from the last confirmed chunk.
   - The file is hashed while being read, and it is checked again after upload that it didn't change mid-transfer.
 - **Deletes:** local deletes go to the OS trash. Remote deletes go to the Nextcloud trashbin, which is server-side behaviour.
 - **Errors** are classified as transient (network, 5xx, 423 Locked, 429), auth (401), fatal-for-item (403, 507 quota, invalid name) or fatal-for-run. Transient errors back off exponentially per path. Auth errors pause the account and ask the user to log in again.
@@ -225,6 +225,8 @@ These go into a benchmark suite run in CI (with a dockerised server) and before 
 | Remote change notification to download started | < 2 s with notify_push |
 | Initial sync of 10k small files | Limited by bandwidth and server, not by the client. Ideally ≥ 5× faster than the official client thanks to bulk upload and parallelism |
 | 10 GB single file | Line-rate, resumable, constant memory |
+
+**Measured in Phase 9** with the benchmark suite: startup, idle CPU, notification latency and large files meet their targets; idle memory with 100k files doesn't yet (39–72 MB). Numbers and how to compare with the official client: [BENCHMARKS.md](BENCHMARKS.md).
 
 **Baseline (Phase 0, empty GPUI shell, macOS arm64 release build, 2026-12-06):** tray only 17 MB and 0 % CPU; window open 41 MB and about 0.4 % CPU; binary 5.3 MB. Memory is the physical footprint as `top` reports it. RSS, which also counts shared system libraries, is about 100 MB with the window open. The Tauri dev build tried earlier had about 140 MB RSS in its main process, plus WebKit's separate processes. That was a debug build, so it's only a rough comparison.
 
@@ -361,7 +363,7 @@ Each phase ends with something that runs and is tested. Rough durations assume o
   - The in-memory `MemRemote` copies the server quirks found here, so the fast tests catch them too.
   - Q1 and Q2 stay "ask" (Phase 3).
 - Not done, and moved to later phases:
-  - Adaptive chunk size: chunks are a fixed 10 MiB, raised only to stay under the server's chunk count limit (Phase 9).
+  - Adaptive chunk size: chunks are a fixed 10 MiB, raised only to stay under the server's chunk count limit (Phase 9, done there).
   - A test that kills the CLI process itself is manual for now. The automated tests drop the run at the `Remote` boundary, which is the same thing for the engine.
   - The server version of "kill a big first sync at random moments" (`killed_at_random_moments_a_first_sync_still_completes`) is `#[ignore]`d. Against docker, it hadn't settled minutes after 8 kills, and it isn't known yet whether that's only the server working through the killed runs' requests (Phase 9).
   - The second run after a sync still plans metadata-only records (new folder ETags, the permissions of files that were bulk uploaded). It changes nothing on either side.
@@ -400,7 +402,7 @@ Each phase ends with something that runs and is tested. Rough durations assume o
   - A first sync creates a missing server folder too.
 - Not done, and moved to later phases:
   - The 24-hour soak.
-  - Native wake and network notifications, and pausing on battery or a metered network (§3.5); both are Phase 9.
+  - Native wake and network notifications, and pausing on battery or a metered network (§3.5); both are Phase 9 (low battery is done there).
   - Replaying FSEvents since the last run (§3.1), for a faster startup on macOS (Phase 9).
   - Several folders and accounts at once (`Supervisor`, `EngineHandle`); these arrive with the desktop app (Phase 8).
 
@@ -590,6 +592,48 @@ The walk-through found two engine bugs, both fixed and covered by `a_failed_item
 2. Platform edge cases: case clashes, NFD names, Windows reserved names and long paths, read-only shares, files locked by other apps, disk full, quota exceeded, server in maintenance mode (503), expired or revoked app password.
 3. A benchmark suite (§4) and a comparison against the official client.
 4. A dogfooding period on your own account.
+
+**Status (2026-12-07): fuzzing, the edge cases, the benchmark suite, adaptive chunks, locked files, the mock-server error tests and holding back on low battery are done; the comparison with the official client, re-measuring at 100k files, and dogfooding are not.**
+- **Fuzzing** (`fuzz/`, cargo-fuzz on nightly, its own workspace; see [fuzz/README.md](../fuzz/README.md)): five targets for PROPFIND listings (also checking that the result doesn't depend on how the body is split into chunks), error bodies, hrefs, `SyncPath` and Unix local names. Seeds include real responses from the Docker server. Two minutes per target found nothing. Writing the href checks led to a fix first: hrefs are decoded segment by segment, and a decoded `/`, `.` or `..` is refused.
+- **Edge cases:**
+  - **Revoked or expired app password while running:** a 401 in a run, in discovery or in the poll ends the runner (`RunEnd::NeedsLogin`). The folder shows "log in again" and stops calling the server until the account is added again. The CLI daemon says to log in again.
+  - **Maintenance mode** (checked against a real server: 503 with `ServerMaintenanceMode`, `status.php` says `"maintenance":true`): stops the run without retrying inside it, shows "the server is in maintenance mode" as retrying, and tries again with a growing delay. When connecting, a 503 from the capabilities is checked against `status.php`.
+  - **Server storage full (507) and local disk full:** the rest of the run goes ahead. Uploads (or downloads) at least as large as the smallest that didn't fit fail at once instead of being sent. The folder counts them separately, the popover has a banner for each, and they're retried after at most 30 minutes.
+  - **Names that can't exist somewhere:**
+    - longer than the local file system allows (255 UTF-16 units on macOS and Windows, 255 bytes on Linux; 100 CJK characters fit the server but not a Linux disk)
+    - Windows device names with superscript digits (`COM¹`–`³`, `LPT¹`–`³`), `CONIN$`, `CONOUT$`
+    - names the server forbids, from its capabilities (Nextcloud 30+). Nextcloud 35 answers `.htaccess` with a 500, which would otherwise be retried for ever.
+
+    They are listed, not retried, and not deleted.
+  - **Case clashes:** final sigma (`ς`) now clashes with `σ`, as on APFS and NTFS. A new local `readme` and a new server `README` on a case-insensitive disk: `readme` is uploaded (the server tells them apart), `README` stays on the server and is listed as a case clash; nothing is overwritten (test `names_new_on_both_sides_that_differ_in_case_are_both_kept`).
+  - **What can't be synced is shown:** a "Not synced" list in the Errors window, a popover banner and a count per folder, each with the reason (symbolic links, invalid names, server entries without a file id or not in NFC, folders kept because of them). A server entry that can't be used now holds only its own place, not its whole folder. A local name that can't be uploaded keeps its folder from being deleted when the server deletes it.
+  - **No trash available** (a network volume): files the server deleted are deleted outright; a folder only if empty, otherwise it's kept and reported.
+  - **Tests:** executor tests for a full server, a full disk, maintenance mode, a name too long, names the server refuses, unusable server items and unsyncable local names; supervisor tests for a revoke while running, maintenance and a full server, and the not-synced list; runner tests for a revoke at the next run and at the next poll; a real-server test that `.htaccess` is listed, not retried.
+- **Benchmarks** (`cargo run --release -p engine --example bench`; see [BENCHMARKS.md](BENCHMARKS.md)): upload, download, startup, idle, notify latency and a large file, against the Docker server. The datasets live on the server, so the official client can sync the same folders; BENCHMARKS.md has the commands for its `nextcloudcmd`, and `scripts/bench-appear.sh` times server changes for either client. The test server's database no longer flushes to disk on every commit: under Docker Desktop that made a single PUT take 1.4 s instead of 0.23 s, and the benchmarks measured the database.
+- **Measured** (macOS arm64, release build, against the Docker server; details in [BENCHMARKS.md](BENCHMARKS.md)):
+  - Startup with 100k files and nothing changed: 2.47 s (target < 3 s).
+  - Idle CPU with 100k files: 0.03 %, no runs in 60 s (target ~0 %).
+  - Server change to download started: 1.55 s (target < 2 s); 1 s of it is the runner's debounce.
+  - 1 GB file over localhost: 332 MB/s up, 497 MB/s down, peak memory 41–43 MB.
+  - Small files: 10k uploaded in 72 s (138 files/s) and downloaded in 85 s (118 files/s); 100k downloaded in 917 s. A single PUT takes the server 0.23 s, so these are mostly server time.
+  - **Idle memory with 100k files: 39–72 MB, over the 30 MB target.** Only about 3.4 MB of it is live heap. The rest is free memory the allocator keeps after the startup run's peak of about 240 MB (2.3 KB per file); `malloc_zone_pressure_relief` releases none of it.
+  - **A run at 100k files costs about 2.4 s of CPU** even when it only checks the server, because it loads the journal and reconciles the whole folder.
+  - Both were measured before the change below and need re-measuring.
+- **Cheaper runs** (after the measurements above): a run now holds only what can change its plan. `reconcile::trim` leaves out the contents of folders settled on every side (same path, kind and recorded state, all the way down) before reconciling, and fills in from the journal what is known to be as in it only where that matters. Discovery no longer copies unchanged server folders out of the journal, a targeted run no longer copies the unscanned local side, and it doesn't read journal rows inside unchanged, unscanned server folders (`Journal::all_except`). The journal's items and the local scan are held once each, in vectors sized up front. Measured per file with a counting allocator against the in-memory server (`crates/engine/tests/run_cost.rs`, under a second): a full run with nothing changed went from 1.8 KB and 81 allocations to 0.37 KB and 17, a server check from 1.7 KB and 71 allocations to a flat 25 KB, a run with one change on each side from 1.7 KB to under 10 B. A property test checks that trimming never changes a plan (`convergence.rs`, about half the random cases have something to leave out). Details in [BENCHMARKS.md](BENCHMARKS.md#cost-of-a-run).
+- **Later the same day** (on battery, so no benchmarks or Docker runs):
+  - **Locked files (423):** retried like any transient error, and the error says who holds the lock, from the files_lock properties: "locked by Ann", "open in Nextcloud Office by Ann". Test `a_file_locked_on_the_server_waits_and_says_who_has_it` (an edit, a new version and a delete of locked files).
+  - **Adaptive chunk size:** each new chunked upload sizes its chunks for about 10 s at the rate measured on earlier chunks, from 10 up to 64 MiB, and sends fewer at a time as they grow, so at most 64 MiB of chunk data is held. 64 rather than §3.4's 100 MiB keeps the 1 GB transfer's memory near the measured 41–43 MB plus the larger chunks; the `large` benchmark should be re-run to confirm.
+  - **Low battery:** on battery at 20 % or less, or in macOS Low Power Mode, runs wait and their triggers pile up; "Sync now" still runs; when power is back everything waiting syncs at once. The folder says "Waiting to sync: the battery is low". Read from `pmset` on macOS and `/sys/class/power_supply` on Linux, once a minute with the wake and network check.
+  - **HTTP-level `nc-api` tests** against a mock server (`wiremock`): 401 (not retried, password not shown), 423 (retried until free), 429 and 503 with `Retry-After` in seconds and as a date, maintenance mode (not retried), 507, 412, a 200 instead of a 207 (a captive portal), and an 8 MB error body.
+  - Fixed after a review: names are measured in UTF-16 units on macOS (APFS allows 255 of them; the byte limit is Linux's), and the "not synced" list keeps what a targeted run didn't look at.
+- Not done:
+  - **The comparison with the official client:** the commands are in BENCHMARKS.md, to be run on this machine.
+  - **Re-measuring idle memory and per-run cost at 100k files** after the cheaper runs (`bench -- startup` and `bench -- idle` against the Docker server). Expected from the per-file numbers: a startup peak of about 40–50 MB instead of 240 MB, and a few milliseconds of CPU for a server check instead of 2.4 s. If idle memory is still over 30 MB, what a full run holds per file is now the journal's items (about 280 B) and the local scan (about 140 B); comparing them as a sorted merge while reading would avoid holding both.
+  - **Dogfooding** on a real account (skipped for now).
+  - Metered networks, and power on Windows, aren't detected yet (NWPathMonitor, the Windows power and network cost APIs, NetworkManager). Polling doesn't slow down on battery yet (§3.1).
+  - NFD names for new local children on file systems that don't normalize (Linux): kept by name, not yet tested end to end.
+  - Seen once: the Docker test `interrupted_at_any_call_the_next_runs_finish_the_job` failed with a run that kept recording `edit.txt` and didn't settle; it passed on the next try. Not yet explained.
+  - From earlier phases, still open: native wake and network notifications, FSEvents replay since the last event id, bulk file ids on Windows, a 24-hour soak, adopting 50k files against a real server.
 
 ### Phase 10: Packaging and release (≈1.5 weeks)
 1. **macOS:** universal binary (arm64 + x86_64), Developer ID signing, notarization, DMG.
