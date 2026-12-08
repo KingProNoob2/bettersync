@@ -17,7 +17,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// The name the entry is stored under.
+/// The name the entry is stored under on macOS and Linux (Windows has its
+/// own, `windows::NAME`).
+#[cfg(not(windows))]
 const ID: &str = "dev.bettersync.BetterSync";
 
 /// Whether the app starts at login: this copy of it, on macOS and Linux.

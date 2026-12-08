@@ -458,7 +458,9 @@ fn relaunch_when_gone(update: &Update) -> Result<(), String> {
 mod tests {
     use std::path::Path;
 
-    use super::{Found, UpdateState, after_check, installed, restart_script};
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::installed;
+    use super::{Found, UpdateState, after_check, restart_script};
 
     #[test]
     fn a_found_update_is_replaced_by_a_newer_one() {
