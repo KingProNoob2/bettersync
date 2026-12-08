@@ -215,7 +215,10 @@ pub(crate) async fn run_folder(
 }
 
 /// Resolves on Ctrl-C or, on Unix, SIGTERM (`kill`, a service manager), so
-/// either stops a run cleanly. SIGTERM is caught from the call on.
+/// either stops a run cleanly. SIGTERM is caught from the call on, which is
+/// why this isn't an `async fn` (that would wait for the first poll); on
+/// Windows nothing happens before the first poll.
+#[cfg_attr(not(unix), allow(clippy::manual_async_fn))]
 pub(crate) fn stop_signal() -> impl Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
     let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -252,7 +255,7 @@ pub(crate) fn absolute(p: &Path) -> anyhow::Result<PathBuf> {
     let mut missing = Vec::new();
     let mut base = abs.as_path();
     loop {
-        if let Ok(mut out) = base.canonicalize() {
+        if let Ok(mut out) = dunce::canonicalize(base) {
             for part in missing.iter().rev() {
                 match part {
                     Component::ParentDir => {
@@ -576,7 +579,7 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real, tmp.path().join("link")).unwrap();
-        let canon = real.canonicalize().unwrap().join("new");
+        let canon = dunce::canonicalize(&real).unwrap().join("new");
 
         let mut spellings = vec![
             real.join("new"),

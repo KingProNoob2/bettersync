@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+dunce.workspace = true
 bytes.workspace = true
 clap.workspace = true
 engine.workspace = true

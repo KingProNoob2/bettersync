@@ -51,10 +51,12 @@ jobs:
         run: python3 scripts/third_party_licenses.py --check
 
       - name: clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        # --keep-going: every crate's problems in one run, not only the
+        # first failing crate's.
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
       - name: tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   desktop-release-build:
     name: Desktop release build (${{ matrix.os }})
@@ -74,7 +76,7 @@ jobs:
           sudo apt-get install -y $LINUX_DEPS
       - uses: actions-rust-lang/setup-rust-toolchain@v2
       - name: Build (installers are built by release.yml)
-        run: cargo build --release --locked -p bettersync-desktop -p bsync
+        run: cargo build --release --locked --keep-going -p bettersync-desktop -p bsync
 
   integration:
     name: Integration (Nextcloud ${{ matrix.nextcloud }})

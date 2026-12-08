@@ -102,16 +102,38 @@ pub(crate) fn current_version() -> u32 {
     u32::try_from(MIGRATIONS.len()).expect("fewer than 2^32 migrations")
 }
 
+/// How long a connection waits for another one's lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) fn connect(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     // WAL: readers don't block the writer. synchronous=NORMAL is durable
     // across app crashes; after a power cut the last commits may be lost,
     // which the engine survives (it re-detects "both sides already equal").
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    set_wal(&conn)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(conn)
+}
+
+/// Switch to WAL. That needs the database to itself for a moment, and
+/// while another connection opens a new journal at the same time (the app
+/// and `bsync`, say) SQLite may answer "database is locked" at once rather
+/// than wait for the busy timeout (seen on Windows): try again until then.
+fn set_wal(conn: &Connection) -> Result<()> {
+    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done => return Ok(done?),
+        }
+    }
 }
 
 pub(crate) fn user_version(conn: &Connection) -> Result<u32> {

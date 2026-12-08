@@ -18,14 +18,15 @@ pub const BUSY: &str = "another BetterSync process is syncing this folder (the a
 /// `path` made absolute, with symlinks and `.`/`..` resolved as far as the
 /// folders exist. The part that doesn't exist yet is added as written.
 pub fn canonical(path: &Path) -> PathBuf {
-    if let Ok(c) = path.canonicalize() {
+    // Not `Path::canonicalize`: on Windows that gives `\\?\C:\...`.
+    if let Ok(c) = dunce::canonicalize(path) {
         return c;
     }
     let path = lexical(&std::path::absolute(path).unwrap_or_else(|_| path.to_owned()));
     let mut base = path.as_path();
     let mut missing = Vec::new();
     loop {
-        if let Ok(mut c) = base.canonicalize() {
+        if let Ok(mut c) = dunce::canonicalize(base) {
             for name in missing.iter().rev() {
                 c.push(name);
             }
@@ -178,7 +179,7 @@ mod tests {
     #[test]
     fn canonical_paths_resolve_dots_and_missing_parts() {
         let tmp = tempfile::tempdir().unwrap();
-        let real = tmp.path().canonicalize().unwrap();
+        let real = dunce::canonicalize(tmp.path()).unwrap();
         std::fs::create_dir(real.join("a")).unwrap();
         assert_eq!(canonical(&tmp.path().join("a")), real.join("a"));
         assert_eq!(
@@ -199,7 +200,9 @@ mod tests {
         let refused = |p: PathBuf| check(&p, &synced, &own).unwrap_err();
 
         assert!(refused("relative".into()).contains("absolute"));
-        assert!(refused(PathBuf::from("/")).contains("whole disk"));
+        // `/`, or `C:\` on Windows.
+        let disk = t.ancestors().last().unwrap().to_owned();
+        assert!(refused(disk).contains("whole disk"));
         if let Some(home) = std::env::home_dir() {
             assert!(refused(home.clone()).contains("home folder"));
             if let Some(parent) = home.parent().filter(|p| p.parent().is_some()) {

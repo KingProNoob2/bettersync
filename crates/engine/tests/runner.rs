@@ -42,7 +42,7 @@ impl Site {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         // The watcher reports canonical paths (`/private/var/…` on macOS).
-        let root = tmp.path().canonicalize().unwrap().join("local");
+        let root = dunce::canonicalize(tmp.path()).unwrap().join("local");
         std::fs::create_dir(&root).unwrap();
         let journal = Journal::open(&tmp.path().join("journal.db")).unwrap();
         let exec = ExecOptions {

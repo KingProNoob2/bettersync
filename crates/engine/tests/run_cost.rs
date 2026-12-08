@@ -330,6 +330,7 @@ async fn folders_with_only_a_new_etag_cost_little_per_file() {
     let files = large.items - small.items;
     let bytes = l.peak.saturating_sub(s.peak) / files;
     eprintln!("every folder with a new ETag: {bytes} B per item");
-    // Was about 1.7 KB, as if nothing were settled.
-    assert!(bytes < 800, "{bytes} B per item");
+    // Was about 1.7 KB, as if nothing were settled. Now about 600 B on
+    // macOS and Linux and 800 B on Windows (its allocator rounds up more).
+    assert!(bytes < 1100, "{bytes} B per item");
 }

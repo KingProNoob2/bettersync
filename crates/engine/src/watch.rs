@@ -63,7 +63,7 @@ impl LocalWatcher {
         // `/private/var/…` for `/var/…`), so match both.
         let roots: Vec<PathBuf> = {
             let mut v = vec![root.to_path_buf()];
-            if let Ok(c) = root.canonicalize()
+            if let Ok(c) = dunce::canonicalize(root)
                 && c != root
             {
                 v.push(c);

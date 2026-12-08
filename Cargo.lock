@@ -852,6 +852,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "dunce",
  "engine",
  "futures",
  "hex",
@@ -1797,6 +1798,7 @@ name = "engine"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "dunce",
  "fastrand",
  "futures",
  "globset",

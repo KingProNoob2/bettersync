@@ -1034,11 +1034,13 @@ async fn a_server_name_too_long_for_this_disk_is_not_downloaded() {
 #[tokio::test]
 async fn names_the_server_refuses_are_not_uploaded() {
     let v = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    let rules = sync_path::ServerNames::new(&v(&[".htaccess"]), &[], &v(&[":"]), &v(&[".blocked"]));
+    // `#`, not the `:` real servers refuse: Windows refuses `:` too, so
+    // such a file can't be here to begin with.
+    let rules = sync_path::ServerNames::new(&v(&[".htaccess"]), &[], &v(&["#"]), &v(&[".blocked"]));
     let s = Site::with_remote(MemRemote::default().with_name_rules(rules));
     s.write("ok.txt", "ok");
     s.write(".htaccess", "deny");
-    s.write("a:b.txt", "colon");
+    s.write("a#b.txt", "hash");
     s.write("movie.BLOCKED", "half");
     let r = s.settle().await;
     assert_eq!(s.server_read("ok.txt").as_deref(), Some("ok"));
@@ -1051,14 +1053,14 @@ async fn names_the_server_refuses_are_not_uploaded() {
         .collect();
     assert_eq!(
         refused,
-        [".htaccess", "a:b.txt", "movie.BLOCKED"]
+        [".htaccess", "a#b.txt", "movie.BLOCKED"]
             .map(String::from)
             .into()
     );
     assert_eq!(s.server_read(".htaccess"), None);
     assert!(s.journal.errors().unwrap().is_empty());
     // Kept here.
-    assert_eq!(s.read("a:b.txt").as_deref(), Some("colon"));
+    assert_eq!(s.read("a#b.txt").as_deref(), Some("hash"));
 }
 
 /// A new local `readme` and a new server `README`: one name on this disk.

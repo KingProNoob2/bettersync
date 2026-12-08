@@ -318,7 +318,9 @@ async fn folders_are_added_and_removed() {
     if let Some(home) = std::env::home_dir() {
         refused.push((home, "home folder"));
     }
-    refused.push(("/".into(), "whole disk"));
+    // `/`, or `C:\` on Windows.
+    let disk = env.tmp.path().ancestors().last().unwrap().to_owned();
+    refused.push((disk, "whole disk"));
     for (path, why) in refused {
         let err = engine
             .check_local_folder(path.clone())
