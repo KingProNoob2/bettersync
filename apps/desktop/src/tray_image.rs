@@ -1,6 +1,6 @@
-//! The tray icon, drawn in code: the cloud silhouette from `assets/icon.svg`,
-//! rasterised with 4×4 supersampling. No image decoder needed.
-//! Placeholder art until branding is settled (Q5).
+//! The tray icon, drawn in code: the cloud of the app icon
+//! (`scripts/make_icons.py`, the same shapes), rasterised with 4×4
+//! supersampling. No image decoder needed.
 //!
 //! The state shows as a shape punched out of the cloud (a [`Badge`]), not a
 //! colour: macOS menu bar icons are monochrome templates.
@@ -10,12 +10,17 @@ pub(crate) const SIZE: u32 = 44;
 
 const SUPERSAMPLE: u32 = 4;
 
-// Cloud geometry in the SVG's 1024-unit space: three circles plus a capsule.
-const CIRCLES: [(f32, f32, f32); 3] = [(400., 560., 170.), (600., 470., 210.), (760., 600., 140.)];
-const CAPSULE: ((f32, f32), (f32, f32), f32) = ((350., 650.), (690., 650.), 90.);
-// Bounding box of the cloud in SVG units.
-const MIN: (f32, f32) = (230., 260.);
-const MAX: (f32, f32) = (900., 740.);
+// The cloud, in a 1000-unit space (as in `scripts/make_icons.py`): a big
+// bump in the middle, two equal ones beside it, on a capsule with a flat
+// bottom. Symmetric, so it stands level.
+const CIRCLES: [(f32, f32, f32); 3] = [(320., 545., 150.), (500., 450., 210.), (680., 545., 150.)];
+const CAPSULE: ((f32, f32), (f32, f32), f32) = ((260., 620.), (740., 620.), 150.);
+// Bounding box of the cloud.
+const MIN: (f32, f32) = (110., 240.);
+const MAX: (f32, f32) = (890., 770.);
+/// Where the cloud's flat bottom lies, in icon pixels: on a pixel edge, so
+/// it's one crisp line.
+const BOTTOM: f32 = 36.0;
 
 fn inside_cloud(x: f32, y: f32) -> bool {
     let in_circle = CIRCLES
@@ -83,7 +88,7 @@ pub(crate) fn icon_rgba(rgb: [u8; 3], badge: Badge) -> Vec<u8> {
     let usable = SIZE as f32 - 2.0 * margin;
     let scale = usable / (MAX.0 - MIN.0); // width is the larger extent
     let offset_x = margin;
-    let offset_y = (SIZE as f32 - (MAX.1 - MIN.1) * scale) / 2.0;
+    let offset_y = BOTTOM - (MAX.1 - MIN.1) * scale;
 
     let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for py in 0..SIZE {
@@ -143,6 +148,25 @@ mod tests {
                 "{badge:?} leaves the cloud recognisable"
             );
         }
+    }
+
+    #[test]
+    fn cloud_is_symmetric_and_level() {
+        let px = cloud_rgba([0, 0, 0]);
+        for y in 0..SIZE {
+            for x in 0..SIZE / 2 {
+                assert_eq!(
+                    alpha_at(&px, x, y),
+                    alpha_at(&px, SIZE - 1 - x, y),
+                    "mirrored at ({x},{y})"
+                );
+            }
+        }
+        // The flat bottom: the last row is solid across the middle, the
+        // one below it empty.
+        let last = BOTTOM as u32 - 1;
+        assert!((10..SIZE - 10).all(|x| alpha_at(&px, x, last) == 255));
+        assert!((0..SIZE).all(|x| alpha_at(&px, x, last + 1) == 0));
     }
 
     #[test]

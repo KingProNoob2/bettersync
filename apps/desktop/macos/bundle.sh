@@ -22,7 +22,8 @@ target=$(cargo metadata --format-version 1 --no-deps |
 [ -n "$target" ] || { echo "couldn't find Cargo's build folder" >&2; exit 1; }
 app="$target/$profile/BetterSync.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$target/$profile/bettersync" "$app/Contents/MacOS/bettersync"
+cp apps/desktop/icons/icon.icns "$app/Contents/Resources/icon.icns"
 sed "s/@VERSION@/$version/g" apps/desktop/macos/Info.plist > "$app/Contents/Info.plist"
 echo "$app"

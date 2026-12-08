@@ -8,6 +8,8 @@
 	<string>BetterSync</string>
 	<key>CFBundleDisplayName</key>
 	<string>BetterSync</string>
+	<key>CFBundleIconFile</key>
+	<string>icon</string>
 	<key>CFBundleExecutable</key>
 	<string>bettersync</string>
 	<key>CFBundlePackageType</key>
