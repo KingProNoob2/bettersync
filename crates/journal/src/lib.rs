@@ -332,6 +332,16 @@ impl Journal {
         self.writer.submit(ops)
     }
 
+    /// Tests (feature `faults`): commit the next `n` batches only and lose
+    /// the rest, as a process killed before committing them would; `None`
+    /// commits everything again. A lost batch's ticket resolves to
+    /// [`Error::WriterGone`]. Returns whether any batch was lost since the
+    /// last call.
+    #[cfg(feature = "faults")]
+    pub fn lose_writes_after(&self, n: Option<u32>) -> bool {
+        self.writer.lose_writes_after(n)
+    }
+
     /// A handle for queueing writes from other threads (see [`WriteHandle`]).
     pub fn write_handle(&self) -> WriteHandle {
         self.writer.handle()

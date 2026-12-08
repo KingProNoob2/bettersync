@@ -31,6 +31,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# Tests lose journal writes, as a killed process does.
+journal = { workspace = true, features = ["faults"] }
 proptest.workspace = true
 tempfile.workspace = true
 testkit.workspace = true

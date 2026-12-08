@@ -33,6 +33,10 @@ use platform::{AppDirs, LogOptions, Secrets};
 
 actions!(bettersync, [Quit, CloseWindow]);
 
+/// Longest the app waits for syncing to stop when it quits (GPUI allows
+/// its quit hooks less than this).
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn main() -> ExitCode {
     let dirs = match AppDirs::resolve() {
         Ok(d) => d,
@@ -89,15 +93,21 @@ fn main() -> ExitCode {
     let application = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
     application.run(move |cx: &mut App| {
         // On macOS the process ends inside the platform's terminate handler,
-        // so `run` never returns and nothing after it runs. Flush the log
-        // and stop the engine here, in GPUI's quit hook.
+        // so `run` never returns and nothing after it runs. Stop the engine
+        // and flush the log here, in GPUI's quit hook. GPUI waits for it a
+        // short while only (200 ms): a run that doesn't end in time is cut
+        // off, as in a crash, and the next one recovers.
         let mut log_guard = Some(log_guard);
         let stopping = engine.clone();
         cx.on_app_quit(move |_| {
             tracing::info!("BetterSync exiting");
-            stopping.shutdown();
-            drop(log_guard.take());
-            async {}
+            let stopped = stopping.stop(QUIT_WAIT);
+            let log_guard = log_guard.take();
+            async move {
+                stopped.await;
+                tracing::info!("syncing stopped");
+                drop(log_guard);
+            }
         })
         .detach();
 

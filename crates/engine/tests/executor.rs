@@ -810,6 +810,47 @@ async fn interrupted_at_any_call_the_next_runs_finish_the_job() {
     assert!(cases > 40, "only {cases} cases");
 }
 
+/// Killed between a change on disk or on the server and its record in the
+/// journal: the crash tests above let queued journal writes land, as the
+/// writer thread outlives the dropped run, but a killed process loses them.
+/// Lose every write after the first `k` of a run, at every `k`, and check
+/// the next runs finish the job without conflicts.
+#[tokio::test]
+async fn killed_before_the_journal_records_a_change_the_next_runs_finish_the_job() {
+    let twin = Site::new();
+    scenario(&twin).await;
+    twin.settle().await;
+    let expect = (twin.local_tree(), twin.remote_tree());
+
+    let mut cases = 0;
+    for k in 0.. {
+        let s = Site::new();
+        scenario(&s).await;
+        s.journal.lose_writes_after(Some(k));
+        let _ = s.run(&s.opts()).await;
+        let lost = s.journal.lose_writes_after(None);
+        let r = s.settle().await;
+        let conflicts: Vec<_> = r
+            .plan
+            .conflicts
+            .iter()
+            .map(|c| (c.path.clone(), c.kind.clone()))
+            .collect();
+        assert!(conflicts.is_empty(), "writes lost after {k}: {conflicts:?}");
+        assert_eq!(
+            (s.local_tree(), s.remote_tree()),
+            expect,
+            "writes lost after {k}"
+        );
+        assert!(s.journal.pending_downloads().unwrap().is_empty());
+        cases += 1;
+        if !lost {
+            break;
+        }
+    }
+    assert!(cases > 10, "only {cases} cases");
+}
+
 fn dirs(list: &[&str]) -> LocalScope {
     LocalScope::Dirs(
         list.iter()

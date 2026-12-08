@@ -4,6 +4,8 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::mpsc;
+#[cfg(feature = "faults")]
+use std::sync::{Arc, atomic::AtomicI64, atomic::Ordering};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 
@@ -24,6 +26,21 @@ struct Request {
 pub(crate) struct Writer {
     tx: Option<mpsc::Sender<Request>>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(feature = "faults")]
+    budget: Budget,
+}
+
+/// Tests: how many more batches reach the database; the rest are lost, as
+/// in a process killed before they were committed.
+#[cfg(feature = "faults")]
+#[derive(Debug, Clone)]
+struct Budget(Arc<AtomicI64>);
+
+#[cfg(feature = "faults")]
+impl Budget {
+    fn take(&self) -> bool {
+        self.0.fetch_sub(1, Ordering::SeqCst) > 0
+    }
 }
 
 impl Writer {
@@ -36,11 +53,26 @@ impl Writer {
         Self {
             tx: Some(tx),
             thread: Some(thread),
+            #[cfg(feature = "faults")]
+            budget: Budget(Arc::new(AtomicI64::new(i64::MAX))),
         }
+    }
+
+    /// Tests: commit the next `n` batches only (`None`: all of them).
+    #[cfg(feature = "faults")]
+    pub(crate) fn lose_writes_after(&self, n: Option<u32>) -> bool {
+        self.budget
+            .0
+            .swap(n.map_or(i64::MAX, i64::from), Ordering::SeqCst)
+            < 0
     }
 
     pub(crate) fn submit(&self, ops: Vec<Op>) -> WriteTicket {
         let (reply, rx) = oneshot::channel();
+        #[cfg(feature = "faults")]
+        if !self.budget.take() {
+            return WriteTicket { rx };
+        }
         if let Some(tx) = &self.tx {
             // If the thread is gone, `reply` is dropped and the ticket
             // resolves to WriterGone.
@@ -52,6 +84,8 @@ impl Writer {
     pub(crate) fn handle(&self) -> WriteHandle {
         WriteHandle {
             tx: self.tx.clone(),
+            #[cfg(feature = "faults")]
+            budget: self.budget.clone(),
         }
     }
 }
@@ -64,12 +98,18 @@ impl Writer {
 #[derive(Debug, Clone)]
 pub struct WriteHandle {
     tx: Option<mpsc::Sender<Request>>,
+    #[cfg(feature = "faults")]
+    budget: Budget,
 }
 
 impl WriteHandle {
     /// Queue a batch, like [`crate::Journal::write`].
     pub fn write(&self, ops: Vec<Op>) -> WriteTicket {
         let (reply, rx) = oneshot::channel();
+        #[cfg(feature = "faults")]
+        if !self.budget.take() {
+            return WriteTicket { rx };
+        }
         if let Some(tx) = &self.tx {
             let _ = tx.send(Request { ops, reply });
         }

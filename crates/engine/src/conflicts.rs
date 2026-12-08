@@ -221,9 +221,19 @@ fn remove_staged(staged: &Path) {
     }
 }
 
+/// The folder in the staging area for the conflict at `path`.
+fn stage_id(path: &SyncPath) -> String {
+    use sha1::{Digest, Sha1};
+    hex::encode(&Sha1::digest(path.as_str().as_bytes())[..8])
+}
+
 /// Download the server version of each conflict that has a server file
 /// not staged yet into `dir/<id>/<name>`, and record it. Failures are
 /// logged and tried again next run.
+///
+/// `conflicts` are all the current ones: the folders of others are left
+/// from a run that stopped before recording or forgetting what it staged
+/// (the app was quit or killed), and are deleted.
 pub(crate) async fn stage<R: Remote>(
     journal: &Journal,
     remote: &R,
@@ -231,6 +241,9 @@ pub(crate) async fn stage<R: Remote>(
     conflicts: Vec<ConflictRecord>,
     cancel: &CancellationToken,
 ) {
+    let current: std::collections::HashSet<String> =
+        conflicts.iter().map(|c| stage_id(&c.path)).collect();
+    remove_stale_stages(dir, &current);
     for mut c in conflicts {
         if cancel.is_cancelled() {
             return;
@@ -239,11 +252,9 @@ pub(crate) async fn stage<R: Remote>(
         if r.kind != Kind::File || r.size > STAGE_MAX || c.staged.is_some() {
             continue;
         }
-        let id = {
-            use sha1::{Digest, Sha1};
-            hex::encode(&Sha1::digest(c.path.as_str().as_bytes())[..8])
-        };
-        let folder = dir.join(id);
+        let folder = dir.join(stage_id(&c.path));
+        // Whatever an earlier, interrupted attempt left (it wasn't recorded).
+        let _ = std::fs::remove_dir_all(&folder);
         let target = folder.join(r.path.name());
         match download(remote, &r.path, &folder, &target, cancel).await {
             Ok(()) => {
@@ -254,6 +265,22 @@ pub(crate) async fn stage<R: Remote>(
                 }
             }
             Err(e) => tracing::info!(path = %r.path, "server version not staged: {e}"),
+        }
+    }
+}
+
+/// Delete the folders in the staging area `dir` that belong to none of
+/// the `current` conflicts.
+fn remove_stale_stages(dir: &Path, current: &std::collections::HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Only folders named as `stage_id` names them.
+        let ours = name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if ours && !current.contains(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }

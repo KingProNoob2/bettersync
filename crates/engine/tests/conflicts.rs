@@ -672,6 +672,41 @@ async fn the_servers_version_is_staged_and_cleaned_up() {
     assert!(!c.staged.as_ref().unwrap().exists());
 }
 
+/// What a run killed while staging leaves (a copy it hadn't recorded, a
+/// partial download) is deleted by a later run, once that conflict is gone
+/// or staged again.
+#[tokio::test]
+async fn staging_left_by_a_killed_run_is_cleaned_up() {
+    let s = both_edited().await;
+    let stage = s.opts.conflict_stage.clone().unwrap();
+    let c = &s.journal.conflicts().unwrap()[0];
+    let staged = c.staged.clone().expect("staged");
+    let own = staged.parent().unwrap().to_owned();
+    // Killed before recording a new copy, and part way through another.
+    std::fs::write(own.join(".~bsync-staging.part"), "half").unwrap();
+    let gone = stage.join("0123456789abcdef");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::write(gone.join("old.txt"), "an unrecorded copy").unwrap();
+    std::fs::write(stage.join("not-ours"), "kept").unwrap();
+
+    s.write("d/f.txt", "mine, again");
+    s.server_write("d/f.txt", "theirs, again");
+    s.sync().await;
+    assert!(!gone.exists());
+    assert!(stage.join("not-ours").exists());
+    let c = &s.journal.conflicts().unwrap()[0];
+    let now = c.staged.clone().expect("staged again");
+    assert_eq!(std::fs::read_to_string(&now).unwrap(), "theirs, again");
+    let left: Vec<_> = std::fs::read_dir(now.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [now.file_name().unwrap()]);
+
+    s.resolve_and_settle("d/f.txt", KeepLocal).await;
+    assert!(!own.exists());
+}
+
 #[tokio::test]
 async fn a_conflict_fixed_by_hand_is_forgotten() {
     let s = both_edited().await;

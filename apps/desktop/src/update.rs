@@ -319,15 +319,13 @@ fn handle(msg: Msg, cx: &mut App) {
             // first. Elsewhere the files are replaced while syncing goes on,
             // and it stops when the app quits, so a failed install leaves
             // it running.
-            let windows = cfg!(windows);
-            if windows {
-                app::engine(cx).shutdown();
-            }
+            let stopped = cfg!(windows).then(|| app::engine(cx).stop(Duration::from_secs(5)));
             let tx = sender(cx);
             std::thread::spawn(move || {
-                if windows {
-                    // Let the runs that were going unwind.
-                    std::thread::sleep(Duration::from_millis(500));
+                if let Some(stopped) = stopped {
+                    // Let the runs that were going end, their journals
+                    // closed.
+                    futures::executor::block_on(stopped);
                 }
                 // The Windows install panics if PowerShell doesn't start:
                 // report that as a failure too.

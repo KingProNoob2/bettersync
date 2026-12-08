@@ -929,6 +929,27 @@ impl<B: Backend> EngineHandle<B> {
     pub fn shutdown(&self) {
         self.shared.cancel.cancel();
     }
+
+    /// Stop every folder, like [`shutdown`](Self::shutdown), and wait up
+    /// to `limit` for their tasks to end and their journals to close.
+    ///
+    /// Before the process exits: a run stops where it is either way (the
+    /// next one picks up from there), but once it has ended, what it did is
+    /// in the journal and its unfinished downloads are deleted, not left
+    /// for a later scan to clear.
+    pub fn stop(&self, limit: Duration) -> impl Future<Output = ()> + Send + use<B> {
+        self.shared.cancel.cancel();
+        let tasks: Vec<JoinHandle<()>> = std::mem::take(&mut self.shared.lock().folders)
+            .into_values()
+            .filter_map(|slot| slot.task)
+            .collect();
+        let waiting = self.shared.rt.spawn(async move {
+            let _ = tokio::time::timeout(limit, futures::future::join_all(tasks)).await;
+        });
+        async move {
+            let _ = waiting.await;
+        }
+    }
 }
 
 // ---- Inside -----------------------------------------------------------------

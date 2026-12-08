@@ -1071,3 +1071,44 @@ async fn a_trusted_certificate_is_saved_and_used() {
     );
     engine.shutdown();
 }
+
+/// Quitting stops a run part way through a download: the run ends, its
+/// unfinished download is deleted and the folder's lock and journal are let
+/// go, before the process exits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_ends_runs_and_cleans_up_before_exiting() {
+    let env = Env::new(&["one"]);
+    server_write(&env.server(), "big.bin", "a large file");
+    // The download never finishes.
+    env.faulty().fail_named("get", Some(Fault::Crash));
+    let engine = env.start();
+    let folder = env.path("one");
+    let temps = || {
+        std::fs::read_dir(&folder)
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    for _ in 0..100 {
+        if temps() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(temps(), 1, "the download didn't start");
+
+    let started = std::time::Instant::now();
+    engine.stop(Duration::from_secs(10)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(temps(), 0, "the unfinished download was left behind");
+    let lock = engine::local_folder::FolderLock::try_acquire(&env.opts.data_dir, &folder).unwrap();
+    assert!(lock.is_some(), "the folder is still locked");
+    assert!(!folder.join("big.bin").exists());
+}
