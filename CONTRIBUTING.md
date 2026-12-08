@@ -73,10 +73,11 @@ cargo run -p bsync -- ls -l
 - **Library crates** use `thiserror` error enums. **Binaries** use `anyhow`.
 - **No `println!`.** Log with `tracing`, and write CLI output through an explicit `stdout` handle.
 - **`unsafe` is denied workspace-wide.** Platform FFI must opt in locally with `#[allow(unsafe_code)]` and a `// SAFETY:` comment.
-- **Dependencies:** add a new one to `[workspace.dependencies]` in the root `Cargo.toml` first, then reference it with `dep.workspace = true`.
+- **Dependencies:** add a new one to `[workspace.dependencies]` in the root `Cargo.toml` first, then reference it with `dep.workspace = true`. Its license must be compatible with GPL-3.0-or-later (MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0 and the like are; proprietary or "non-commercial" ones aren't). After adding, removing or updating dependencies, run `scripts/third_party_licenses.py` and commit `THIRD_PARTY_LICENSES.txt`: CI fails while it's out of date.
+- **Code from elsewhere:** code or data taken from another project (the official client included) keeps its copyright and license: its license must allow GPL-3.0-or-later, and a comment where it's used plus an entry in the "Other material" part of `scripts/third_party_licenses.py` say where it came from.
 - **The reconciler stays pure:** no I/O, no clock, no randomness. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **Commits:** small and focused, with an imperative subject line, such as "Add PROPFIND parser".
 
 ## License
 
-By contributing you agree that your contributions are licensed under GPL-3.0-or-later.
+By contributing you agree that your contributions are licensed under GPL-3.0-or-later. You keep the copyright on them; "The BetterSync authors" in the copyright notices means everyone in the git history.

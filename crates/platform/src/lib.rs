@@ -6,13 +6,14 @@
 //! sleep and network changes ([`events`]). The official Nextcloud client:
 //! whether it runs, where its config is ([`official`]). The computer's name
 //! ([`device`]). One running app per user ([`instance`]), and starting it at
-//! login ([`autostart`]).
+//! login ([`autostart`]). The licenses every copy carries ([`licenses`]).
 
 pub mod autostart;
 pub mod device;
 pub mod events;
 pub mod fs;
 pub mod instance;
+pub mod licenses;
 pub mod logging;
 pub mod official;
 pub mod paths;

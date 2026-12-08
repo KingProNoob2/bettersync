@@ -87,7 +87,10 @@ carries the new public key; releases after it are signed with the new one.
 ## Making a release
 
 1. Set the version in the workspace `Cargo.toml` (`[workspace.package]
-   version`), run `cargo check` so `Cargo.lock` follows, and commit.
+   version`), run `cargo check` so `Cargo.lock` follows, run
+   `scripts/third_party_licenses.py` (the binaries carry its
+   `THIRD_PARTY_LICENSES.txt`, which their MIT, BSD and Apache-2.0
+   dependencies require), and commit.
 2. Tag and push the tag:
 
    ```bash

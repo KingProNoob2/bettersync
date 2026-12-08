@@ -177,6 +177,7 @@ pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> an
         Command::Accounts
         | Command::Paths
         | Command::Version
+        | Command::Licenses
         | Command::Scan { .. }
         | Command::Official { .. } => {
             unreachable!("handled in main")

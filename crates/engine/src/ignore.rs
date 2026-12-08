@@ -46,6 +46,13 @@ pub struct PatternError {
 /// defaults: OS metadata, editor and office temp files, partial downloads,
 /// and the state files of sync clients (including the official client's
 /// journal, which sits inside the sync root).
+///
+/// Adapted from `sync-exclude.lst` of the Nextcloud desktop client
+/// (<https://github.com/nextcloud/desktop>), SPDX-FileCopyrightText:
+/// Nextcloud GmbH and Nextcloud contributors, ownCloud GmbH;
+/// SPDX-License-Identifier: GPL-2.0-or-later. Used here under
+/// GPL-3.0-or-later, as "or later" allows; credited in
+/// `THIRD_PARTY_LICENSES.txt`.
 pub const BUILTIN: &str = r"# OS metadata. Deletable: it never keeps a deleted folder alive.
 ].DS_Store
 ]._*

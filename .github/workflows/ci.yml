@@ -46,6 +46,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
 
+      - name: third-party licenses up to date
+        if: runner.os == 'Linux'
+        run: python3 scripts/third_party_licenses.py --check
+
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

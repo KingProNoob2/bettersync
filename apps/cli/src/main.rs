@@ -305,6 +305,8 @@ enum Command {
     Paths,
     /// Show version and build information.
     Version,
+    /// Print BetterSync's license and those of the software built into it.
+    Licenses,
 }
 
 fn main() -> ExitCode {
@@ -389,6 +391,15 @@ fn run_command(ctx: &Ctx, command: Command) -> anyhow::Result<()> {
         }
         Command::Version => {
             writeln!(out, "{}", nc_api::user_agent())?;
+            writeln!(out, "{}", platform::licenses::COPYRIGHT)?;
+            writeln!(
+                out,
+                "Free software under the GPL, version 3 or later: `bsync licenses` for the details."
+            )?;
+            Ok(())
+        }
+        Command::Licenses => {
+            out.write_all(platform::licenses::TEXT.as_bytes())?;
             Ok(())
         }
         Command::Accounts => commands::accounts(ctx, &mut out),

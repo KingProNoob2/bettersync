@@ -865,6 +865,7 @@ impl Settings {
         let ignore = paths.ignore_file.clone();
         let hide_symlinks = cx.global::<PrefsGlobal>().prefs.hide_symlinks;
         let logs = paths.log_dir.clone();
+        let licenses_dir = paths.data_dir.clone();
         let bundle_paths = paths.clone();
         div()
             .flex()
@@ -1002,10 +1003,35 @@ impl Settings {
                         cx,
                     ))
                     .child(muted(format!("Data: {}", paths.data_dir.display()), cx))
+                    .child(muted(platform::licenses::COPYRIGHT, cx))
                     .child(muted(
-                        "Free software under the GPL, version 3 or later.",
+                        "Free software under the GPL, version 3 or later. Not the official \
+                         Nextcloud client, and not affiliated with Nextcloud GmbH.",
                         cx,
-                    )),
+                    ))
+                    .child(
+                        div().pt_1().child(
+                            Button::new("licenses")
+                                .small()
+                                .ghost()
+                                .label("Licenses…")
+                                .tooltip("BetterSync's license and those of the software in it")
+                                .on_click(move |_, _, cx| {
+                                    // A file, to open in the text editor:
+                                    // it's long.
+                                    let file = licenses_dir.join("licenses.txt");
+                                    match std::fs::write(&file, platform::licenses::TEXT) {
+                                        Ok(()) => app::open_path(&file, cx),
+                                        Err(e) => crate::notify::tell(
+                                            "licenses",
+                                            "Couldn't show the licenses".into(),
+                                            format!("{}: {e}", file.display()),
+                                            cx,
+                                        ),
+                                    }
+                                }),
+                        ),
+                    ),
             )
             .into_any_element()
     }

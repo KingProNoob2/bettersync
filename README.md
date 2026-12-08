@@ -43,4 +43,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Installers and releases: [docs/RELEASING
 
 ## License
 
-[GPL-3.0-or-later](LICENSE).
+Copyright (C) 2026 The BetterSync authors (see the git history).
+
+BetterSync is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License](LICENSE), version 3 or (at your option) any later version. It comes with no warranty.
+
+It is built with open-source packages under their own licenses (MIT, Apache-2.0 and others, all compatible with the GPL), listed with their license texts in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt). Both binaries carry that file: the app shows it from Settings → Advanced → Licenses…, and `bsync licenses` prints it. The default ignore patterns are adapted from the Nextcloud desktop client (GPL-2.0-or-later).
+
+Nextcloud is a trademark of Nextcloud GmbH; BetterSync is not affiliated with or endorsed by it.
