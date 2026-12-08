@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 
 use futures::channel::oneshot;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::{Error, Op, Result, to_sql_u64};
 
@@ -147,7 +147,11 @@ fn transaction(
     conn: &mut Connection,
     f: impl FnOnce(&Transaction<'_>) -> Result<()>,
 ) -> Result<()> {
-    let tx = conn.transaction()?;
+    // IMMEDIATE: take the write lock at the start. A deferred transaction
+    // that reads first (MoveTree) fails at once with SQLITE_BUSY_SNAPSHOT
+    // when another process (`bsync`) wrote meanwhile, instead of waiting
+    // for the busy timeout.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     f(&tx)?;
     tx.commit()?;
     Ok(())
@@ -218,6 +222,13 @@ fn apply(tx: &Transaction<'_>, ops: &[Op]) -> Result<()> {
                 .execute([from.as_str(), to.as_str()])?;
                 tx.prepare_cached(
                     "UPDATE uploads SET path = ?2 || substr(path, length(?1) + 1)
+                     WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+                )?
+                .execute([from.as_str(), to.as_str()])?;
+                // Selective sync follows the folder: an excluded folder
+                // inside stays excluded after a rename.
+                tx.prepare_cached(
+                    "UPDATE selective SET path = ?2 || substr(path, length(?1) + 1)
                      WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
                 )?
                 .execute([from.as_str(), to.as_str()])?;

@@ -156,7 +156,7 @@ fn header(s: &EngineStatus, cx: &App) -> impl IntoElement {
 /// What needs the user, one line each.
 fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
     let mut out = Vec::new();
-    let banner = |id: &'static str, text: String, button: &'static str| {
+    let banner_for = |id: &'static str, key: SharedString, text: String, button: &'static str| {
         div()
             .flex()
             .items_center()
@@ -174,7 +174,7 @@ fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
             )
             .child(div().flex_1().text_sm().child(text))
             .child(
-                Button::new(id)
+                Button::new(key)
                     .small()
                     .label(button)
                     .on_click(move |_, _, cx| match id {
@@ -182,10 +182,13 @@ fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
                         "errors" | "not-synced" | "server-full" | "disk-full" => {
                             crate::issues::open_errors(cx);
                         }
-                        "login" => crate::setup::open_login_again(cx),
+                        "login" => crate::setup::open_login_again(None, cx),
                         _ => crate::settings::open(cx),
                     }),
             )
+    };
+    let banner = |id: &'static str, text: String, button: &'static str| {
+        banner_for(id, id.into(), text, button)
     };
     if let Some(p) = &s.problem {
         out.push(banner("problem", p.clone(), "Settings").into_any_element());
@@ -206,10 +209,18 @@ fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
             .into_any_element(),
         );
     }
-    if s.folders.iter().any(|f| f.guard.is_some()) {
-        out.push(
-            banner("guard", "A safety check stopped a sync".into(), "Review…").into_any_element(),
-        );
+    let guarded: Vec<_> = s.folders.iter().filter(|f| f.guard.is_some()).collect();
+    if !guarded.is_empty() {
+        // Confirmed: it goes once the sync is past the check.
+        let text = if guarded
+            .iter()
+            .all(|f| app::asked(f, cx) == Some(app::Ask::SyncAnyway))
+        {
+            "Syncing anyway, past the safety check…"
+        } else {
+            "A safety check stopped a sync"
+        };
+        out.push(banner("guard", text.into(), "Review…").into_any_element());
     }
     let server_full: usize = s.folders.iter().map(|f| f.server_full).sum();
     if server_full > 0 {
@@ -250,19 +261,26 @@ fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
         );
     }
     let not_synced: usize = s.folders.iter().map(|f| f.not_synced_total).sum();
+    let symlinks: usize = s.folders.iter().map(|f| f.not_synced_symlinks).sum();
     if not_synced > 0 {
+        let text = if symlinks == not_synced {
+            format!("{not_synced} symbolic link(s) aren't synced")
+        } else {
+            format!("{not_synced} item(s) can't be synced")
+        };
         out.push(
-            banner(
-                "not-synced",
-                format!("{not_synced} item(s) can't be synced"),
-                "Details…",
-            )
-            .into_any_element(),
+            banner("not-synced", text, "Details…")
+                .when(symlinks > 0, |el| {
+                    el.child(ignore_symlinks_button("ignore-symlinks"))
+                })
+                .into_any_element(),
         );
     }
     for f in &s.folders {
         if let SyncState::Error(m) = &f.state {
-            out.push(banner("folder-error", m.clone(), "Settings").into_any_element());
+            // One per folder: each button needs its own id.
+            let key = SharedString::from(format!("folder-error-{}", f.id));
+            out.push(banner_for("folder-error", key, m.clone(), "Settings").into_any_element());
         }
     }
     let waiting: usize = s.folders.iter().map(|f| f.waiting).sum();
@@ -279,11 +297,35 @@ fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
     out
 }
 
+/// Stop listing symbolic links as not synced (Settings → Advanced turns it
+/// back).
+pub(crate) fn ignore_symlinks_button(id: impl Into<gpui::ElementId>) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .label("Ignore symlinks")
+        .tooltip("Stop listing symbolic links. They still aren't synced.")
+        .on_click(|_, _, cx| {
+            if let Err(e) = crate::app::set_hide_symlinks(true, cx) {
+                // It applies now, but not after a restart.
+                crate::notify::tell(
+                    "prefs",
+                    "Symbolic links are hidden until BetterSync restarts".into(),
+                    e,
+                    cx,
+                );
+            }
+        })
+}
+
 fn transfers(s: &EngineStatus, cx: &App) -> Option<impl IntoElement> {
     let list: Vec<_> = s.folders.iter().flat_map(|f| f.transfers.iter()).collect();
     if list.is_empty() {
         return None;
     }
+    // The status lists only the first few of each folder's transfers.
+    let total: usize = s.folders.iter().map(|f| f.transfers_total).sum();
+    let more = total.saturating_sub(list.len().min(3));
     Some(
         div()
             .flex()
@@ -318,19 +360,23 @@ fn transfers(s: &EngineStatus, cx: &App) -> Option<impl IntoElement> {
                                 .size_3(),
                             )
                             .child(div().flex_1().truncate().child(t.path.name().to_owned()))
-                            .child(div().text_color(cx.theme().muted_foreground).child(format!(
-                                "{} of {}",
-                                format::size(t.done),
-                                format::size(t.total)
-                            ))),
+                            .child(div().text_color(cx.theme().muted_foreground).child(
+                                if t.batched {
+                                    // Sent with other small files: no
+                                    // progress until the server answers.
+                                    format!("{}, in a batch", format::size(t.total))
+                                } else {
+                                    format!("{} of {}", format::size(t.done), format::size(t.total))
+                                },
+                            )),
                     )
                     .child(Progress::new(SharedString::from(t.path.to_string())).value(pct))
             }))
-            .children((list.len() > 3).then(|| {
+            .children((more > 0).then(|| {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("and {} more", list.len() - 3))
+                    .child(format!("and {more} more"))
             })),
     )
 }
@@ -420,7 +466,7 @@ impl Render for Popover {
                         .icon(IconName::FolderOpen)
                         .tooltip("Open the folder")
                         .accessibility_label("Open the folder")
-                        .on_click(move |_, _, _| app::open_path(&folder)),
+                        .on_click(move |_, _, cx| app::open_path(&folder, cx)),
                 )
             })
             .when_some(server, |d, server| {
@@ -431,7 +477,7 @@ impl Render for Popover {
                         .icon(IconName::Globe)
                         .tooltip("Open Nextcloud in the browser")
                         .accessibility_label("Open Nextcloud in the browser")
-                        .on_click(move |_, _, _| app::open_url(&server)),
+                        .on_click(move |_, _, cx| app::open_url(&server, cx)),
                 )
             })
             .when(!s.folders.is_empty(), |d| {
@@ -440,15 +486,7 @@ impl Render for Popover {
                         .ghost()
                         .small()
                         .label(if paused { "Resume" } else { "Pause" })
-                        .on_click(move |_, _, cx| {
-                            let done = app::engine(cx).set_paused(None, !paused);
-                            cx.spawn(async move |_| {
-                                if let Err(e) = done.await {
-                                    tracing::error!("pausing: {e}");
-                                }
-                            })
-                            .detach();
-                        }),
+                        .on_click(move |_, _, cx| app::set_all_paused(!paused, cx)),
                 )
             })
             .child(div().flex_1())

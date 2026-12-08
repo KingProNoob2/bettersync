@@ -468,3 +468,78 @@ fn conflict_records() {
         .unwrap();
     assert_eq!(j.conflicts().unwrap().len(), 1);
 }
+
+#[test]
+fn selective_entries_move_with_their_folder() {
+    use crate::{Selection, SelectiveEntry};
+    let (_d, j) = open();
+    let excluded = |path: &str| SelectiveEntry {
+        path: p(path),
+        selection: Selection::Excluded,
+        size: None,
+    };
+    j.write_blocking(vec![
+        Op::Put(file("Projects", 1)),
+        Op::PutSelective(excluded("Projects/Video")),
+        Op::PutSelective(excluded("Projectsfoo")),
+    ])
+    .unwrap();
+    j.write_blocking(vec![Op::MoveTree {
+        from: p("Projects"),
+        to: p("Work"),
+    }])
+    .unwrap();
+    let paths: Vec<String> = j
+        .selective()
+        .unwrap()
+        .iter()
+        .map(|e| e.path.to_string())
+        .collect();
+    assert_eq!(paths, ["/Projectsfoo", "/Work/Video"]);
+}
+
+/// Another process (`bsync`) writing at the same time makes a write wait
+/// for it, not fail: a move reads before it writes, and a deferred
+/// transaction would fail at once with SQLITE_BUSY_SNAPSHOT.
+#[test]
+fn a_write_waits_for_another_process() {
+    let (_t, j) = open();
+    j.write_blocking(vec![Op::Put(dir("a")), Op::Put(file("a/x", 1))])
+        .unwrap();
+    let other = rusqlite::Connection::open(j.path()).unwrap();
+    other
+        .execute_batch(
+            "BEGIN IMMEDIATE; INSERT OR REPLACE INTO meta (key, value) VALUES ('other', '1');",
+        )
+        .unwrap();
+    let ticket = j.write(vec![Op::MoveTree {
+        from: p("a"),
+        to: p("b"),
+    }]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    other.execute_batch("COMMIT").unwrap();
+    ticket.wait().unwrap();
+    assert!(j.get(&p("b/x")).unwrap().is_some());
+    assert_eq!(j.meta("other").unwrap().as_deref(), Some("1"));
+}
+
+/// Two processes opening a new journal at once: one creates it, the other
+/// finds it done.
+#[test]
+fn two_opens_at_once_both_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("new.db");
+    let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let opened: Vec<_> = (0..4)
+        .map(|_| {
+            let (path, start) = (path.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                Journal::open(&path).map(|_| ())
+            })
+        })
+        .collect();
+    for t in opened {
+        t.join().unwrap().unwrap();
+    }
+}

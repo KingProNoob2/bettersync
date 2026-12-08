@@ -20,6 +20,7 @@ use engine::selective::{FolderState, Subfolder};
 use engine::supervisor::EngineError;
 use sync_path::SyncPath;
 
+use crate::latest::Latest;
 use crate::{app, format};
 
 /// Whose folders the tree shows.
@@ -43,6 +44,9 @@ enum Listing {
 pub(crate) struct FolderTree {
     source: Source,
     listings: HashMap<SyncPath, Listing>,
+    /// Listings being loaded: an older one, or one of the previous source,
+    /// is dropped when it lands.
+    loading: Latest<SyncPath>,
     expanded: HashSet<SyncPath>,
     /// Left out, for [`Source::New`].
     excluded: BTreeSet<SyncPath>,
@@ -57,6 +61,7 @@ impl FolderTree {
         let mut tree = Self {
             source,
             listings: HashMap::new(),
+            loading: Latest::default(),
             expanded: HashSet::new(),
             excluded: BTreeSet::new(),
             busy: None,
@@ -75,6 +80,7 @@ impl FolderTree {
     pub(crate) fn set_source(&mut self, source: Source, cx: &mut Context<Self>) {
         self.source = source;
         self.listings.clear();
+        self.loading.forget_all();
         self.expanded.clear();
         self.excluded.clear();
         self.message = None;
@@ -91,10 +97,14 @@ impl FolderTree {
             Source::Folder(id) => Box::pin(engine.subfolders(id.clone(), dir.clone())),
         };
         self.listings.entry(dir.clone()).or_insert(Listing::Loading);
+        let ticket = self.loading.start(dir.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = listing.await;
             let _ = this.update(cx, |tree, cx| {
+                if !tree.loading.finish(&dir, ticket) {
+                    return;
+                }
                 tree.listings.insert(
                     dir,
                     match result {

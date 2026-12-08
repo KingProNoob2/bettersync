@@ -411,3 +411,38 @@ async fn refusals() {
     // A path with no local copy: nothing to check.
     assert_eq!(s.check("nowhere"), selective::ExcludeCheck::default());
 }
+
+/// An excluded folder stays excluded when its parent is renamed, on the
+/// server or here, instead of being downloaded at its new place.
+#[tokio::test]
+async fn an_excluded_folder_follows_its_parent_when_renamed() {
+    for on_server in [true, false] {
+        let s = Site::new();
+        s.server_write("Projects/a.txt", "a");
+        s.server_write("Projects/Video/v.txt", "big");
+        s.settle().await;
+        s.exclude("Projects/Video", s.trash()).await;
+        s.settle().await;
+
+        if on_server {
+            s.remote
+                .with(|srv| srv.rename(&p("Projects"), &p("Work")))
+                .unwrap();
+        } else {
+            std::fs::rename(s.path("Projects"), s.path("Work")).unwrap();
+        }
+        s.settle().await;
+
+        assert_eq!(
+            s.read("Work/a.txt").as_deref(),
+            Some("a"),
+            "on_server {on_server}"
+        );
+        assert!(
+            !s.path("Work/Video").exists(),
+            "downloaded (on_server {on_server})"
+        );
+        assert_eq!(s.server_read("Work/Video/v.txt").as_deref(), Some("big"));
+        assert_eq!(s.selection(), [("Work/Video".into(), Selection::Excluded)]);
+    }
+}

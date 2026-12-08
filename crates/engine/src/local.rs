@@ -54,6 +54,31 @@ impl LocalEntry {
     }
 }
 
+/// Where `path` is on disk when a name on the way may not be NFC there
+/// (Linux keeps names as they were given; APFS finds either form). A
+/// segment not found as written is looked up among its folder's entries by
+/// its NFC form; one not found at all is taken as written.
+pub fn find_on_disk(root: &Path, path: &SyncPath) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for seg in path.segments() {
+        let direct = out.join(seg);
+        if std::fs::symlink_metadata(&direct).is_ok() {
+            out = direct;
+            continue;
+        }
+        let found = std::fs::read_dir(&out).ok().and_then(|list| {
+            list.flatten()
+                .map(|e| e.file_name())
+                .find(|n| SyncPath::root().join_os(n).is_ok_and(|p| p.as_str() == seg))
+        });
+        out = match found {
+            Some(name) => out.join(name),
+            None => direct,
+        };
+    }
+    out
+}
+
 /// Something the scanner found but can't sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {

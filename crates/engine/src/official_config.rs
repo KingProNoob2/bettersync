@@ -178,7 +178,13 @@ fn unescape_value(value: &str) -> String {
     let mut out = String::new();
     let mut chars = value.chars().peekable();
     let mut quoted = false;
+    // `\xHHHH` escapes are UTF-16: Qt 5 writes a character outside the
+    // BMP (an emoji) as two of them, a surrogate pair.
+    let mut units: Vec<u16> = Vec::new();
     while let Some(c) = chars.next() {
+        if !units.is_empty() && !(c == '\\' && chars.peek() == Some(&'x')) {
+            out.extend(char::decode_utf16(units.drain(..)).filter_map(Result::ok));
+        }
         match c {
             '"' => quoted = !quoted,
             '\\' => match chars.next() {
@@ -191,9 +197,10 @@ fn unescape_value(value: &str) -> String {
                     while hex.len() < 4 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
                         hex.extend(chars.next());
                     }
-                    if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                        out.push(ch);
+                    if let Ok(unit) = u16::from_str_radix(&hex, 16) {
+                        units.push(unit);
                     }
+                    continue;
                 }
                 Some(other) => out.push(other),
                 None => {}
@@ -202,6 +209,7 @@ fn unescape_value(value: &str) -> String {
             _ => out.push(c),
         }
     }
+    out.extend(char::decode_utf16(units).filter_map(Result::ok));
     let out = out.trim().to_owned();
     match out
         .strip_prefix("@ByteArray(")
@@ -283,6 +291,12 @@ version=2
         assert_eq!(unescape_value("@ByteArray(abc)"), "abc");
         assert_eq!(unescape_value("@Invalid()"), "");
         assert_eq!(unescape_value(r#""a;b" ; comment"#), "a;b");
+        // Qt 5: a non-BMP character as a surrogate pair.
+        assert_eq!(
+            unescape_value(r"/Users/e/Fotky \xd83d\xde00\x2014"),
+            "/Users/e/Fotky \u{1F600}\u{2014}"
+        );
+        assert_eq!(unescape_value(r"a\xd83d"), "a");
         assert_eq!(unescape_key("a%20b%U010Dc"), "a bčc");
         assert_eq!(parse("[Accounts]\n0\\user=x\n"), OfficialConfig::default());
     }

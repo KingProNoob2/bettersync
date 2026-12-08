@@ -97,11 +97,20 @@ impl Node<'_> {
         let same_meta = base
             .local
             .is_some_and(|b| b.size == local.size && b.mtime_ns == local.mtime_ns);
-        let same_sum = matches!((&base.checksum, &local.checksum), (Some(a), Some(b)) if a == b);
+        let base_size = base
+            .local
+            .map(|b| b.size)
+            .or(base.remote.as_ref().map(|b| b.size));
+        let same_sum =
+            base_size == Some(local.size) && same_checksum(base, local.checksum.as_ref());
         !same_meta && !same_sum
     }
 
-    /// Content changed on the server since the base (files only).
+    /// Content changed on the server since the base (files only). A new
+    /// size is a change even with the same ETag: Nextcloud can keep a
+    /// file's ETag when it's written again within the same second. An
+    /// equal checksum counts only with the same size: the server's stored
+    /// checksum can be stale.
     pub(super) fn remote_changed(&self) -> bool {
         let (Some(base), Some(remote)) = (self.base, self.remote) else {
             return false;
@@ -109,8 +118,17 @@ impl Node<'_> {
         if base.kind == Kind::Dir {
             return false;
         }
-        let same_etag = base.remote.as_ref().is_some_and(|b| b.etag == remote.etag);
-        let same_sum = matches!((&base.checksum, &remote.checksum), (Some(a), Some(b)) if a == b);
+        let same_etag = base
+            .remote
+            .as_ref()
+            .is_some_and(|b| b.etag == remote.etag && b.size == remote.size);
+        let base_size = base
+            .remote
+            .as_ref()
+            .map(|b| b.size)
+            .or(base.local.map(|b| b.size));
+        let same_sum =
+            base_size == Some(remote.size) && same_checksum(base, remote.checksum.as_ref());
         !same_etag && !same_sum
     }
 
@@ -128,6 +146,11 @@ impl Node<'_> {
             .or(self.local.map(|l| &l.path))
             .or(self.remote.map(|r| &r.path))
     }
+}
+
+/// The base has a checksum and `sum` is the same.
+fn same_checksum(base: &Item, sum: Option<&String>) -> bool {
+    base.checksum.as_ref().is_some_and(|a| Some(a) == sum)
 }
 
 pub(super) struct Graph<'a> {
@@ -351,7 +374,16 @@ impl<'a> Graph<'a> {
                 taken(&mut self.nodes, n, item, &mut owner[i]);
             }
         }
-        // 2. Same identity elsewhere: a move.
+        // 2. Same identity elsewhere: a move. Or only a folder above it
+        // moved, and the item kept its own place (parent node and name):
+        // then it's the same item without asking whether a move is
+        // plausible, as in pass 1. Items come sorted, so the parent's node
+        // is known by now if it matched in pass 1 or 2.
+        let index: HashMap<&SyncPath, usize> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.path(), i))
+            .collect();
         for (i, item) in items.iter().enumerate() {
             if owner[i].is_some() {
                 continue;
@@ -360,7 +392,7 @@ impl<'a> Graph<'a> {
                 && let Some(base) = self.nodes[n].base
                 && base.kind == item.kind()
                 && !self.nodes[n].present(side)
-                && item.plausible_move(base)
+                && (item.plausible_move(base) || self.kept_place(n, item.path(), &index, &owner))
             {
                 taken(&mut self.nodes, n, item, &mut owner[i]);
             }
@@ -412,6 +444,30 @@ impl<'a> Graph<'a> {
             }
             at.insert(item.path(), n);
         }
+    }
+
+    /// Whether `path` puts base node `n` at its base place: the same name,
+    /// in the node its parent path matched (so far).
+    fn kept_place(
+        &self,
+        n: NodeId,
+        path: &SyncPath,
+        index: &HashMap<&SyncPath, usize>,
+        owner: &[Option<NodeId>],
+    ) -> bool {
+        let Some(base_place) = &self.nodes[n].base_place else {
+            return false;
+        };
+        if path.name() != base_place.name {
+            return false;
+        }
+        let parent = path.parent().unwrap_or_default();
+        let parent_node = if parent == self.scope {
+            Some(ROOT)
+        } else {
+            index.get(&parent).and_then(|&j| owner[j])
+        };
+        parent_node == Some(base_place.parent)
     }
 
     /// Step 2: final placement, conflicts for different moves on both

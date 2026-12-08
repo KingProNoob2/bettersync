@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{Error, Result};
 
@@ -120,21 +120,27 @@ pub(crate) fn user_version(conn: &Connection) -> Result<u32> {
 }
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    let found = user_version(conn)?;
+    if user_version(conn)? == current_version() {
+        return Ok(());
+    }
+    // The version is read again inside an IMMEDIATE transaction: when two
+    // processes open a new journal at once, the second waits for the
+    // first, then finds the work done.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found = user_version(&tx)?;
     let supported = current_version();
     if found > supported {
         return Err(Error::TooNew { found, supported });
     }
     for (i, script) in MIGRATIONS.iter().enumerate().skip(found as usize) {
-        let tx = conn.transaction()?;
         tx.execute_batch(script)?;
         tx.pragma_update(
             None,
             "user_version",
             i64::try_from(i + 1).unwrap_or(i64::MAX),
         )?;
-        tx.commit()?;
         tracing::info!(version = i + 1, "journal migrated");
     }
+    tx.commit()?;
     Ok(())
 }

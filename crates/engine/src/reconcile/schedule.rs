@@ -490,7 +490,7 @@ impl Scheduler<'_, '_> {
             };
             let Some(dir) = from.parent() else { continue };
             self.swaps += 1;
-            let name = format!(".bsync-swap-{}-{}", self.swaps, from.name());
+            let name = swap_name(self.swaps, from.name());
             let Ok(tmp) = dir.join(&name) else { continue };
             if !self.sim(side).free_for(&tmp, occupant) {
                 continue;
@@ -898,4 +898,20 @@ impl Scheduler<'_, '_> {
             );
         }
     }
+}
+
+/// The longest temporary name: the server takes 250 characters, and 250
+/// bytes fit every local file system.
+const MAX_SWAP_NAME: usize = 250;
+
+/// `.bsync-swap-N-<name>`, with `name` cut short (on a character boundary)
+/// so the whole stays within [`MAX_SWAP_NAME`] bytes.
+pub(super) fn swap_name(n: usize, name: &str) -> String {
+    let mut out = format!(".bsync-swap-{n}-");
+    let mut end = name.len().min(MAX_SWAP_NAME.saturating_sub(out.len()));
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.push_str(&name[..end]);
+    out
 }

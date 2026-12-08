@@ -313,8 +313,15 @@ impl DavRemote {
         })
     }
 
-    /// Fill in what a write response didn't say.
-    async fn stored(&self, path: &SyncPath, r: &nc_api::PutResult, mtime: i64) -> Result<Stored> {
+    /// Fill in what a write response didn't say. `checksum` is what was
+    /// sent (`SHA1:<hex>`; `None` for folders).
+    async fn stored(
+        &self,
+        path: &SyncPath,
+        r: &nc_api::PutResult,
+        mtime: i64,
+        checksum: Option<&str>,
+    ) -> Result<Stored> {
         if let (Some(etag), Some(file_id), true) = (&r.etag, &r.file_id, r.mtime_accepted) {
             return Ok(Stored {
                 etag: etag.clone(),
@@ -323,16 +330,50 @@ impl DavRemote {
             });
         }
         let e = self.client.stat(&self.full(path)).await?;
-        Ok(Stored {
+        let now = StatNow {
+            checksum: e.checksum("SHA1").map(|c| sha1_string(&c.value)),
             etag: e.etag,
-            file_id: e.file_id.unwrap_or_default(),
-            mtime: e.mtime.unwrap_or(mtime),
-        })
+            file_id: e.file_id,
+            mtime: e.mtime,
+        };
+        Ok(fill_in(r, now, mtime, checksum))
     }
 
     fn session(&self, s: &ChunkSession) -> nc_api::upload::ChunkedUpload {
         self.client
             .resume_chunked_upload(&s.id, &self.full(&s.path), s.total_len, s.chunk_size)
+    }
+}
+
+/// What a stat after a write found.
+#[derive(Debug, Clone, Default)]
+struct StatNow {
+    etag: String,
+    file_id: Option<String>,
+    mtime: Option<i64>,
+    checksum: Option<String>,
+}
+
+/// What was stored, from a write response `r` and a stat made after it.
+/// Someone else may have written in between, so an ETag that only the
+/// stat gave counts only if the file there has our `checksum`. Otherwise
+/// it's recorded empty (unknown): the next run sees a changed ETag and
+/// compares, instead of taking their version as ours.
+fn fill_in(r: &nc_api::PutResult, now: StatNow, mtime: i64, checksum: Option<&str>) -> Stored {
+    let etag = match &r.etag {
+        Some(etag) => etag.clone(),
+        None if checksum.is_none() || now.checksum.as_deref() == checksum => now.etag.clone(),
+        None => String::new(),
+    };
+    // The server's mtime, if it didn't take ours and the stat saw our version.
+    let mtime = match now.mtime {
+        Some(m) if !r.mtime_accepted && !etag.is_empty() && now.etag == etag => m,
+        _ => mtime,
+    };
+    Stored {
+        etag,
+        file_id: r.file_id.clone().or(now.file_id).unwrap_or_default(),
+        mtime,
     }
 }
 
@@ -429,7 +470,8 @@ impl Remote for DavRemote {
             content_length: Some(len),
         };
         let r = self.client.put(&self.full(path), data, &opts).await?;
-        self.stored(path, &r, args.mtime).await
+        self.stored(path, &r, args.mtime, Some(&args.checksum))
+            .await
     }
 
     fn bulk_supported(&self) -> bool {
@@ -448,9 +490,10 @@ impl Remote for DavRemote {
         let outcomes = self.client.bulk_upload(&req).await?;
         let mut results = Vec::with_capacity(files.len());
         for (f, o) in files.iter().zip(outcomes) {
+            let checksum = sha1_string(&o.checksum.value);
             results.push(match o.result {
                 Ok(r) => self
-                    .stored(&f.path, &r, f.mtime)
+                    .stored(&f.path, &r, f.mtime, Some(&checksum))
                     .await
                     .map_err(|e| e.to_string()),
                 Err(e) => Err(e),
@@ -490,9 +533,11 @@ impl Remote for DavRemote {
             mtime: Some(args.mtime),
             checksum: checksum_header(&args.checksum),
             if_match: args.if_match.clone(),
+            create_only: args.if_match.is_none(),
         };
         let r = self.session(session).finish(&opts).await?;
-        self.stored(&session.path, &r, args.mtime).await
+        self.stored(&session.path, &r, args.mtime, Some(&args.checksum))
+            .await
     }
 
     async fn chunk_abort(&self, session: &ChunkSession) -> Result<()> {
@@ -509,7 +554,7 @@ impl Remote for DavRemote {
                 file_id,
                 mtime: 0,
             }),
-            None => self.stored(path, &r, 0).await,
+            None => self.stored(path, &r, 0, None).await,
         }
     }
 
@@ -559,6 +604,39 @@ mod tests {
         let root = remote("/");
         assert_eq!(root.full(&p("a")), "a");
         assert_eq!(root.rel("a/b").as_deref(), Some("a/b"));
+    }
+
+    #[test]
+    fn an_etag_read_back_counts_only_with_our_checksum() {
+        let ours = "SHA1:aa";
+        let now = |checksum: Option<&str>| StatNow {
+            etag: "theirs-or-ours".into(),
+            file_id: Some("7".into()),
+            mtime: Some(5),
+            checksum: checksum.map(str::to_owned),
+        };
+        // The response had no ETag: the stat's counts only with our checksum.
+        let r = nc_api::PutResult::default();
+        let s = fill_in(&r, now(Some(ours)), 9, Some(ours));
+        assert_eq!(
+            (s.etag.as_str(), s.file_id.as_str(), s.mtime),
+            ("theirs-or-ours", "7", 5)
+        );
+        let s = fill_in(&r, now(Some("SHA1:bb")), 9, Some(ours));
+        assert_eq!((s.etag.as_str(), s.mtime), ("", 9));
+        let s = fill_in(&r, now(None), 9, Some(ours));
+        assert_eq!(s.etag, "");
+        // Folders have no checksum.
+        assert_eq!(fill_in(&r, now(None), 0, None).etag, "theirs-or-ours");
+        // The response's own ETag is ours, whatever is there now.
+        let mut r = nc_api::PutResult::default();
+        r.etag = Some("mine".into());
+        r.mtime_accepted = true;
+        let s = fill_in(&r, now(Some("SHA1:bb")), 9, Some(ours));
+        assert_eq!(
+            (s.etag.as_str(), s.file_id.as_str(), s.mtime),
+            ("mine", "7", 9)
+        );
     }
 
     #[test]

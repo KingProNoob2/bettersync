@@ -43,8 +43,12 @@ pub const DEFAULT_NEW_FOLDER_LIMIT: u64 = 500_000_000;
 pub struct SyncOptions {
     /// Executor settings.
     pub exec: ExecOptions,
-    /// Run even if a safety guard trips (the user confirmed).
+    /// Run even if a safety guard trips (`--yes`, tests).
     pub confirmed: bool,
+    /// The guard the user saw and accepted: a run whose guard is
+    /// [within](crate::reconcile::Guard::within) it goes ahead; one that
+    /// would delete more stops again.
+    pub approved: Option<crate::reconcile::Guard>,
     /// Plan only; change nothing.
     pub dry_run: bool,
     /// Retry paths that are waiting for their backoff to pass.
@@ -77,6 +81,7 @@ impl Default for SyncOptions {
         Self {
             exec: ExecOptions::default(),
             confirmed: false,
+            approved: None,
             dry_run: false,
             retry_now: false,
             local_scope: LocalScope::default(),
@@ -192,8 +197,13 @@ pub async fn sync_once<R: Remote>(
 ) -> Result<Report, SyncError> {
     let began = Instant::now();
     let journal = folder.journal;
-    // Normally nothing to do, and quick when there is.
-    let recovered = exec::recover(journal, &folder.root)?;
+    // Normally nothing to do, and quick when there is. A dry run changes
+    // nothing, this included.
+    let recovered = if opts.dry_run {
+        0
+    } else {
+        exec::recover(journal, &folder.root)?
+    };
 
     let scope = SyncPath::root();
 
@@ -263,6 +273,8 @@ pub async fn sync_once<R: Remote>(
             (base, scan, remote)
         }
     };
+    // Exclusions inside folders the server moved apply at the new place.
+    excluded.extend(remote_snap.moved_excluded.iter().cloned());
     let case_insensitive = !scan.case_sensitive;
     let scanned = scan.dirs.clone();
     let scanned_items = scan.entries.len();
@@ -272,6 +284,9 @@ pub async fn sync_once<R: Remote>(
         .iter()
         .filter_map(|e| e.local_rel.clone().map(|r| (e.path.clone(), r)))
         .collect();
+    if !opts.dry_run {
+        remove_stale_temps(&folder.root, &local_names, &scan.temps);
+    }
     // Only what was scanned: outside the scanned folders, things are as
     // they were last synced, and `reconcile::trim` takes them from the
     // journal where they matter.
@@ -397,8 +412,16 @@ pub async fn sync_once<R: Remote>(
     let compare = twins_to_compare(&plan);
     let mut compared = 0;
     if !compare.is_empty() {
-        let sums = remote_checksums(remote, &compare, cancel).await;
-        compared = sums.len();
+        // A conflict found before has the server version staged: compare
+        // with that while the server still has that version.
+        let mut sums = staged_checksums(journal, &remote_items, &compare).await?;
+        let fetch: Vec<SyncPath> = compare
+            .into_iter()
+            .filter(|p| !sums.contains_key(p))
+            .collect();
+        let fetched = remote_checksums(remote, &fetch, cancel).await;
+        compared = fetched.len();
+        sums.extend(fetched);
         if !sums.is_empty() {
             for item in &mut remote_items {
                 if let Some((sum, len)) = sums.get(&item.path)
@@ -435,7 +458,10 @@ pub async fn sync_once<R: Remote>(
         return Ok(report);
     }
     let conflicts = crate::conflicts::record(journal, &report.plan, unix_now()).await?;
-    if report.plan.guard.is_some() && !opts.confirmed {
+    if let Some(guard) = &report.plan.guard
+        && !opts.confirmed
+        && !opts.approved.as_ref().is_some_and(|ok| guard.within(ok))
+    {
         report.elapsed = began.elapsed();
         return Ok(report);
     }
@@ -519,6 +545,40 @@ struct LocalScan {
     entries: Vec<LocalEntry>,
     problems: Vec<Problem>,
     case_sensitive: bool,
+    /// The executor's temporary download files found: (folder, name).
+    temps: Vec<(SyncPath, String)>,
+}
+
+/// A temporary download file this old is left over from a run that
+/// crashed (one that is still being written is newer).
+const STALE_TEMP_AGE: Duration = Duration::from_secs(3600);
+
+/// Remove temporary download files left over by runs that crashed. (Those
+/// of a run that was stopped are removed as it stops, and those that were
+/// about to be put in place are [`exec::recover`]ed.)
+fn remove_stale_temps(
+    root: &Path,
+    local_names: &HashMap<SyncPath, PathBuf>,
+    temps: &[(SyncPath, String)],
+) {
+    for (dir, name) in temps {
+        let path = exec::local_path(root, local_names, dir).join(name);
+        let stale = std::fs::symlink_metadata(&path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE_TEMP_AGE));
+        if stale {
+            tracing::info!(path = %path.display(), "removing a temporary file left by an interrupted download");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// The executor's temporary files among what the ignore rules skipped.
+fn temps_in(ignored: &[crate::local::Ignored]) -> impl Iterator<Item = (SyncPath, String)> + '_ {
+    ignored
+        .iter()
+        .filter(|i| !i.is_dir && exec::is_temp_name(&i.name))
+        .map(|i| (i.parent.clone(), i.name.clone()))
 }
 
 /// Scan `dirs` (topmost folders, none inside another). If a folder can't be
@@ -559,6 +619,7 @@ async fn scan_local(
             entries: Vec::new(),
             problems: Vec::new(),
             case_sensitive: false,
+            temps: Vec::new(),
         };
         for (dir, expected) in dirs.iter().zip(expected) {
             // A few more than last time, so some new files fit too.
@@ -573,6 +634,7 @@ async fn scan_local(
                         scan.entries.extend(snap.entries);
                     }
                     scan.problems.extend(snap.problems);
+                    scan.temps.extend(temps_in(&snap.ignored));
                 }
                 Err(e) if dir.is_root() => return Err(e.into()),
                 Err(e) => {
@@ -581,6 +643,7 @@ async fn scan_local(
                     let snap = local::scan(&root, &SyncPath::root(), &rules, &opts)?;
                     scan.entries = snap.entries;
                     scan.problems = snap.problems;
+                    scan.temps = temps_in(&snap.ignored).collect();
                     scan.dirs = vec![SyncPath::root()];
                     break;
                 }
@@ -627,7 +690,7 @@ fn remote_changed_dirs(
                 item.remote.as_ref().is_some_and(|k| {
                     item.kind == r.kind
                         && k.file_id == r.file_id
-                        && (r.kind == Kind::Dir || k.etag == r.etag)
+                        && (r.kind == Kind::Dir || (k.etag == r.etag && k.size == r.size))
                 })
             })
         });
@@ -800,6 +863,45 @@ fn twins_to_compare(plan: &Plan) -> Vec<SyncPath> {
             worth.then(|| r.path.clone())
         })
         .collect()
+}
+
+/// Checksums of the server files at `paths` from the copies staged for
+/// their conflicts, where the server's ETag and size are still those of
+/// the staged copy.
+async fn staged_checksums(
+    journal: &Journal,
+    remote: &[RemoteItem],
+    paths: &[SyncPath],
+) -> Result<HashMap<SyncPath, (String, u64)>, SyncError> {
+    let mut files = Vec::new();
+    for c in journal.conflicts()? {
+        let (Some(staged), Some(etag), Some(side)) = (&c.staged, &c.staged_etag, &c.remote) else {
+            continue;
+        };
+        if !paths.contains(&side.path) {
+            continue;
+        }
+        let Some(now) = remote.iter().find(|r| r.path == side.path) else {
+            continue;
+        };
+        if now.etag == *etag && now.size == side.size {
+            files.push((side.path.clone(), staged.clone(), side.size));
+        }
+    }
+    if files.is_empty() {
+        return Ok(HashMap::new());
+    }
+    tokio::task::spawn_blocking(move || {
+        files
+            .into_iter()
+            .filter_map(|(path, staged, size)| {
+                let h = crate::hash::hash_file(&staged).ok()?;
+                (h.size == size).then_some((path, (h.checksum, h.size)))
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| SyncError::Local(format!("hashing staged copies: {e}")))
 }
 
 /// Download and hash server files, a few at a time. Failures are left out

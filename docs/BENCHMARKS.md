@@ -146,7 +146,26 @@ test is quick (under a second):
 cargo test -p engine --test run_cost -- --nocapture
 ```
 
-**Not yet re-measured at 100 000 files.** From the per-file numbers, the
+**At 122 000 items without the Docker server** (`tests/scale.rs`: 100 000
+files in 22 000 folders, the in-memory server, an M-series Mac, release
+build):
+
+| Run | Time | Peak heap |
+|---|---|---|
+| Full run, nothing changed (startup, waking from sleep) | 0.39 s | 49 MB |
+| Full run, every server folder with a new ETag (after uploading into each) | 0.80 s | 85 MB (was 1.3 s, 238 MB) |
+
+The second case used to hold every file, because a folder whose ETag
+changed counted as unsettled; see [RECONCILER.md](RECONCILER.md#trimming-trimrs).
+The real server adds the 22 000 PROPFINDs, 8 at a time. Peak heap is what
+was allocated; the process's footprint after the run is higher, since macOS
+keeps freed memory for a while.
+
+```bash
+cargo test --release -p engine --test scale -- --ignored --nocapture
+```
+
+**Not yet re-measured at 100 000 files with the Docker server.** From the per-file numbers, the
 startup run's peak should drop from about 240 MB to about 40–50 MB, and a
 server check should cost a few milliseconds of CPU instead of 2.4 s. Run
 `startup` and `idle` again (on mains power, with the Docker server) to

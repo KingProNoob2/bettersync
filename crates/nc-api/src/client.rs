@@ -189,6 +189,28 @@ impl Client {
 
 /// Clean up a user-entered server address: add `https://` when no scheme is
 /// given, drop query and fragment, and make sure the path ends in `/`.
+/// An address the server gave about itself, kept on TLS when we reached it
+/// over TLS (`secure`): `http` becomes `https` and `ws` becomes `wss`. A
+/// server behind a TLS proxy that isn't told so reports plain `http`, and
+/// following that would send the app password unencrypted.
+pub fn keep_tls(mut url: Url, secure: bool) -> Url {
+    if !secure {
+        return url;
+    }
+    let upgraded = match url.scheme() {
+        "http" => "https",
+        "ws" => "wss",
+        _ => return url,
+    };
+    if url.port() == Some(80) {
+        let _ = url.set_port(None);
+    }
+    if url.set_scheme(upgraded).is_ok() {
+        tracing::warn!(%url, "the server named a plain-text address; using TLS instead");
+    }
+    url
+}
+
 pub fn normalize_server_url(input: &str) -> Result<Url> {
     let input = input.trim();
     let with_scheme = if input.contains("://") {
@@ -260,6 +282,34 @@ pub(crate) fn decode_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_from_the_server_stay_on_tls() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let kept = |s: &str, secure| keep_tls(u(s), secure).to_string();
+        assert_eq!(
+            kept("http://cloud.example/index.php/login/v2/poll", true),
+            "https://cloud.example/index.php/login/v2/poll"
+        );
+        assert_eq!(
+            kept("http://cloud.example:80/x", true),
+            "https://cloud.example/x"
+        );
+        assert_eq!(
+            kept("ws://cloud.example/push/ws", true),
+            "wss://cloud.example/push/ws"
+        );
+        assert_eq!(kept("wss://push.example/ws", true), "wss://push.example/ws");
+        // Reached without TLS (a local test server): left alone.
+        assert_eq!(
+            kept("http://localhost:8080/x", false),
+            "http://localhost:8080/x"
+        );
+        assert_eq!(
+            kept("ws://localhost:7867/ws", false),
+            "ws://localhost:7867/ws"
+        );
+    }
 
     fn client(base: &str, user: &str) -> Client {
         Client::new(

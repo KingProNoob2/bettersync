@@ -214,13 +214,30 @@ impl Decider<'_, '_> {
         if self.frozen(n) {
             return false;
         }
-        if gone_on == Side::Remote
-            && self.g.nodes[n]
-                .local
-                .is_some_and(|l| self.input.local_kept.contains(&l.path))
-        {
-            self.problem[n] = Some(ProblemKind::HoldsUnsyncable);
-            return false;
+        // A folder that holds things this sync can't see on the side where
+        // it would be deleted: they would go with it. It stays there.
+        let node = &self.g.nodes[n];
+        let below = |p: &sync_path::SyncPath, roots: &[sync_path::SyncPath]| {
+            roots.iter().any(|r| p.is_ancestor_of(r))
+        };
+        match gone_on {
+            Side::Remote => {
+                if node.local.is_some_and(|l| {
+                    self.input.local_kept.contains(&l.path)
+                        || below(&l.path, self.input.local_unknown)
+                }) {
+                    self.problem[n] = Some(ProblemKind::HoldsUnsyncable);
+                    return false;
+                }
+            }
+            Side::Local => {
+                if node.remote.is_some_and(|r| {
+                    below(&r.path, self.input.remote_unknown) || below(&r.path, self.opts.excluded)
+                }) {
+                    self.problem[n] = Some(ProblemKind::HoldsUnsyncedOnServer);
+                    return false;
+                }
+            }
         }
         let other = gone_on.other();
         let node = &self.g.nodes[n];
@@ -277,6 +294,40 @@ impl Decider<'_, '_> {
             }
         }
         ok
+    }
+
+    /// An unknown path may have no node (a server item with a name that
+    /// can't be used, a local symlink). The folders at and above it aren't
+    /// clean either: recording their ETag would hide it from the next run.
+    fn unclean_above_unknown(&self, clean: &mut [bool]) {
+        let g = self.g;
+        let unknown = [
+            (Side::Local, self.input.local_unknown),
+            (Side::Remote, self.input.remote_unknown),
+        ];
+        for (side, paths) in unknown {
+            for u in paths {
+                if !g.scope.is_ancestor_of(u) {
+                    continue;
+                }
+                clean[ROOT] = false;
+                for n in 1..g.nodes.len() {
+                    let node = &g.nodes[n];
+                    let path = match side {
+                        Side::Local => node.local.map(|l| &l.path),
+                        Side::Remote => node.remote.map(|r| &r.path),
+                    };
+                    if !path.is_some_and(|p| p == u || p.is_ancestor_of(u)) {
+                        continue;
+                    }
+                    let mut cur = n;
+                    while cur != ROOT && clean[cur] {
+                        clean[cur] = false;
+                        cur = g.nodes[cur].place.as_ref().map_or(ROOT, |p| p.parent);
+                    }
+                }
+            }
+        }
     }
 
     /// The top-most item of a remote deletion needs the `D` permission.
@@ -626,6 +677,7 @@ impl Decider<'_, '_> {
         clean[ROOT] = self.final_children[ROOT]
             .iter()
             .all(|&c| clean[c] || matches!(fate[c], Fate::Delete { .. } | Fate::Gone | Fate::Dead));
+        self.unclean_above_unknown(&mut clean);
 
         let mut conflicts = Vec::new();
         let mut problems = Vec::new();

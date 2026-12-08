@@ -159,6 +159,19 @@ fn remote_edit_is_downloaded() {
     assert_eq!(local_content(&w, "f").as_deref(), Some("edited remotely"));
 }
 
+/// Nextcloud can keep a file's ETag when it's written again within the
+/// same second; the new size still says it changed.
+#[test]
+fn remote_edit_with_the_same_etag_is_downloaded() {
+    let mut w = synced(&["f"]);
+    let etag = w.remote.get(&p("f")).unwrap().etag.clone();
+    w.remote.write(&p("f"), "edited remotely").unwrap();
+    w.remote.set_etag(&p("f"), &etag);
+    assert_eq!(transfers(&w.plan()), ["download /f (replace)"]);
+    settle(&mut w, &[]);
+    assert_eq!(local_content(&w, "f").as_deref(), Some("edited remotely"));
+}
+
 #[test]
 fn local_delete_is_deleted_on_the_server() {
     let mut w = synced(&["f", "g"]);
@@ -925,4 +938,230 @@ fn a_second_run_after_sync_does_nothing() {
         plan.ops
     );
     assert!(plan.complete);
+}
+
+// ---------------------------------------------------------------------
+// A folder deleted on one side that holds what this sync can't see on the
+// other side is kept there, so those items aren't deleted with it.
+
+fn problem_at(plan: &Plan, path: &str) -> Option<ProblemKind> {
+    plan.problems
+        .iter()
+        .find(|pr| pr.path == p(path))
+        .map(|pr| pr.kind.clone())
+}
+
+#[test]
+fn a_folder_deleted_here_keeps_its_excluded_server_folders() {
+    let mut w = synced(&["keep", "d/", "d/f"]);
+    w.remote.mkdir(&p("d/ex")).unwrap();
+    w.remote
+        .write(&p("d/ex/big"), "only on the server")
+        .unwrap();
+    w.excluded = vec![p("d/ex")];
+    w.sync_until_quiet(4).unwrap();
+
+    w.local.remove(&p("d")).unwrap();
+    let plan = w.plan();
+    // The folder stays on the server as it is, with a problem saying why.
+    assert!(ops(&plan).is_empty(), "{:?}", ops(&plan));
+    assert_eq!(
+        problem_at(&plan, "d"),
+        Some(ProblemKind::HoldsUnsyncedOnServer)
+    );
+    w.sync_until_quiet(4).unwrap();
+    assert_eq!(
+        remote_content(&w, "d/ex/big").as_deref(),
+        Some("only on the server")
+    );
+    assert_eq!(remote_content(&w, "d/f").as_deref(), Some("content of d/f"));
+    assert_eq!(local_content(&w, "d/f"), None);
+}
+
+#[test]
+fn a_folder_deleted_here_keeps_server_items_that_cant_be_synced() {
+    let mut w = synced(&["keep", "d/", "d/f"]);
+    w.remote_unknown = vec![p("d/weird")];
+    w.local.remove(&p("d")).unwrap();
+    let plan = w.plan();
+    assert!(
+        !ops(&plan).contains(&"delete-remote /d".to_owned()),
+        "{:?}",
+        ops(&plan)
+    );
+    assert_eq!(
+        problem_at(&plan, "d"),
+        Some(ProblemKind::HoldsUnsyncedOnServer)
+    );
+}
+
+#[test]
+fn a_folder_deleted_on_the_server_keeps_local_items_that_cant_be_synced() {
+    let mut w = synced(&["keep", "d/", "d/f"]);
+    w.local_unknown = vec![p("d/link")];
+    w.remote.remove(&p("d")).unwrap();
+    let plan = w.plan();
+    assert!(
+        !ops(&plan).contains(&"delete-local /d".to_owned()),
+        "{:?}",
+        ops(&plan)
+    );
+    assert_eq!(problem_at(&plan, "d"), Some(ProblemKind::HoldsUnsyncable));
+}
+
+// ---------------------------------------------------------------------
+// Review fixes: edits inside moved folders, stale checksums, unknown paths
+// without a node, long swap names.
+
+/// The file kept its place in the folder; only the folder moved. The edit
+/// goes up as a new version of the same server file.
+#[test]
+fn edit_inside_a_folder_renamed_here_keeps_the_server_file() {
+    let mut w = synced(&["keep", "a/", "a/x"]);
+    let id = w.remote.get(&p("a/x")).unwrap().file_id.clone();
+    w.local.rename(&p("a"), &p("b")).unwrap();
+    w.local.write(&p("b/x"), "edited").unwrap();
+    let plan = w.plan();
+    assert!(plan.conflicts.is_empty());
+    assert_eq!(
+        transfers(&plan),
+        ["move-remote /a -> /b", "upload /b/x (replace)"]
+    );
+    settle(&mut w, &[]);
+    assert_eq!(remote_content(&w, "b/x").as_deref(), Some("edited"));
+    assert_eq!(w.remote.get(&p("b/x")).unwrap().file_id, id);
+    assert!(w.remote.trash.is_empty(), "{:?}", w.remote.trash);
+}
+
+#[test]
+fn edit_inside_a_folder_moved_here_keeps_the_server_file() {
+    let mut w = synced(&["keep", "top/", "top/a/", "top/a/x", "other/"]);
+    let id = w.remote.get(&p("top/a/x")).unwrap().file_id.clone();
+    w.local.rename(&p("top/a"), &p("other/a")).unwrap();
+    w.local.write(&p("other/a/x"), "edited").unwrap();
+    let plan = w.plan();
+    assert_eq!(
+        transfers(&plan),
+        [
+            "move-remote /top/a -> /other/a",
+            "upload /other/a/x (replace)"
+        ]
+    );
+    settle(&mut w, &[]);
+    assert_eq!(w.remote.get(&p("other/a/x")).unwrap().file_id, id);
+    assert!(w.remote.trash.is_empty(), "{:?}", w.remote.trash);
+}
+
+#[test]
+fn edit_inside_a_folder_renamed_on_the_server_keeps_the_local_file() {
+    let mut w = synced(&["keep", "a/", "a/x"]);
+    w.remote.rename(&p("a"), &p("b")).unwrap();
+    w.remote.write(&p("b/x"), "edited remotely").unwrap();
+    let plan = w.plan();
+    assert!(plan.conflicts.is_empty());
+    assert_eq!(
+        transfers(&plan),
+        ["download /b/x (replace)", "move-local /a -> /b"]
+    );
+    settle(&mut w, &[]);
+    assert_eq!(local_content(&w, "b/x").as_deref(), Some("edited remotely"));
+    assert!(w.local.trash.is_empty(), "{:?}", w.local.trash);
+}
+
+/// Folder renamed and file edited here, the same file edited on the server:
+/// one file changed on both sides, not a deletion and a new file.
+#[test]
+fn edit_inside_a_folder_renamed_here_and_on_the_server_is_both_modified() {
+    let mut w = synced(&["keep", "a/", "a/x"]);
+    w.local.rename(&p("a"), &p("b")).unwrap();
+    w.local.write(&p("b/x"), "edited here").unwrap();
+    w.remote.write(&p("a/x"), "edited there").unwrap();
+    let plan = w.plan();
+    let kinds: Vec<_> = plan.conflicts.iter().map(|c| c.kind.clone()).collect();
+    assert_eq!(kinds, [ConflictKind::BothModified]);
+    assert_eq!(transfers(&plan), ["move-remote /a -> /b"]);
+    settle(&mut w, &["b/x"]);
+    assert_eq!(local_content(&w, "b/x").as_deref(), Some("edited here"));
+    assert_eq!(remote_content(&w, "b/x").as_deref(), Some("edited there"));
+}
+
+/// The server kept a stale checksum while the content (and size) changed.
+#[test]
+fn remote_edit_with_a_stale_checksum_is_downloaded() {
+    let mut w = synced(&["keep", "f"]);
+    let stale = w
+        .journal
+        .get(&p("f"))
+        .and_then(|b| b.checksum.clone())
+        .unwrap_or_else(|| testkit::checksum("content of f"));
+    w.remote
+        .put(&p("f"), "server edit, much longer", None, Some(stale))
+        .unwrap();
+    assert_eq!(transfers(&w.plan()), ["download /f (replace)"]);
+    settle(&mut w, &[]);
+    assert_eq!(
+        local_content(&w, "f").as_deref(),
+        Some("server edit, much longer")
+    );
+}
+
+/// An item the server lists but that can't be synced has no node. Its
+/// folder's new ETag must not be recorded, or the next run would see the
+/// folder as unchanged and stop reporting the item.
+#[test]
+fn a_server_item_that_cant_be_synced_keeps_its_folder_unrecorded() {
+    let mut w = synced(&["keep", "d/", "d/f"]);
+    // The folder's ETag changes; the item itself isn't in the listing (as
+    // discovery leaves out names it can't use).
+    w.remote.write(&p("d/weird"), "server only").unwrap();
+    w.remote.remove(&p("d/weird")).unwrap();
+    w.remote_unknown = vec![p("d/weird")];
+    let plan = w.plan();
+    assert!(
+        !ops(&plan).contains(&"record /d".to_owned()),
+        "{:?}",
+        ops(&plan)
+    );
+    assert!(!plan.complete);
+}
+
+#[test]
+fn a_local_item_that_cant_be_synced_keeps_its_folder_unrecorded() {
+    let mut w = synced(&["keep", "d/", "d/f"]);
+    w.remote.write(&p("d/new"), "theirs").unwrap();
+    w.local_unknown = vec![p("d/link")];
+    let plan = w.plan();
+    assert_eq!(transfers(&plan), ["download /d/new"]);
+    assert!(
+        !ops(&plan).contains(&"record /d".to_owned()),
+        "{:?}",
+        ops(&plan)
+    );
+    assert!(!plan.complete);
+}
+
+/// The temporary name of a swap stays within name length limits.
+#[test]
+fn swapped_long_names_go_through_a_short_enough_temporary_name() {
+    let a = "a".repeat(250);
+    let b = "b".repeat(250);
+    let mut w = synced(&[&a, &b]);
+    w.local.rename(&p(&a), &p("tmp")).unwrap();
+    w.local.rename(&p(&b), &p(&a)).unwrap();
+    w.local.rename(&p("tmp"), &p(&b)).unwrap();
+    let plan = w.plan();
+    assert!(plan.conflicts.is_empty() && plan.problems.is_empty());
+    let mut temporary = 0;
+    for o in &plan.ops {
+        if let Op::MoveRemote { to, .. } = &o.op {
+            assert!(to.name().len() <= 250, "{to}");
+            if to.name().starts_with(".bsync-swap-") {
+                temporary += 1;
+            }
+        }
+    }
+    assert_eq!(temporary, 1, "{:#?}", ops(&plan));
+    settle(&mut w, &[]);
+    assert_eq!(remote_content(&w, &a), Some(format!("content of {b}")));
+    assert_eq!(remote_content(&w, &b), Some(format!("content of {a}")));
 }

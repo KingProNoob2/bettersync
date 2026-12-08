@@ -48,6 +48,13 @@ pub enum PushEvent {
         /// Why, for logs.
         reason: String,
     },
+    /// The push server refused the login (the app password was revoked,
+    /// say). [`PushListener`] keeps trying, with backoff; until the next
+    /// `Connected`, poll, and check the login with the server.
+    LoginRefused {
+        /// The push server's answer.
+        reason: String,
+    },
     /// Files changed for this user. `file_ids` lists the changed files when
     /// the server sent them; `None` means "something, somewhere".
     FilesChanged {
@@ -285,6 +292,12 @@ async fn run(endpoint: Url, creds: Credentials, tx: mpsc::Sender<PushEvent>) {
                     return;
                 }
             }
+            Err(Error::PushAuth(reason)) => {
+                tracing::warn!(%reason, "push server refused the login");
+                if tx.send(PushEvent::LoginRefused { reason }).await.is_err() {
+                    return;
+                }
+            }
             Err(err) => tracing::warn!(%err, "push connection failed"),
         }
         let delay = backoff.next_delay();
@@ -353,6 +366,40 @@ mod tests {
         assert_eq!(event("notify_activity"), Some(PushEvent::Activity));
         assert_eq!(event("notify_notification"), Some(PushEvent::Notification));
         assert_eq!(event("something_new"), None);
+    }
+
+    /// A push server that refuses the login: the listener says so, and
+    /// keeps trying.
+    #[tokio::test]
+    async fn a_refused_login_is_reported() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = server.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    continue;
+                };
+                // The login name and the app password.
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                let _ = ws.send(Message::text("err: Invalid credentials")).await;
+            }
+        });
+        let endpoint = Url::parse(&format!("ws://127.0.0.1:{port}/ws")).unwrap();
+        let creds = Credentials {
+            login_name: "alice".into(),
+            app_password: "revoked".into(),
+        };
+        let mut push = PushListener::start(endpoint, creds);
+        let first = tokio::time::timeout(Duration::from_secs(10), push.next())
+            .await
+            .unwrap();
+        assert_eq!(
+            first,
+            Some(PushEvent::LoginRefused {
+                reason: "Invalid credentials".into()
+            })
+        );
     }
 
     #[test]

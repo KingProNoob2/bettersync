@@ -18,7 +18,7 @@ use gpui_component::{ActiveTheme, Disableable, Icon, IconName, Sizable, StyledEx
 use engine::config::{self, Account};
 use engine::supervisor::{EngineHandle, NewFolder};
 use nc_api::login::{self, LoginFlow};
-use nc_api::{Client, ServerStatus};
+use nc_api::{Client, Fingerprint, ServerStatus};
 
 use crate::app::{self, Kind};
 use crate::folder_tree::{self, FolderTree, Source};
@@ -31,10 +31,15 @@ pub(crate) fn open(cx: &mut App) {
     });
 }
 
-/// Open the wizard to log in again to the first account that needs it.
-pub(crate) fn open_login_again(cx: &mut App) {
+/// Open the wizard to log in again to `account` if it needs it, else to
+/// the first account that does.
+pub(crate) fn open_login_again(account: Option<&str>, cx: &mut App) {
     let status = app::status(cx);
-    let Some(account) = status.accounts.iter().find(|a| a.needs_login) else {
+    let needs = |a: &&engine::supervisor::AccountStatus| a.needs_login;
+    let Some(account) = (status.accounts.iter().filter(needs))
+        .find(|a| Some(a.id.as_str()) == account)
+        .or_else(|| status.accounts.iter().find(needs))
+    else {
         return open(cx);
     };
     let again = Again {
@@ -120,8 +125,15 @@ struct Setup {
     adopt: bool,
     tree: Option<Entity<FolderTree>>,
     error: Option<String>,
+    /// The server's certificate isn't trusted: its host and fingerprint,
+    /// to show and offer to trust.
+    untrusted: Option<(String, Fingerprint)>,
+    /// The certificate the user chose to trust, saved with the account.
+    trusted: Option<Fingerprint>,
     /// Stops a login still waiting for the browser.
     abort: Option<AbortHandle>,
+    /// The login link was copied: the button says so.
+    copied: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -175,7 +187,10 @@ impl Setup {
             adopt: false,
             tree: None,
             error: None,
+            untrusted: None,
+            trusted: None,
             abort: None,
+            copied: false,
             _subscriptions: subscriptions,
         }
     }
@@ -189,14 +204,29 @@ impl Setup {
             return;
         }
         let engine = app::engine(cx);
+        // Certificates trusted before (logging in again).
+        for account in &engine.config().accounts {
+            account.trust_certificate();
+        }
         self.error = None;
+        self.untrusted = None;
         self.step = Step::Connecting;
         cx.notify();
         let start = engine.spawn(start_login(typed));
+        let trusted = self.trusted;
         cx.spawn(async move |this, cx| {
             let flow = match start.await {
                 Ok(Ok(flow)) => flow,
-                Ok(Err(e)) => return this.update(cx, |s, cx| s.failed(Step::Server, e, cx)),
+                Ok(Err(StartError::Untrusted(host, fp))) => {
+                    return this.update(cx, |s, cx| {
+                        s.untrusted = Some((host, fp));
+                        s.step = Step::Server;
+                        cx.notify();
+                    });
+                }
+                Ok(Err(StartError::Failed(e))) => {
+                    return this.update(cx, |s, cx| s.failed(Step::Server, e, cx));
+                }
                 Err(e) => {
                     return this.update(cx, |s, cx| s.failed(Step::Server, e.to_string(), cx));
                 }
@@ -207,16 +237,17 @@ impl Setup {
             if cfg!(debug_assertions) && std::env::var_os("BETTERSYNC_NO_BROWSER").is_some() {
                 tracing::info!("login page (not opened): {url}");
             } else {
-                app::open_url(&url);
+                cx.update(|cx| app::open_url(&url, cx));
             }
             let (abort, registration) = AbortHandle::new_pair();
             let expect = this.update(cx, |s, _| s.again.as_ref().map(|a| a.id.clone()))?;
             let wait = engine.spawn(Abortable::new(
-                finish_login(engine.clone(), flow, expect),
+                finish_login(engine.clone(), flow, expect, trusted),
                 registration,
             ));
             this.update(cx, |s, cx| {
                 s.abort = Some(abort);
+                s.copied = false;
                 s.step = Step::Login { url };
                 cx.notify();
             })?;
@@ -232,6 +263,15 @@ impl Setup {
             })
         })
         .detach();
+    }
+
+    /// Trust the certificate shown, then connect again.
+    fn trust_and_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((host, fp)) = self.untrusted.take() {
+            nc_api::trust_certificate(&host, fp);
+            self.trusted = Some(fp);
+            self.connect(window, cx);
+        }
     }
 
     fn cancel_login(&mut self, cx: &mut Context<Self>) {
@@ -312,6 +352,24 @@ impl Setup {
             cx.notify();
             return;
         }
+        // The engine checks it again when adding; asking now says what's
+        // wrong (the home folder, a synced one) before the user goes on.
+        let checked = app::engine(cx).check_local_folder(local);
+        cx.spawn(async move |this, cx| {
+            let result = checked.await;
+            let _ = this.update(cx, |s, cx| match result {
+                Ok(_) => s.choose(account, cx),
+                Err(e) => {
+                    s.error = Some(e.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// On to choosing what to sync, for a local folder that can be synced.
+    fn choose(&mut self, account: String, cx: &mut Context<Self>) {
         self.error = None;
         let remote_path = remote_path(&self.remote.read(cx).value());
         let source = Source::New {
@@ -364,18 +422,37 @@ impl Setup {
 
 // ---- Network steps, on the engine's runtime ----------------------------------
 
-async fn start_login(typed: String) -> Result<LoginFlow, String> {
-    let server = nc_api::client::normalize_server_url(&typed).map_err(|e| e.to_string())?;
+/// Why the login couldn't start.
+enum StartError {
+    /// The server's certificate isn't trusted: its host and fingerprint.
+    Untrusted(String, Fingerprint),
+    Failed(String),
+}
+
+impl From<nc_api::Error> for StartError {
+    fn from(e: nc_api::Error) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
+async fn start_login(typed: String) -> Result<LoginFlow, StartError> {
+    let server = nc_api::client::normalize_server_url(&typed)?;
     let status = ServerStatus::fetch(&server).await.map_err(|e| {
+        let host = server.host_str().unwrap_or_default();
+        if e.is_certificate()
+            && let Some(fp) = nc_api::refused_certificate(host)
+        {
+            return StartError::Untrusted(host.to_owned(), fp);
+        }
         let hint = if typed.contains("://") {
             ""
         } else {
             " (https was assumed; for a plain-http test server, write http:// in front)"
         };
-        format!("Can't reach {server}{hint}: {e}")
+        StartError::Failed(format!("Can't reach {server}{hint}: {e}"))
     })?;
-    status.check_available().map_err(|e| e.to_string())?;
-    LoginFlow::start(&server).await.map_err(|e| e.to_string())
+    status.check_available()?;
+    Ok(LoginFlow::start(&server).await?)
 }
 
 /// Wait for the browser login, then add (or update) the account. Logging
@@ -385,6 +462,7 @@ async fn finish_login(
     engine: EngineHandle,
     flow: LoginFlow,
     expect: Option<String>,
+    trusted: Option<Fingerprint>,
 ) -> Result<Account, String> {
     let done = flow
         .wait(Duration::from_secs(2), login::FLOW_LIFETIME)
@@ -423,8 +501,12 @@ async fn finish_login(
         login_name: String::new(),
         user_id: String::new(),
         display_name: String::new(),
+        trusted_certificate: None,
         folders: Vec::new(),
     });
+    if trusted.is_some() {
+        account.trusted_certificate = trusted;
+    }
     account.login_name = done.credentials.login_name.clone();
     account.user_id = info.user.id.clone();
     account.display_name = info.user.display_name.clone();
@@ -562,10 +644,45 @@ impl Setup {
                             .disabled(busy || self.again.is_some()),
                     ),
             )
+            .when_some(self.untrusted.clone(), |el, (_, fp)| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded_md()
+                        .bg(cx.theme().warning.opacity(0.15))
+                        .child(div().text_sm().child(
+                            "This computer doesn't trust the server's certificate. It may be \
+                             self-signed. Its SHA-256 fingerprint is:",
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_family("monospace")
+                                .child(fp.to_string()),
+                        )
+                        .child(div().text_sm().child(
+                            "Trust it only if it's the same as the fingerprint of your \
+                             server's own certificate. Otherwise someone may be listening in.",
+                        ))
+                        .child(
+                            div().flex().justify_end().child(
+                                Button::new("trust")
+                                    .small()
+                                    .label("Trust this certificate and log in…")
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        s.trust_and_connect(window, cx);
+                                    })),
+                            ),
+                        ),
+                )
+            })
             .child(
                 div().flex().justify_end().child(
                     Button::new("connect")
-                        .primary()
+                        .when(self.untrusted.is_none(), |b| b.primary())
                         .label(if busy { "Connecting…" } else { "Log in…" })
                         .disabled(busy)
                         .on_click(cx.listener(|s, _, window, cx| s.connect(window, cx))),
@@ -604,13 +721,22 @@ impl Setup {
                     .child(
                         Button::new("reopen")
                             .label("Open the page again")
-                            .on_click(move |_, _, _| app::open_url(&url)),
+                            .on_click(move |_, _, cx| app::open_url(&url, cx)),
                     )
-                    .child(Button::new("copy").ghost().label("Copy the link").on_click(
-                        move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                        },
-                    ))
+                    .child(
+                        Button::new("copy")
+                            .ghost()
+                            .label(if self.copied {
+                                "Copied"
+                            } else {
+                                "Copy the link"
+                            })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                s.copied = true;
+                                cx.notify();
+                            })),
+                    )
                     .child(div().flex_1())
                     .child(
                         Button::new("cancel")
@@ -816,7 +942,7 @@ impl Setup {
                         el.child(
                             Button::new("open-folder")
                                 .label("Open the folder")
-                                .on_click(move |_, _, _| app::open_path(&f)),
+                                .on_click(move |_, _, cx| app::open_path(&f, cx)),
                         )
                     })
                     .child(

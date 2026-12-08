@@ -57,6 +57,12 @@ enum Command {
         /// Print the login address instead of opening a browser.
         #[arg(long)]
         no_browser: bool,
+        /// Trust the server's certificate with this SHA-256 fingerprint,
+        /// although this computer doesn't (a self-signed certificate, for
+        /// example). Without it, an untrusted certificate is shown and you
+        /// are asked whether to trust it.
+        #[arg(long, value_name = "SHA256")]
+        trust_certificate: Option<nc_api::Fingerprint>,
     },
     /// Log out: revoke the app password on the server and forget the account.
     Logout,
@@ -146,7 +152,8 @@ enum Command {
         #[arg(long, value_name = "MB", default_value_t = 500)]
         new_folder_limit: u64,
     },
-    /// Keep a local folder in sync with a server folder until Ctrl-C.
+    /// Keep a local folder in sync with a server folder until Ctrl-C or
+    /// SIGTERM.
     ///
     /// Watches the local folder and listens for server changes (notify_push,
     /// or a check every 30 s without it). Starts with a full sync, then syncs

@@ -50,9 +50,29 @@ pub struct Account {
     pub user_id: String,
     /// Shown in the UI.
     pub display_name: String,
+    /// The server's certificate, trusted by its SHA-256 fingerprint although
+    /// the system doesn't trust it (a self-signed certificate, for
+    /// example). Only this exact certificate is accepted besides the ones
+    /// the system trusts; see [`nc_api::trust_certificate`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_certificate: Option<nc_api::Fingerprint>,
     /// Folders synced for this account.
     #[serde(default, rename = "folder", skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<FolderConfig>,
+}
+
+impl Account {
+    /// Let connections to this account's server accept its trusted
+    /// certificate, if it has one. For the whole process.
+    pub fn trust_certificate(&self) {
+        if let Some(fp) = self.trusted_certificate
+            && let Some(host) = nc_api::Url::parse(&self.server)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+        {
+            nc_api::trust_certificate(&host, fp);
+        }
+    }
 }
 
 /// One local folder kept in sync with a remote folder.
@@ -115,6 +135,35 @@ impl Config {
         std::fs::rename(&tmp, path).map_err(io)
     }
 
+    /// Read `path` again, change it with `f` and save it, unless `f` fails.
+    /// The app and `bsync` both write the file: changing what is on disk,
+    /// not a copy read earlier, keeps the other's changes. A lock file next
+    /// to it (`config.toml.lock`) makes a second writer wait. Returns the
+    /// saved config and what `f` returned.
+    pub fn update<T, E: From<ConfigError>>(
+        path: &Path,
+        f: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<(Self, T), E> {
+        let io = |source| ConfigError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
+        }
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("toml.lock"))
+            .map_err(io)?;
+        lock.lock().map_err(io)?;
+        let mut config = Self::load(path)?;
+        let out = f(&mut config)?;
+        config.save(path)?;
+        Ok((config, out))
+    }
+
     /// The account with this id.
     pub fn account(&self, id: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.id == id)
@@ -158,6 +207,7 @@ mod tests {
             login_name: "erik".into(),
             user_id: "erik".into(),
             display_name: "Erik".into(),
+            trusted_certificate: None,
             folders: vec![FolderConfig {
                 id: "f1".into(),
                 local_path: "/Users/erik/Nextcloud".into(),
@@ -194,6 +244,36 @@ mod tests {
         );
         assert!(cfg.remove_account("a1").is_some());
         assert!(cfg.remove_account("a1").is_none());
+    }
+
+    #[test]
+    fn updates_keep_what_another_process_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // Read by one process, then another saves an account.
+        let stale = Config::default();
+        let mut other = Config::default();
+        other.upsert_account(account("a1"));
+        other.save(&path).unwrap();
+        let (saved, ()) = Config::update(&path, |c| {
+            c.upsert_account(account("a2"));
+            Ok::<_, ConfigError>(())
+        })
+        .unwrap();
+        assert!(stale.accounts.is_empty());
+        let ids: Vec<&str> = saved.accounts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a1", "a2"]);
+        assert_eq!(Config::load(&path).unwrap(), saved);
+        // A change that fails saves nothing.
+        let failed = Config::update(&path, |c| {
+            c.accounts.clear();
+            Err::<(), _>(ConfigError::Parse {
+                path: path.clone(),
+                message: "no".into(),
+            })
+        });
+        assert!(failed.is_err());
+        assert_eq!(Config::load(&path).unwrap(), saved);
     }
 
     #[test]

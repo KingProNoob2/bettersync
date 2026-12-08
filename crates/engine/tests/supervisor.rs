@@ -10,6 +10,7 @@ use std::time::Duration;
 use engine::backend::{Backend, ConnectError, Connected};
 use engine::conflicts::Resolution;
 use engine::exec::{ExecOptions, Trash};
+use engine::reconcile::{Guard, Side};
 use engine::runner::RunnerOptions;
 use engine::supervisor::{
     ActivityKind, EngineEvent, EngineHandle, EngineOptions, EngineStatus, NewFolder, Overall,
@@ -36,6 +37,8 @@ struct TestBackend {
     servers: Arc<Mutex<HashMap<String, Faulty<MemRemote>>>>,
     mode: Arc<Mutex<Mode>>,
     passwords: Arc<Mutex<HashMap<String, String>>>,
+    /// Where the last connection's notify_push triggers go.
+    push: Arc<Mutex<Option<UnboundedSender<Trigger>>>>,
 }
 
 impl Backend for TestBackend {
@@ -46,8 +49,9 @@ impl Backend for TestBackend {
         account: &Account,
         _folder: &FolderConfig,
         _first_sync: bool,
-        _triggers: UnboundedSender<Trigger>,
+        triggers: UnboundedSender<Trigger>,
     ) -> Result<Connected<Faulty<MemRemote>>, ConnectError> {
+        *self.push.lock().unwrap() = Some(triggers);
         match *self.mode.lock().unwrap() {
             Mode::Up => {}
             Mode::Unreachable => return Err(ConnectError::Unreachable("no network".into())),
@@ -100,6 +104,7 @@ impl Env {
             login_name: "alice".into(),
             user_id: "alice".into(),
             display_name: "Alice".into(),
+            trusted_certificate: None,
             folders: folders
                 .iter()
                 .map(|name| FolderConfig {
@@ -142,6 +147,7 @@ impl Env {
             servers: Arc::default(),
             mode: Arc::new(Mutex::new(Mode::Up)),
             passwords: Arc::default(),
+            push: Arc::default(),
         };
         Self { tmp, backend, opts }
     }
@@ -294,20 +300,46 @@ async fn folders_are_added_and_removed() {
     let journal = env.opts.data_dir.join("journals").join(format!("{id}.db"));
     assert!(journal.exists());
 
-    // Inside or around a synced folder: refused.
-    for path in [env.path("added/inner"), env.tmp.path().to_owned()] {
+    // Inside or around a synced folder, or the same one by another path:
+    // refused, and the wizard's check says the same.
+    std::fs::create_dir_all(env.path("other")).unwrap();
+    let mut same = vec![env.path("added/inner"), env.path("other/../added")];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(env.path("added"), env.path("link")).unwrap();
+        same.push(env.path("link"));
+    }
+    if env.path("ADDED").exists() {
+        // A case-insensitive disk.
+        same.push(env.path("ADDED"));
+    }
+    let mut refused = vec![(env.tmp.path().to_owned(), "BetterSync's own files")];
+    refused.extend(same.into_iter().map(|p| (p, "synced already")));
+    if let Some(home) = std::env::home_dir() {
+        refused.push((home, "home folder"));
+    }
+    refused.push(("/".into(), "whole disk"));
+    for (path, why) in refused {
+        let err = engine
+            .check_local_folder(path.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{}: {err}", path.display());
         let err = engine
             .add_folder(NewFolder {
                 account_id: ACCOUNT.into(),
-                local_path: path,
+                local_path: path.clone(),
                 remote_path: "/".into(),
                 adopt: false,
                 exclude: Vec::new(),
             })
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("synced already"), "{err}");
+        assert!(err.to_string().contains(why), "{}: {err}", path.display());
     }
+    assert!(engine.check_local_folder(env.path("other")).await.is_ok());
+    assert_eq!(engine.config().accounts[0].folders.len(), 1);
 
     engine.remove_folder(id.clone()).await.unwrap();
     let s = engine.status_now();
@@ -615,6 +647,42 @@ async fn the_safety_guard_waits_for_a_confirmation() {
     engine.shutdown();
 }
 
+/// A confirmed safety check goes away as soon as the run gets past it, not
+/// only when that run (maybe long, with big transfers) ends. And accepting
+/// that the server folder is empty accepts deleting its files here, also
+/// once a new file shows up there.
+#[tokio::test]
+async fn a_confirmed_safety_check_goes_once_the_run_is_past_it() {
+    let env = Env::new(&["f"]);
+    for i in 0..12 {
+        server_write(&env.server(), &format!("file{i}"), "x");
+    }
+    let engine = env.start();
+    wait_for(&engine, "synced", idle("f")).await;
+    env.server().with(|s| {
+        for i in 0..12 {
+            s.remove(&p(&format!("file{i}"))).unwrap();
+        }
+    });
+    wait_for(&engine, "the guard", |s| {
+        s.folder("f")
+            .is_some_and(|f| f.guard == Some(Guard::LostRoot { side: Side::Remote }))
+    })
+    .await;
+
+    // The confirmed run also downloads a file, which never finishes.
+    server_write(&env.server(), "new", "x");
+    env.faulty().fail_named("get", Some(Fault::Crash));
+    engine.confirm("f");
+    wait_for(&engine, "the guard cleared while syncing", |s| {
+        s.folder("f")
+            .is_some_and(|f| f.guard.is_none() && matches!(f.state, SyncState::Syncing))
+    })
+    .await;
+    assert!(read(&env.path("f/new")).is_none(), "still downloading");
+    engine.shutdown();
+}
+
 /// What can't be synced shows in the folder's status, and goes once it's
 /// fixed, also when only a targeted run sees the fix.
 #[cfg(unix)]
@@ -647,6 +715,55 @@ async fn items_that_cant_be_synced_are_listed() {
             .is_some_and(|f| f.not_synced_total == 0 && f.not_synced.is_empty())
     })
     .await;
+    engine.shutdown();
+}
+
+/// Symbolic links can be left out of what can't be synced, at once, and
+/// stay out after later runs; they still aren't synced.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symlinks_can_be_left_out_of_what_cant_be_synced() {
+    let env = Env::new(&["f"]);
+    std::fs::create_dir_all(env.path("f/sub")).unwrap();
+    std::fs::write(env.path("f/sub/real.txt"), "x").unwrap();
+    std::os::unix::fs::symlink("real.txt", env.path("f/sub/link")).unwrap();
+    let engine = env.start();
+    let s = wait_for(&engine, "the link listed", |s| {
+        s.folder("f").is_some_and(|f| f.not_synced_total == 1)
+    })
+    .await;
+    assert_eq!(s.folder("f").unwrap().not_synced_symlinks, 1);
+
+    engine.set_hide_symlinks(true);
+    let s = engine.status_now();
+    let f = s.folder("f").unwrap();
+    assert_eq!(
+        (
+            f.not_synced_total,
+            f.not_synced_symlinks,
+            f.not_synced.len()
+        ),
+        (0, 0, 0)
+    );
+
+    // A full run finds the link again, and leaves it out.
+    let before = wait_for(&engine, "idle", idle("f")).await;
+    let last = before.folder("f").unwrap().last_synced;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    engine.sync_now(Some("f"));
+    let s = wait_for(&engine, "synced again", |s| {
+        s.folder("f")
+            .is_some_and(|f| matches!(f.state, SyncState::Idle) && f.last_synced > last)
+    })
+    .await;
+    assert_eq!(s.folder("f").unwrap().not_synced_total, 0);
+    assert!(env.server().with(|s| s.get(&p("sub/link")).is_none()));
+
+    engine.set_hide_symlinks(false);
+    let s = engine.status_now();
+    let f = s.folder("f").unwrap();
+    assert_eq!((f.not_synced_total, f.not_synced_symlinks), (1, 1));
+    assert_eq!(f.not_synced[0].path, "/sub/link");
     engine.shutdown();
 }
 
@@ -700,5 +817,255 @@ async fn a_folder_held_for_power_says_why() {
     })
     .await;
     assert_eq!(s.overall(), Overall::Paused);
+    engine.shutdown();
+}
+
+/// A config that can't be read is left alone: nothing is saved over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_config_is_never_overwritten() {
+    let env = Env::new(&["f"]);
+    let broken = "[[accounts]\nid = \"acct\"   # a typo, and the user's folders below\n";
+    std::fs::write(&env.opts.config_file, broken).unwrap();
+    let engine = env.start();
+    wait_for(&engine, "the problem shown", |s| s.problem.is_some()).await;
+
+    let e = engine.set_paused(None, true).await.unwrap_err();
+    assert!(e.to_string().contains("couldn't be read"), "{e}");
+    assert_eq!(read(&env.opts.config_file).as_deref(), Some(broken));
+    engine.shutdown();
+}
+
+/// A folder that's missing at startup (a drive not mounted yet) waits, and
+/// syncs again once it's back and the user asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_folder_syncs_again_once_it_is_back() {
+    let env = Env::new(&["f"]);
+    server_write(&env.server(), "hello.txt", "hi");
+    let engine = env.start();
+    wait_for(&engine, "synced", idle("f")).await;
+    engine.shutdown();
+
+    let away = env.path("unmounted");
+    std::fs::rename(env.path("f"), &away).unwrap();
+    let engine = env.start();
+    wait_for(&engine, "stopped", |s| {
+        s.folder("f")
+            .is_some_and(|f| matches!(&f.state, SyncState::Error(m) if m.contains("missing")))
+    })
+    .await;
+
+    std::fs::rename(&away, env.path("f")).unwrap();
+    server_write(&env.server(), "later.txt", "new");
+    engine.sync_now(Some("f"));
+    wait_file(&env.path("f/later.txt"), Some("new")).await;
+    engine.shutdown();
+}
+
+/// A folder another process syncs (`bsync`, holding the folder's lock)
+/// waits, says why, and goes ahead once that process is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_another_process_syncs_waits_for_it() {
+    let env = Env::new(&["f"]);
+    server_write(&env.server(), "hello.txt", "hi");
+    let other = engine::local_folder::FolderLock::try_acquire(&env.opts.data_dir, &env.path("f"))
+        .unwrap()
+        .expect("nobody holds it yet");
+    let engine = env.start();
+    wait_for(&engine, "waiting for the other process", |s| {
+        s.folder("f").is_some_and(
+            |f| matches!(&f.state, SyncState::Error(m) if m.contains("another BetterSync process")),
+        )
+    })
+    .await;
+    assert_eq!(read(&env.path("f/hello.txt")), None);
+    drop(other);
+    wait_file(&env.path("f/hello.txt"), Some("hi")).await;
+    // Now the engine holds it.
+    assert!(
+        engine::local_folder::FolderLock::try_acquire(&env.opts.data_dir, &env.path("f"))
+            .unwrap()
+            .is_none()
+    );
+    engine.shutdown();
+}
+
+/// A paused folder still shows its conflicts and errors, after a restart
+/// too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_folders_show_their_conflicts() {
+    let env = Env::new(&["f"]);
+    server_write(&env.server(), "doc.txt", "base");
+    let engine = env.start();
+    wait_for(&engine, "synced", idle("f")).await;
+    engine.set_paused(None, true).await.unwrap();
+    std::fs::write(env.path("f/doc.txt"), "mine!").unwrap();
+    server_write(&env.server(), "doc.txt", "theirs");
+    engine.set_paused(None, false).await.unwrap();
+    wait_for(&engine, "the conflict", |s| {
+        s.folder("f").is_some_and(|f| f.conflicts == 1)
+    })
+    .await;
+
+    engine.set_paused(None, true).await.unwrap();
+    engine.shutdown();
+    let engine = env.start();
+    wait_for(&engine, "paused, with its conflict", |s| {
+        s.folder("f")
+            .is_some_and(|f| f.state == SyncState::Paused && f.conflicts == 1)
+    })
+    .await;
+    assert_eq!(engine.conflicts("f".into()).await.unwrap().len(), 1);
+    assert!(engine.errors("f".into()).await.unwrap().is_empty());
+    engine.shutdown();
+}
+
+/// A folder adopted by size and modification time (the journal's mark)
+/// runs that way until a run gets through it; then the mark goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_adoption_mark_is_used_and_cleared() {
+    let env = Env::new(&["f"]);
+    let file = env.opts.data_dir.join("journals/f.db");
+    let mark = |set: bool| {
+        let journal = journal::Journal::open(&file).unwrap();
+        if set {
+            journal
+                .write_blocking(vec![journal::Op::SetMeta {
+                    key: engine::runner::ADOPT_META.into(),
+                    value: Some("yes".into()),
+                }])
+                .unwrap();
+        }
+        journal.meta(engine::runner::ADOPT_META).unwrap()
+    };
+    assert!(mark(true).is_some());
+    server_write(&env.server(), "a.txt", "a");
+    let engine = env.start();
+    wait_for(&engine, "synced", idle("f")).await;
+    engine.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(mark(false), None, "cleared by the first whole run");
+}
+
+/// After being held back for power, a folder whose last attempt failed
+/// shows that it's retrying, not that it's in sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_still_shows_after_power_is_back() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let low = Arc::new(AtomicBool::new(false));
+    let mut env = Env::new(&["f"]);
+    env.opts.runner.system_every = Duration::from_millis(100);
+    env.opts.runner.retry = Duration::from_secs(60);
+    env.opts.runner.max_retry = Duration::from_secs(60);
+    env.opts.runner.power = {
+        let low = low.clone();
+        engine::runner::PowerCheck::new(move || {
+            low.load(Ordering::SeqCst)
+                .then(|| "the battery is low".to_owned())
+        })
+    };
+    env.faulty().fail_all(Some(503));
+    let engine = env.start();
+    let retrying = |s: &EngineStatus| {
+        s.folder("f")
+            .is_some_and(|f| matches!(f.state, SyncState::Retrying(_)))
+    };
+    wait_for(&engine, "retrying", retrying).await;
+    low.store(true, Ordering::SeqCst);
+    wait_for(&engine, "held", |s| {
+        s.folder("f")
+            .is_some_and(|f| matches!(f.state, SyncState::Held(_)))
+    })
+    .await;
+    low.store(false, Ordering::SeqCst);
+    let s = wait_for(&engine, "no longer held", |s| {
+        s.folder("f")
+            .is_some_and(|f| !matches!(f.state, SyncState::Held(_)))
+    })
+    .await;
+    assert!(retrying(&s), "{:?}", s.folder("f").unwrap().state);
+    engine.shutdown();
+}
+
+/// notify_push refusing the login shows as a warning (the server is
+/// polled instead) until it connects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_push_login_is_shown() {
+    let env = Env::new(&["f"]);
+    let engine = env.start();
+    wait_for(&engine, "synced", idle("f")).await;
+    let push = env.backend.push.lock().unwrap().clone().unwrap();
+    push.send(Trigger::PushRefused("invalid credentials".into()))
+        .unwrap();
+    wait_for(&engine, "the warning", |s| {
+        s.folder("f").is_some_and(|f| {
+            f.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("notify_push refused the login"))
+        })
+    })
+    .await;
+    push.send(Trigger::PushConnected).unwrap();
+    wait_for(&engine, "the warning gone", |s| {
+        s.folder("f").is_some_and(|f| f.warning.is_none())
+    })
+    .await;
+    engine.shutdown();
+}
+
+/// What `bsync login` saves while the app runs stays: the engine changes
+/// the file as it is on disk, not its own copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_engine_keeps_what_the_cli_saved() {
+    let env = Env::new(&["f"]);
+    let engine = env.start();
+    wait_for(&engine, "synced", idle("f")).await;
+    Config::update(&env.opts.config_file, |c| {
+        c.upsert_account(Account {
+            id: "from-cli".into(),
+            server: "https://other.example/".into(),
+            login_name: "bob".into(),
+            user_id: "bob".into(),
+            display_name: "Bob".into(),
+            trusted_certificate: None,
+            folders: Vec::new(),
+        });
+        Ok::<_, engine::ConfigError>(())
+    })
+    .unwrap();
+    engine.set_paused(None, true).await.unwrap();
+    let cfg = Config::load(&env.opts.config_file).unwrap();
+    assert!(cfg.account("from-cli").is_some(), "{cfg:?}");
+    assert!(cfg.accounts[0].folders[0].paused);
+    assert!(engine.config().account("from-cli").is_some());
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn a_trusted_certificate_is_saved_and_used() {
+    let env = Env::new(&["f"]);
+    let engine = env.start();
+    wait_for(&engine, "synced", idle("f")).await;
+    let account = engine.config().accounts[0].clone();
+    let fp = nc_api::Fingerprint::of(b"a self-signed certificate");
+    engine
+        .trust_certificate(account.id.clone(), fp)
+        .await
+        .unwrap();
+    let cfg = Config::load(&env.opts.config_file).unwrap();
+    assert_eq!(cfg.accounts[0].trusted_certificate, Some(fp));
+    assert_eq!(engine.config().accounts[0].trusted_certificate, Some(fp));
+    // Saved as it is shown, so it can be compared by eye in the file too.
+    let text = std::fs::read_to_string(&env.opts.config_file).unwrap();
+    assert!(
+        text.contains(&format!("trusted_certificate = \"{fp}\"")),
+        "{text}"
+    );
+    assert!(
+        engine
+            .trust_certificate("no-such-account".into(), fp)
+            .await
+            .is_err()
+    );
     engine.shutdown();
 }

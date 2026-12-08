@@ -82,8 +82,20 @@ pub enum LoggingError {
     AlreadyInitialised(#[from] tracing_subscriber::util::TryInitError),
 }
 
+/// The system certificate verifier logs every certificate it refuses as an
+/// error, also one trusted by its fingerprint, on every connection. nc-api
+/// logs the refusals that count. A filter that names it decides itself.
+const QUIET_VERIFIER: &str = "rustls_platform_verifier=off";
+
 fn parse_filter(filter: &str) -> Result<EnvFilter, LoggingError> {
-    EnvFilter::try_new(filter).map_err(|source| LoggingError::Filter {
+    let full = if filter.contains("rustls_platform_verifier") {
+        filter.to_owned()
+    } else if filter.trim().is_empty() {
+        QUIET_VERIFIER.to_owned()
+    } else {
+        format!("{filter},{QUIET_VERIFIER}")
+    };
+    EnvFilter::try_new(full).map_err(|source| LoggingError::Filter {
         filter: filter.to_owned(),
         source,
     })
@@ -137,4 +149,18 @@ pub fn init(opts: &LogOptions) -> Result<LogGuard, LoggingError> {
         .try_init()?;
 
     Ok(LogGuard { _file: guard })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_certificate_verifier_is_quiet_unless_asked_for() {
+        let quiet = |f: &str| parse_filter(f).unwrap().to_string();
+        assert!(quiet("info").contains(QUIET_VERIFIER));
+        assert!(quiet("").contains(QUIET_VERIFIER));
+        let asked = quiet("info,rustls_platform_verifier=debug");
+        assert!(!asked.contains(QUIET_VERIFIER), "{asked}");
+    }
 }

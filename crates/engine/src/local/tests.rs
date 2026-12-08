@@ -150,6 +150,26 @@ fn non_nfc_names_keep_their_disk_path() {
     }
 }
 
+#[test]
+fn non_nfc_names_are_found_by_their_nfc_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let nfd = "Cafe\u{301}"; // "Café" decomposed
+    write(root, &format!("{nfd}/me\u{301}nu.txt"), b"x");
+    let found = find_on_disk(root, &p("Café/ménu.txt"));
+    assert_eq!(fs::read(&found).unwrap(), b"x");
+    // Linux keeps the name as written; APFS finds either form anyway.
+    #[cfg(target_os = "linux")]
+    assert_eq!(found, root.join(nfd).join("me\u{301}nu.txt"));
+    // Not there: as written, below what was found.
+    let new = find_on_disk(root, &p("Café/new.txt"));
+    assert_eq!(new.parent(), found.parent());
+    assert_eq!(
+        find_on_disk(root, &p("none/x")),
+        root.join("none").join("x")
+    );
+}
+
 /// Only file systems that don't normalize can hold both forms of a name.
 #[cfg(target_os = "linux")]
 #[test]

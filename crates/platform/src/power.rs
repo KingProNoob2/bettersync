@@ -109,7 +109,8 @@ fn parse_low_power_mode(out: &str) -> bool {
 
 /// Batteries (`type` "Battery", with `status` and `capacity`) and mains
 /// adapters (`type` "Mains", with `online`). On battery when no adapter is
-/// online and a battery is discharging.
+/// online and a battery is discharging. Batteries of a mouse, keyboard or
+/// headset (`scope` "Device") don't power the computer and are left out.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn read_linux(dir: &std::path::Path) -> Option<Power> {
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().map(|s| s.trim().to_owned());
@@ -124,7 +125,7 @@ fn read_linux(dir: &std::path::Path) -> Option<Power> {
                 any = true;
                 mains_online |= read(p.join("online")).as_deref() == Some("1");
             }
-            Some("Battery") => {
+            Some("Battery") if read(p.join("scope")).as_deref() != Some("Device") => {
                 any = true;
                 discharging |= read(p.join("status")).as_deref() == Some("Discharging");
                 if let Some(c) = read(p.join("capacity")).and_then(|c| c.parse::<u8>().ok()) {
@@ -243,5 +244,45 @@ mod tests {
         // A desktop: no battery, no adapter listed.
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(read_linux(empty.path()), None);
+    }
+
+    #[test]
+    fn linux_peripheral_batteries_dont_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            let d = dir.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            for (f, v) in files {
+                std::fs::write(d.join(f), format!("{v}\n")).unwrap();
+            }
+        };
+        // A desktop with a wireless mouse running low.
+        let mouse = [
+            ("type", "Battery"),
+            ("scope", "Device"),
+            ("status", "Discharging"),
+            ("capacity", "10"),
+        ];
+        supply("hidpp_battery_0", &mouse);
+        assert_eq!(read_linux(dir.path()), None);
+
+        // A laptop on a full battery: the mouse doesn't lower the charge.
+        supply(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("scope", "System"),
+                ("status", "Discharging"),
+                ("capacity", "80"),
+            ],
+        );
+        assert_eq!(
+            read_linux(dir.path()),
+            Some(Power {
+                on_battery: true,
+                percent: Some(80),
+                low_power_mode: false
+            })
+        );
     }
 }

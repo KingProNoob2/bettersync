@@ -87,7 +87,7 @@ pub(crate) async fn adopt(ctx: &Ctx, args: AdoptArgs, out: &mut impl Write) -> a
             )?;
         }
         let m = adopt::match_server(&setup.remote, journal).await?;
-        if m.known > 0 && m.same == 0 {
+        if m.wrong() {
             let mut undo: Vec<journal::Op> =
                 vec![journal::Op::RemoveTree(sync_path::SyncPath::root())];
             undo.extend(
@@ -99,9 +99,9 @@ pub(crate) async fn adopt(ctx: &Ctx, args: AdoptArgs, out: &mut impl Write) -> a
             journal.write(undo).await?;
             bail!(
                 "that journal doesn't belong to {} on this server: none of the {} item(s) at \
-                 the top have the file ids it recorded. Nothing was changed",
+                 the top match what it recorded. Nothing was changed",
                 nc_api::client::normalize_path(&args.remote),
-                m.known
+                m.server
             );
         }
     } else {

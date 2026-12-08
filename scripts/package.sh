@@ -19,9 +19,19 @@
 #     file (e.g. Azure Trusted Signing's `trusted-signing-cli … %1`). No
 #     single quotes in it.
 #
-# Output: target/packages/ (emptied first).
+# Output: target/packages/ (emptied first), in Cargo's build folder.
 set -eu
 cd "$(dirname "$0")/.."
+
+# CI passes a secret that isn't set as an empty variable, and cargo-packager
+# takes an empty variable as set (and fails on it): drop the empty ones.
+for name in CARGO_PACKAGER_SIGN_PRIVATE_KEY CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD \
+    APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD \
+    APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID WINDOWS_SIGN_COMMAND; do
+    eval "value=\${$name:-}"
+    [ -n "$value" ] || unset "$name"
+done
+unset value
 
 universal=no
 formats=""
@@ -40,6 +50,12 @@ case "$(uname -s)" in
     *) default_formats="nsis" ;;
 esac
 formats=${formats:-$default_formats}
+
+# Cargo's build folder: ./target unless Cargo is set up to build elsewhere
+# (build.target-dir, CARGO_TARGET_DIR). Backslashes become slashes (Windows).
+target=$(cargo metadata --format-version 1 --no-deps |
+    sed -e 's/.*"target_directory":"\([^"]*\)".*/\1/' -e 's/\\\\/\//g')
+[ -n "$target" ] || { echo "couldn't find Cargo's build folder" >&2; exit 1; }
 
 # Signing settings go into the manifest for this run only.
 manifest=apps/desktop/Cargo.toml
@@ -64,17 +80,17 @@ if [ "$universal" = yes ]; then
     for t in aarch64-apple-darwin x86_64-apple-darwin; do
         cargo build --release --locked -p bettersync-desktop --target "$t"
     done
-    out=target/universal-apple-darwin/release
+    out=$target/universal-apple-darwin/release
     mkdir -p "$out"
     lipo -create -output "$out/bettersync" \
-        target/aarch64-apple-darwin/release/bettersync \
-        target/x86_64-apple-darwin/release/bettersync
-    rm -rf target/packages
+        "$target/aarch64-apple-darwin/release/bettersync" \
+        "$target/x86_64-apple-darwin/release/bettersync"
+    rm -rf "$target/packages"
     cargo packager -p bettersync-desktop --release \
-        --target universal-apple-darwin --formats "$formats" --out-dir "$PWD/target/packages"
+        --target universal-apple-darwin --formats "$formats" --out-dir "$target/packages"
 else
     cargo build --release --locked -p bettersync-desktop
-    rm -rf target/packages
+    rm -rf "$target/packages"
     cargo packager -p bettersync-desktop --release --formats "$formats" \
-        --out-dir "$PWD/target/packages"
+        --out-dir "$target/packages"
 fi

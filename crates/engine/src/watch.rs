@@ -30,11 +30,14 @@ pub enum Trigger {
     PushConnected,
     /// notify_push went away: poll until it's back.
     PushDisconnected,
+    /// notify_push refused the login (why). Poll instead, and check the
+    /// login with the server.
+    PushRefused(String),
     /// Check everything (asked for from outside, like a "sync now" button).
     Full,
-    /// The user confirmed past a safety guard: the next run (a full one) may
-    /// go ahead.
-    Confirm,
+    /// The user confirmed past this safety guard: the next run (a full
+    /// one) may go ahead if its guard is no worse.
+    Confirm(crate::reconcile::Guard),
     /// Retry the paths that failed now, without waiting for their backoff
     /// (a full run).
     RetryNow,
@@ -132,8 +135,8 @@ fn dirty_dir(roots: &[PathBuf], path: &Path, rules: &IgnoreRules) -> Option<Sync
 
 /// Listens to notify_push and sends [`Trigger::Remote`] when files change,
 /// [`Trigger::PushConnected`] and [`Trigger::PushDisconnected`] as the
-/// connection comes and goes. The listener reconnects by itself. Stops when
-/// dropped.
+/// connection comes and goes, and [`Trigger::PushRefused`] when it refuses
+/// the login. The listener reconnects by itself. Stops when dropped.
 #[derive(Debug)]
 pub struct PushWatcher {
     task: JoinHandle<()>,
@@ -152,6 +155,7 @@ impl PushWatcher {
                         Trigger::PushDisconnected
                     }
                     PushEvent::FilesChanged { .. } => Trigger::Remote,
+                    PushEvent::LoginRefused { reason } => Trigger::PushRefused(reason),
                     _ => continue,
                 };
                 if tx.send(trigger).is_err() {

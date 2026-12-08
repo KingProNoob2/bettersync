@@ -469,7 +469,12 @@ async fn interrupted_at_any_call_the_next_runs_finish_the_job() {
                 "{fault:?} at call {k}: {conflicts:?}\n{:?}",
                 c.remote.log()
             );
-            assert_eq!(c.tree(), expect, "{fault:?} at call {k}");
+            assert_eq!(
+                c.tree(),
+                expect,
+                "{fault:?} at call {k}\n{:?}",
+                c.remote.log()
+            );
             // What the server holds: a fresh copy gets the same.
             let check = Copy::new(&account, &base);
             check.sync().await;
@@ -693,5 +698,37 @@ async fn soak_with_the_runner() {
         "{n_edits} edits, {} runs",
         runs.load(std::sync::atomic::Ordering::Relaxed)
     );
+    account.cleanup().await;
+}
+
+/// A move or a new folder whose answer was lost: the retry (404 or 412
+/// for the move, 405 for the folder) finds it done, and the run is clean.
+#[tokio::test]
+async fn a_move_or_mkcol_whose_answer_was_lost_is_done() {
+    let server = server_or_skip!();
+    let account = Account::new(&server).await;
+    let base = account.dir.clone();
+    let a = Copy::new(&account, &base);
+    a.write("a.txt", b"a");
+    a.settle().await;
+
+    std::fs::rename(a.root.join("a.txt"), a.root.join("b.txt")).unwrap();
+    let calls = a.remote.calls();
+    // Call 1 lists the folder, call 2 is the move.
+    a.remote.inject(calls + 2, Fault::LoseAnswer);
+    let r = a.sync().await;
+    assert_eq!(
+        a.remote.log()[usize::try_from(calls).unwrap() + 1],
+        "rename"
+    );
+    assert!(r.clean(), "{r:#?}");
+
+    std::fs::create_dir(a.root.join("d")).unwrap();
+    let calls = a.remote.calls();
+    a.remote.inject(calls + 2, Fault::LoseAnswer);
+    let r = a.sync().await;
+    assert_eq!(a.remote.log()[usize::try_from(calls).unwrap() + 1], "mkdir");
+    assert!(r.clean(), "{r:#?}");
+    a.assert_quiet().await;
     account.cleanup().await;
 }

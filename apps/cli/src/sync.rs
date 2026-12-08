@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -92,7 +92,10 @@ pub(crate) async fn prepare(
     };
     let rules = IgnoreRules::new(&user_rules)?;
 
-    let journal_file = journal_path(ctx, &account.id, &absolute(local)?, remote);
+    // The same path whether the folder is there yet or not, so the first
+    // run and later ones share a journal.
+    let root = absolute(local)?;
+    let journal_file = journal_path(ctx, &account.id, &root, remote);
     let journal = Journal::open(&journal_file)
         .with_context(|| format!("opening the journal {}", journal_file.display()))?;
     // A missing folder is created for a first sync only. Later, a missing
@@ -135,7 +138,6 @@ pub(crate) async fn prepare(
             Err(e) => return Err(e).context("checking the server folder"),
         }
     }
-    let root = absolute(local)?;
     let dav =
         DavRemote::new(client.clone(), remote, caps.bulk_upload.is_some()).with_name_rules(&caps);
     Ok(Setup {
@@ -165,10 +167,10 @@ pub(crate) async fn run_folder(
     let cancel = CancellationToken::new();
     {
         let cancel = cancel.clone();
+        let stop = crate::sync::stop_signal();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                cancel.cancel();
-            }
+            stop.await;
+            cancel.cancel();
         });
     }
 
@@ -188,8 +190,14 @@ pub(crate) async fn run_folder(
         if !confirm("Sync anyway?")? {
             bail!("stopped by the safety check; nothing was changed");
         }
-        opts.confirmed = true;
+        // Only what was shown: if the drive went away meanwhile and the
+        // plan grew, it stops again.
+        opts.approved = report.plan.guard.clone();
         report = run_once(folder, remote, &opts, &cancel).await?;
+        if report.stopped_by_guard() {
+            describe_guard(&report.plan, out)?;
+            bail!("more would be deleted than you confirmed; nothing was changed");
+        }
     }
     print_report(&report, args.dry_run, out)?;
     print_new_large_folders(&report, &args.local, &args.remote, out)?;
@@ -206,9 +214,65 @@ pub(crate) async fn run_folder(
     Ok(())
 }
 
+/// Resolves on Ctrl-C or, on Unix, SIGTERM (`kill`, a service manager), so
+/// either stops a run cleanly. SIGTERM is caught from the call on.
+pub(crate) fn stop_signal() -> impl Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    async move {
+        let ctrl_c = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(unix)]
+        let term = async move {
+            let ended = match term {
+                Some(mut term) => term.recv().await.is_none(),
+                None => true,
+            };
+            if ended {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let term = std::future::pending::<()>();
+        tokio::select! {
+            () = ctrl_c => {}
+            () = term => {}
+        }
+    }
+}
+
+/// `p` made absolute and canonical (symlinks, `..` and a trailing slash
+/// resolved), the same before and after the folder is created: the part
+/// that exists is canonicalized and the rest added to it.
 pub(crate) fn absolute(p: &Path) -> anyhow::Result<PathBuf> {
     let abs = std::path::absolute(p).with_context(|| format!("resolving {}", p.display()))?;
-    Ok(abs.canonicalize().unwrap_or(abs))
+    let mut missing = Vec::new();
+    let mut base = abs.as_path();
+    loop {
+        if let Ok(mut out) = base.canonicalize() {
+            for part in missing.iter().rev() {
+                match part {
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::Normal(name) => out.push(name),
+                    _ => {}
+                }
+            }
+            return Ok(out);
+        }
+        match (base.parent(), base.components().next_back()) {
+            (Some(parent), Some(last)) => {
+                missing.push(last);
+                base = parent;
+            }
+            // Nothing of it exists, not even the root.
+            _ => return Ok(abs),
+        }
+    }
 }
 
 async fn run_once(
@@ -485,4 +549,50 @@ fn print_report(r: &Report, dry_run: bool, out: &mut impl Write) -> anyhow::Resu
         r.elapsed
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::absolute;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_stops() {
+        let stop = super::stop_signal();
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        tokio::time::timeout(std::time::Duration::from_secs(10), stop)
+            .await
+            .expect("SIGTERM ends the wait");
+    }
+
+    #[test]
+    fn a_folder_resolves_the_same_before_and_after_it_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, tmp.path().join("link")).unwrap();
+        let canon = real.canonicalize().unwrap().join("new");
+
+        let mut spellings = vec![
+            real.join("new"),
+            tmp.path().join("real/new/"),
+            tmp.path().join("real/x/../new"),
+            tmp.path().join("real/./new"),
+        ];
+        if cfg!(unix) {
+            spellings.push(tmp.path().join("link/new"));
+        }
+        for p in &spellings {
+            assert_eq!(absolute(p).unwrap(), canon, "{} before", p.display());
+        }
+        std::fs::create_dir(&canon).unwrap();
+        for p in &spellings {
+            assert_eq!(absolute(p).unwrap(), canon, "{} after", p.display());
+        }
+    }
 }

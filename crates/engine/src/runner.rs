@@ -10,9 +10,12 @@
 //!   [`LocalScope::Dirs`]). A full run happens at startup, when the watcher
 //!   lost events, after a wake or a network change, every
 //!   [`RunnerOptions::full_every`], and when asked for.
-//! - **Server changes** come from notify_push. Without it (not installed, or
-//!   disconnected), the runner polls the server folder's ETag every
-//!   [`RunnerOptions::poll_every`].
+//! - **Server changes** come from notify_push. Without it (not installed,
+//!   disconnected, or refusing the login), the runner polls the server
+//!   folder's ETag every [`RunnerOptions::poll_every`]. A poll never holds up
+//!   runs; one without an answer in [`POLL_TIMEOUT`] is dropped.
+//! - **Without a file system watcher** (it couldn't start), the whole local
+//!   folder is scanned every [`RunnerOptions::scan_without_watcher`].
 //! - **Follow-ups:** files too new to upload, ops that found something
 //!   changed, and paths waiting for an error backoff each get another run
 //!   when they're due. A run that couldn't start (the server is unreachable)
@@ -26,6 +29,8 @@
 //! minute, and the poll when notify_push isn't connected.
 
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sync_path::SyncPath;
@@ -34,10 +39,19 @@ use tokio::time::sleep_until;
 use tokio_util::sync::CancellationToken;
 
 use crate::exec::{Event, FailClass, OpStatus};
-use crate::reconcile::Guard;
+use crate::reconcile::{Guard, RemoteItem};
 use crate::remote::Remote;
 use crate::sync::{Folder, LocalScope, Report, SyncError, SyncOptions, op_path, sync_once};
 use crate::watch::Trigger;
+
+/// The journal `meta` key that says a folder is being adopted by size and
+/// modification time ([`SyncOptions::adopt`]): set when the folder is
+/// added, cleared by the runner once a run got through the whole folder.
+pub const ADOPT_META: &str = "adopt";
+
+/// A poll of the server without an answer by then is dropped (and tried
+/// again at the next poll).
+pub const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Timing of a [`FolderRunner`].
 #[derive(Debug, Clone)]
@@ -55,6 +69,9 @@ pub struct RunnerOptions {
     pub poll_every: Duration,
     /// How often to run a full sync anyway, in case an event was missed.
     pub full_every: Duration,
+    /// No file system watcher runs (it couldn't start): scan the whole
+    /// local folder this often. `None`: a watcher sends the changes.
+    pub scan_without_watcher: Option<Duration>,
     /// How often to look for a wake from sleep or a network change.
     pub system_every: Duration,
     /// First delay before retrying a run that couldn't start; it doubles up
@@ -113,6 +130,7 @@ impl Default for RunnerOptions {
             min_age: Duration::from_secs(2),
             poll_every: Duration::from_secs(30),
             full_every: Duration::from_secs(6 * 3600),
+            scan_without_watcher: None,
             system_every: Duration::from_secs(60),
             retry: Duration::from_secs(15),
             max_retry: Duration::from_secs(600),
@@ -171,8 +189,8 @@ pub enum RunEnd {
 #[derive(Debug, Default)]
 struct Pending {
     full: Option<&'static str>,
-    /// Go past a safety guard ([`Trigger::Confirm`]).
-    confirm: bool,
+    /// The safety guard the user accepted ([`Trigger::Confirm`]).
+    approved: Option<Guard>,
     /// Retry failed paths now ([`Trigger::RetryNow`]).
     retry_now: bool,
     /// The user asked: runs even while held back for power.
@@ -204,7 +222,9 @@ impl Pending {
         if let Some(why) = other.full {
             self.full.get_or_insert(why);
         }
-        self.confirm |= other.confirm;
+        if other.approved.is_some() {
+            self.approved = other.approved;
+        }
         self.retry_now |= other.retry_now;
         self.forced |= other.forced;
         self.dirs.extend(other.dirs);
@@ -242,7 +262,8 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
     }
 
     /// Run until `cancel`. Starts with a full sync. [`SyncOptions::adopt`]
-    /// applies to the first run that succeeds only. `push` says whether
+    /// applies until a full run gets through without stopping; then
+    /// [`ADOPT_META`] is cleared in the journal. `push` says whether
     /// notify_push is expected (a [`PushWatcher`](crate::watch::PushWatcher)
     /// is running); until it sends [`Trigger::PushConnected`] the server is
     /// polled.
@@ -253,6 +274,17 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
     pub async fn run(
         &self,
         mut triggers: UnboundedReceiver<Trigger>,
+        events: Option<UnboundedSender<RunnerEvent>>,
+        cancel: &CancellationToken,
+    ) -> RunEnd {
+        self.run_with(&mut triggers, events, cancel).await
+    }
+
+    /// [`run`](Self::run), borrowing the triggers, so the caller keeps them
+    /// afterwards.
+    pub async fn run_with(
+        &self,
+        triggers: &mut UnboundedReceiver<Trigger>,
         events: Option<UnboundedSender<RunnerEvent>>,
         cancel: &CancellationToken,
     ) -> RunEnd {
@@ -271,7 +303,11 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
         let mut server_etag: Option<String> = None;
         let mut system = platform::SystemWatch::new();
         let mut next_full = now + o.full_every;
+        let mut next_scan = o.scan_without_watcher.map(|every| now + every);
         let mut next_poll = now + o.poll_every;
+        // A poll of the server in flight. It is polled in the loop below,
+        // so it never holds up triggers, runs or cancelling.
+        let mut poll: Option<Pin<Box<dyn Future<Output = PollResult> + Send + '_>>> = None;
         let mut next_system = now + o.system_every;
         // A run that failed as a whole (or stopped): no run before this,
         // unless the user asks for one.
@@ -322,10 +358,10 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                             pending.forced = true;
                             pending.full("asked for", now);
                         }
-                        Some(Trigger::Confirm) => {
+                        Some(Trigger::Confirm(guard)) => {
                             retry_at = None;
                             pending.forced = true;
-                            pending.confirm = true;
+                            pending.approved = Some(guard);
                             pending.full("confirmed past a safety check", now);
                         }
                         Some(Trigger::RetryNow) => {
@@ -346,6 +382,13 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                         Some(Trigger::PushDisconnected) => {
                             push_up = false;
                             next_poll = now + o.poll_every;
+                        }
+                        // Check the server now: if it refuses the login
+                        // too, the runner stops for it.
+                        Some(Trigger::PushRefused(why)) => {
+                            tracing::warn!("notify_push refused the login: {why}");
+                            push_up = false;
+                            next_poll = now;
                         }
                     }
                 }
@@ -372,7 +415,7 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                         min_age: o.min_age,
                         case_sensitive,
                         adopt,
-                        confirmed: o.sync.confirmed || job.confirm,
+                        approved: job.approved.or_else(|| o.sync.approved.clone()),
                         retry_now: o.sync.retry_now || job.retry_now,
                         ..o.sync.clone()
                     };
@@ -396,7 +439,19 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                     match result {
                         Ok(report) => {
                             failures = 0;
-                            adopt = false;
+                            let whole = full
+                                && !o.sync.dry_run
+                                && report.outcome.as_ref().is_some_and(|o| o.stopped.is_none());
+                            if adopt && whole {
+                                adopt = false;
+                                let cleared = self.folder.journal.write(vec![journal::Op::SetMeta {
+                                    key: ADOPT_META.into(),
+                                    value: None,
+                                }]);
+                                if let Err(e) = cleared.await {
+                                    tracing::warn!("clearing the adoption mark: {e}");
+                                }
+                            }
                             case_sensitive = Some(report.case_sensitive);
                             server_etag = Some(report.remote_etag.clone());
                             let stop = report.outcome.as_ref().and_then(|o| o.stopped.clone());
@@ -446,19 +501,31 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                     // It has waited already.
                     immediate = true;
                 }
-                () = sleep_until(next_poll.into()), if !push_up => {
+                () = sleep_until(next_poll.into()), if !push_up && poll.is_none() => {
                     next_poll = Instant::now() + o.poll_every;
-                    match self.remote.stat(&SyncPath::root()).await {
-                        Ok(root) if server_etag.as_deref() != Some(root.etag.as_str()) => {
+                    let remote = self.remote;
+                    poll = Some(Box::pin(async move {
+                        tokio::time::timeout(POLL_TIMEOUT, remote.stat(&SyncPath::root())).await
+                    }));
+                }
+                polled = async { poll.as_mut().expect("checked").as_mut().await }, if poll.is_some() => {
+                    poll = None;
+                    match polled {
+                        Ok(Ok(root)) if server_etag.as_deref() != Some(root.etag.as_str()) => {
                             pending.remote = true;
                             pending.touch(Instant::now());
                         }
-                        Ok(_) => {}
-                        Err(e) if e.class() == nc_api::ErrorClass::Auth => {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) if e.class() == nc_api::ErrorClass::Auth => {
                             return RunEnd::NeedsLogin(e.to_string());
                         }
-                        Err(e) => tracing::debug!("polling the server: {e}"),
+                        Ok(Err(e)) => tracing::debug!("polling the server: {e}"),
+                        Err(_) => tracing::debug!("polling the server: no answer in time"),
                     }
+                }
+                () = sleep_until(next_scan.unwrap_or(now).into()), if next_scan.is_some() => {
+                    next_scan = o.scan_without_watcher.map(|every| Instant::now() + every);
+                    pending.full("no file system watcher: scanning for changes", Instant::now());
                 }
                 () = sleep_until(next_full.into()) => {
                     next_full = Instant::now() + o.full_every;
@@ -557,6 +624,9 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
         }
     }
 }
+
+/// What a poll of the server got.
+type PollResult = Result<Result<RemoteItem, nc_api::Error>, tokio::time::error::Elapsed>;
 
 fn retry_delay(o: &RunnerOptions, failures: u32) -> Duration {
     o.retry

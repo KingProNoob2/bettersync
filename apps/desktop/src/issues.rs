@@ -18,6 +18,7 @@ use journal::{ConflictRecord, ConflictSide, Kind as ItemKind, PathError};
 
 use crate::app::{self, Kind, Status};
 use crate::format;
+use crate::latest::Latest;
 
 /// Open the conflicts window.
 pub(crate) fn open_conflicts(cx: &mut App) {
@@ -50,13 +51,20 @@ enum Items {
 struct Loaded {
     /// The count in the status when this was loaded.
     count: usize,
+    /// The runs started and whether one was going when this was loaded:
+    /// a run can swap one error for another and leave the count as it was.
+    run: (u64, bool),
     items: Result<Items, String>,
 }
 
 struct Issues {
     show: Show,
     status: Entity<Status>,
+    /// The status revision last shown.
+    seen: (u64, u64),
     loaded: HashMap<String, Loaded>,
+    /// Folders being loaded: an older load is dropped when it lands.
+    loading: Latest<String>,
     /// Conflicts being settled.
     busy: Vec<(String, String)>,
     message: Option<(bool, String)>,
@@ -66,14 +74,23 @@ struct Issues {
 impl Issues {
     fn new(show: Show, cx: &mut Context<Self>) -> Self {
         let status = app::status_model(cx);
-        let subscription = cx.observe(&status, |this, _, cx| {
+        let subscription = cx.observe(&status, |this, status, cx| {
+            // Nothing here shows transfers: a status where only they
+            // changed is skipped.
+            let revision = status.read(cx).revision();
+            if revision == this.seen {
+                return;
+            }
+            this.seen = revision;
             this.refresh(cx);
             cx.notify();
         });
         let mut this = Self {
             show,
+            seen: status.read(cx).revision(),
             status,
             loaded: HashMap::new(),
+            loading: Latest::default(),
             busy: Vec::new(),
             message: None,
             _subscription: subscription,
@@ -89,35 +106,53 @@ impl Issues {
         }
     }
 
-    /// Load the folders whose count changed since their last load.
+    /// Load the folders whose count changed, or that ran, since their last
+    /// load.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let status = self.status.read(cx).now.clone();
-        self.loaded
-            .retain(|id, _| status.folders.iter().any(|f| f.id == *id));
+        let loading = &mut self.loading;
+        self.loaded.retain(|id, _| {
+            let kept = status.folders.iter().any(|f| f.id == *id);
+            if !kept {
+                loading.forget(id);
+            }
+            kept
+        });
         for f in &status.folders {
             let count = self.count(f);
-            if self.loaded.get(&f.id).is_some_and(|l| l.count == count) {
-                continue;
-            }
-            self.loaded.insert(
-                f.id.clone(),
-                Loaded {
-                    count,
-                    items: Err(String::new()),
-                },
+            let run = (
+                f.runs_started,
+                f.state == engine::supervisor::SyncState::Syncing,
             );
-            if count == 0 {
+            if self
+                .loaded
+                .get(&f.id)
+                .is_some_and(|l| l.count == count && (count == 0 || l.run == run))
+            {
                 continue;
             }
-            self.load(f.id.clone(), count, cx);
+            // What was shown stays until the reload lands, so the list
+            // doesn't blink at every run.
+            let items = match self.loaded.remove(&f.id) {
+                Some(l) if count > 0 => l.items,
+                _ => Err(String::new()),
+            };
+            self.loaded
+                .insert(f.id.clone(), Loaded { count, run, items });
+            if count == 0 {
+                self.loading.forget(&f.id);
+                continue;
+            }
+            self.load(f.id.clone(), count, run, cx);
         }
     }
 
-    fn load(&mut self, folder: String, count: usize, cx: &mut Context<Self>) {
+    fn load(&mut self, folder: String, count: usize, run: (u64, bool), cx: &mut Context<Self>) {
         let engine = app::engine(cx);
         let show = self.show;
         let conflicts = engine.conflicts(folder.clone());
         let errors = engine.errors(folder.clone());
+        let ticket = self.loading.start(folder.clone());
         cx.spawn(async move |this, cx| {
             let items = match show {
                 Show::Conflicts => conflicts.await.map(Items::Conflicts),
@@ -125,7 +160,10 @@ impl Issues {
             }
             .map_err(|e| e.to_string());
             let _ = this.update(cx, |this, cx| {
-                this.loaded.insert(folder, Loaded { count, items });
+                if !this.loading.finish(&folder, ticket) {
+                    return;
+                }
+                this.loaded.insert(folder, Loaded { count, run, items });
                 cx.notify();
             });
         })
@@ -218,7 +256,9 @@ fn side(
             }
         }
     }
-    if let Some(file) = file.filter(|f| f.exists()) {
+    // No look at the disk while drawing (it's busy in a large sync, and
+    // this draws often): if the file has gone since, revealing says so.
+    if let Some(file) = file.filter(|_| side.is_some()) {
         col = col.child(
             div().pt_1().child(
                 Button::new(id)
@@ -226,7 +266,7 @@ fn side(
                     .ghost()
                     .icon(IconName::Search)
                     .label(reveal_label.to_owned())
-                    .on_click(move |_, _, _| app::reveal(&file)),
+                    .on_click(move |_, _, cx| app::reveal(&file, cx)),
             ),
         );
     }
@@ -349,13 +389,16 @@ impl Issues {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1())
-                    .child(
+                    .child({
+                        let retrying = app::asked(folder, cx) == Some(app::Ask::Retry);
                         Button::new(SharedString::from(format!("retry-{id}")))
                             .small()
                             .icon(IconName::RefreshCw)
-                            .label("Retry now")
-                            .on_click(move |_, _, cx| app::engine(cx).retry_now(&id)),
-                    ),
+                            .label(if retrying { "Retrying…" } else { "Retry now" })
+                            .loading(retrying)
+                            .disabled(retrying)
+                            .on_click(move |_, _, cx| app::retry_now(&id, cx))
+                    }),
             )
             .children(errors.iter().map(|e| {
                 let file = e.path.to_local(&folder.local_path);
@@ -400,12 +443,10 @@ impl Issues {
                             .child(div().text_sm().child(e.message.clone()))
                             .child(muted(when, cx)),
                     )
-                    .when(file.exists(), |el| {
-                        el.child(
-                            Button::new(SharedString::from(format!(
-                                "show-{}-{}",
-                                folder.id, e.path
-                            )))
+                    // Not checked on disk while drawing: revealing says
+                    // so if it's gone.
+                    .child(
+                        Button::new(SharedString::from(format!("show-{}-{}", folder.id, e.path)))
                             .xsmall()
                             .ghost()
                             .icon(IconName::Search)
@@ -414,9 +455,8 @@ impl Issues {
                                 "Show {} in the file manager",
                                 e.path.name()
                             ))
-                            .on_click(move |_, _, _| app::reveal(&file)),
-                        )
-                    })
+                            .on_click(move |_, _, cx| app::reveal(&file, cx)),
+                    )
             }))
             .into_any_element()
     }
@@ -483,9 +523,21 @@ fn not_synced_rows(f: &engine::supervisor::FolderStatus, cx: &App) -> AnyElement
         .gap_2()
         .child(
             div()
-                .text_sm()
-                .font_semibold()
-                .child(format!("Not synced ({})", f.not_synced_total)),
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .font_semibold()
+                        .child(format!("Not synced ({})", f.not_synced_total)),
+                )
+                .when(f.not_synced_symlinks > 0, |el| {
+                    el.child(crate::popover::ignore_symlinks_button(SharedString::from(
+                        format!("ignore-symlinks-{}", f.id),
+                    )))
+                }),
         )
         .child(muted(
             "These stay as they are, here and on the server, until what the message \
@@ -529,7 +581,9 @@ fn not_synced_rows(f: &engine::supervisor::FolderStatus, cx: &App) -> AnyElement
                         .child(div().text_sm().child(n.why.clone()))
                         .child(muted(where_, cx)),
                 )
-                .when(n.side != NotSyncedSide::Server && file.exists(), |el| {
+                // Not checked on disk while drawing: revealing says so if
+                // it's gone.
+                .when(n.side != NotSyncedSide::Server, |el| {
                     el.child(
                         Button::new(SharedString::from(format!("ns-show-{}-{i}", f.id)))
                             .xsmall()
@@ -537,7 +591,7 @@ fn not_synced_rows(f: &engine::supervisor::FolderStatus, cx: &App) -> AnyElement
                             .icon(IconName::Search)
                             .tooltip("Show in the file manager")
                             .accessibility_label(format!("Show {name} in the file manager"))
-                            .on_click(move |_, _, _| app::reveal(&file)),
+                            .on_click(move |_, _, cx| app::reveal(&file, cx)),
                     )
                 })
         }))

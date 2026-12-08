@@ -13,11 +13,14 @@ pub(crate) fn size(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let mut v = bytes as f64;
     let mut unit = 0;
-    while v >= 1000.0 && unit < UNITS.len() - 1 {
+    // 999 950 bytes would round to "1000 KB": a value that rounds to 1000
+    // goes up a unit.
+    while v >= 999.5 && unit < UNITS.len() - 1 {
         v /= 1000.0;
         unit += 1;
     }
-    if v < 10.0 {
+    // Likewise 9.96 would show as "10.0".
+    if v < 9.95 {
         format!("{v:.1} {}", UNITS[unit])
     } else {
         format!("{v:.0} {}", UNITS[unit])
@@ -49,7 +52,7 @@ pub(crate) fn overall(s: &EngineStatus) -> String {
         Overall::NoFolders => "Not set up yet".into(),
         Overall::Synced => "Up to date".into(),
         Overall::Syncing => {
-            let n: usize = s.folders.iter().map(|f| f.transfers.len()).sum();
+            let n: usize = s.folders.iter().map(|f| f.transfers_total).sum();
             if n > 0 {
                 format!("Syncing {n} file(s)…")
             } else {
@@ -74,6 +77,14 @@ pub(crate) fn overall(s: &EngineStatus) -> String {
         }
         Overall::Error => "Needs your attention".into(),
     }
+}
+
+/// `text` with its first letter upper-case (engine messages start lower).
+pub(crate) fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
 /// One folder's state in a few words.
@@ -164,11 +175,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sentences_start_upper_case() {
+        assert_eq!(sentence("can't watch"), "Can't watch");
+        assert_eq!(sentence("élan"), "Élan");
+        assert_eq!(sentence(""), "");
+    }
+
+    #[test]
     fn sizes() {
         assert_eq!(size(999), "999 B");
         assert_eq!(size(1_500), "1.5 KB");
         assert_eq!(size(25_000_000), "25 MB");
         assert_eq!(size(3_200_000_000), "3.2 GB");
+        assert_eq!(size(999_499), "999 KB");
+        assert_eq!(size(999_950), "1.0 MB");
+        assert_eq!(size(9_960), "10 KB");
     }
 
     #[test]

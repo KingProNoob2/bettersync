@@ -44,6 +44,10 @@ pub struct RemoteSnapshot {
     pub listed_dirs: Vec<SyncPath>,
     /// Directories listed (requests made).
     pub listed: usize,
+    /// Selective-sync exclusions at their new place, inside folders moved
+    /// on the server since the last sync (found by file id). Excluded like
+    /// the others; the journal moves them when it records the move.
+    pub moved_excluded: Vec<SyncPath>,
 }
 
 /// Discovery failed: the scope itself couldn't be listed.
@@ -65,6 +69,7 @@ pub async fn discover<R: Remote>(
     scope: &SyncPath,
     excluded: &[SyncPath],
 ) -> Result<RemoteSnapshot, DiscoveryError> {
+    let mut excluded = excluded.to_vec();
     let first = remote.list(scope).await?;
     let mut snap = RemoteSnapshot {
         scope: first.dir.clone(),
@@ -74,9 +79,10 @@ pub async fn discover<R: Remote>(
         unusable: Vec::new(),
         listed_dirs: Vec::new(),
         listed: 1,
+        moved_excluded: Vec::new(),
     };
     let mut pending = Vec::new();
-    take_listing(journal, first, excluded, &mut snap, &mut pending)?;
+    take_listing(journal, first, &mut excluded, &mut snap, &mut pending)?;
 
     let mut running = FuturesUnordered::new();
     loop {
@@ -92,7 +98,7 @@ pub async fn discover<R: Remote>(
         };
         snap.listed += 1;
         match result {
-            Ok(listing) => take_listing(journal, listing, excluded, &mut snap, &mut pending)?,
+            Ok(listing) => take_listing(journal, listing, &mut excluded, &mut snap, &mut pending)?,
             Err(e) => {
                 tracing::warn!(dir = %dir, error = %e, "listing failed; leaving it alone this run");
                 snap.unknown.push(dir);
@@ -110,7 +116,7 @@ pub async fn discover<R: Remote>(
 fn take_listing(
     journal: &Journal,
     listing: crate::remote::Listing,
-    excluded: &[SyncPath],
+    excluded: &mut Vec<SyncPath>,
     snap: &mut RemoteSnapshot,
     pending: &mut Vec<SyncPath>,
 ) -> Result<(), journal::Error> {
@@ -126,6 +132,9 @@ fn take_listing(
     }
     for child in listing.children {
         if child.kind == Kind::Dir && !excluded.iter().any(|e| e == &child.path) {
+            follow_exclusions(journal, &child, excluded, snap)?;
+        }
+        if child.kind == Kind::Dir && !excluded.iter().any(|e| e == &child.path) {
             if unchanged(journal, &child)? {
                 snap.unchanged.push(child.path.clone());
             } else {
@@ -133,6 +142,36 @@ fn take_listing(
             }
         }
         snap.items.push(child);
+    }
+    Ok(())
+}
+
+/// `dir` was somewhere else at the last sync (same file id): exclusions in
+/// it apply at its new place too.
+fn follow_exclusions(
+    journal: &Journal,
+    dir: &RemoteItem,
+    excluded: &mut Vec<SyncPath>,
+    snap: &mut RemoteSnapshot,
+) -> Result<(), journal::Error> {
+    if excluded.is_empty() || dir.file_id.is_empty() {
+        return Ok(());
+    }
+    for old in journal.by_file_id(&dir.file_id)? {
+        if old.path == dir.path || old.kind != Kind::Dir {
+            continue;
+        }
+        let moved: Vec<SyncPath> = excluded
+            .iter()
+            .filter(|e| old.path.is_ancestor_of(e) || **e == old.path)
+            .filter_map(|e| e.rebase(&old.path, &dir.path))
+            .filter(|e| !excluded.contains(e))
+            .collect();
+        for e in moved {
+            tracing::info!(excluded = %e, from = %old.path, "an excluded folder moved with its parent");
+            snap.moved_excluded.push(e.clone());
+            excluded.push(e);
+        }
     }
     Ok(())
 }

@@ -254,6 +254,19 @@ pub struct ServerMatch {
     pub known: usize,
     /// Of those, with the same file id.
     pub same: usize,
+    /// Items at the top of the server folder.
+    pub server: usize,
+    /// Items at the top of the imported base.
+    pub base: usize,
+}
+
+impl ServerMatch {
+    /// The journal is for another server or folder: what it knows at the
+    /// top has other file ids here, or none of its names are here at all
+    /// (another server folder of the same account).
+    pub fn wrong(&self) -> bool {
+        (self.known > 0 && self.same == 0) || (self.known == 0 && self.server > 0 && self.base > 0)
+    }
 }
 
 /// Compare the top of the server folder with the base.
@@ -262,7 +275,12 @@ pub async fn match_server<R: Remote>(
     journal: &Journal,
 ) -> Result<ServerMatch, AdoptError> {
     let listing = remote.list(&SyncPath::root()).await?;
-    let mut m = ServerMatch { known: 0, same: 0 };
+    let mut m = ServerMatch {
+        known: 0,
+        same: 0,
+        server: listing.children.len(),
+        base: journal.children(&SyncPath::root())?.len(),
+    };
     for child in &listing.children {
         if let Some(item) = journal.get(&child.path)? {
             m.known += 1;

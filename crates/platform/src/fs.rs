@@ -135,10 +135,15 @@ fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
     // the call.
     let r = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
     if r == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        return Ok(());
     }
+    let e = io::Error::last_os_error();
+    // Volumes without exclusive rename (exFAT, FAT, some network volumes)
+    // say ENOTSUP: check, then rename.
+    if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+        return rename_checked(from, to);
+    }
+    Err(e)
 }
 
 #[cfg(target_os = "linux")]
@@ -164,7 +169,10 @@ fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
     }
     let e = io::Error::last_os_error();
     // Not supported by this file system (or kernel): check, then rename.
-    if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+    if matches!(
+        e.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+    ) {
         return rename_checked(from, to);
     }
     Err(e)
@@ -175,7 +183,6 @@ fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
     rename_checked(from, to)
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(to) {
         Ok(_) => Err(io::Error::new(

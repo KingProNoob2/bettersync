@@ -29,8 +29,9 @@ pub enum ErrorClass {
 #[non_exhaustive]
 pub enum Error {
     /// The request did not complete: DNS, connect, TLS, timeout, or the
-    /// connection dropped mid-body.
-    #[error("network error: {}", display_reqwest(.0))]
+    /// connection dropped mid-body. A refused server certificate is one of
+    /// these too, but not transient (see [`Error::is_certificate`]).
+    #[error("{}", display_reqwest(.0))]
     Network(#[source] reqwest::Error),
 
     /// The connection broke while a response body was being read.
@@ -105,7 +106,10 @@ fn display_reqwest(err: &reqwest::Error) -> String {
     // reqwest's own Display can include the URL (which may carry a user
     // name) and hides the cause. Say what kind of failure it was, then the
     // innermost cause, which says what actually went wrong.
-    let kind = if err.is_timeout() {
+    let kind = if is_certificate_error(err) {
+        "the server's TLS certificate isn't trusted (self-signed, expired, or made out to \
+         another name); fix the server's certificate, or trust it on this computer"
+    } else if err.is_timeout() {
         "timed out"
     } else if err.is_connect() {
         "could not connect"
@@ -125,9 +129,35 @@ fn display_reqwest(err: &reqwest::Error) -> String {
         source = s.source();
     }
     match cause {
-        Some(c) => format!("{kind}: {c}"),
-        None => kind.to_owned(),
+        Some(c) => format!("network error: {kind}: {c}"),
+        None => format!("network error: {kind}"),
     }
+}
+
+/// Whether `err`, or what caused it, is rustls refusing the server's
+/// certificate. (An I/O error hides the error it wraps from `source()`,
+/// so those are opened up too.)
+fn is_certificate_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(err);
+    while let Some(e) = next {
+        if let Some(tls) = e.downcast_ref::<rustls::Error>()
+            && matches!(
+                tls,
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented
+            )
+        {
+            return true;
+        }
+        if let Some(inner) = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            && is_certificate_error(inner)
+        {
+            return true;
+        }
+        next = e.source();
+    }
+    false
 }
 
 impl Error {
@@ -135,6 +165,9 @@ impl Error {
     pub fn class(&self) -> ErrorClass {
         match self {
             Self::Network(e) if e.is_builder() => ErrorClass::Fatal,
+            // Retrying won't help until someone fixes it, and the user
+            // should see it.
+            Self::Network(_) if self.is_certificate() => ErrorClass::Fatal,
             Self::Network(_)
             | Self::Interrupted(_)
             | Self::Push(_)
@@ -148,6 +181,12 @@ impl Error {
             | Self::InvalidUrl(_)
             | Self::Tls(_) => ErrorClass::Fatal,
         }
+    }
+
+    /// The server's TLS certificate was refused (self-signed, expired,
+    /// another name, unknown issuer).
+    pub fn is_certificate(&self) -> bool {
+        matches!(self, Self::Network(e) if is_certificate_error(e))
     }
 
     /// Whether retrying later may succeed.
@@ -190,6 +229,13 @@ impl Error {
     /// Writing a download to the local disk failed for lack of space.
     pub fn is_disk_full(&self) -> bool {
         matches!(self, Self::Io(e) if is_disk_full(e))
+    }
+
+    /// 413: the request body was too large, usually for a proxy in front
+    /// of the server. Still an item error, but smaller requests (chunks,
+    /// bulk batches) may get through.
+    pub fn is_too_large(&self) -> bool {
+        self.status() == Some(413)
     }
 
     /// 404: the item does not exist (any more).
@@ -363,9 +409,29 @@ mod tests {
         );
         assert!(http(507, "Insufficient Storage", None).is_quota_exceeded());
         assert!(!http(503, "x", None).is_quota_exceeded());
+        assert!(http(413, "Request Entity Too Large", None).is_too_large());
+        assert!(!http(507, "x", None).is_too_large());
         assert!(Error::Io(std::io::ErrorKind::StorageFull.into()).is_disk_full());
         assert!(Error::Io(std::io::ErrorKind::QuotaExceeded.into()).is_disk_full());
         assert!(!Error::Io(std::io::ErrorKind::PermissionDenied.into()).is_disk_full());
+    }
+
+    #[test]
+    fn refused_certificates_are_found_in_the_cause() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("connecting")]
+        struct Outer(#[source] std::io::Error);
+        let refused = || rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        assert!(is_certificate_error(&refused()));
+        assert!(is_certificate_error(&Outer(std::io::Error::other(
+            refused()
+        ))));
+        assert!(!is_certificate_error(&Outer(std::io::Error::other(
+            rustls::Error::HandshakeNotComplete
+        ))));
+        assert!(!is_certificate_error(&Outer(
+            std::io::ErrorKind::ConnectionRefused.into()
+        )));
     }
 
     #[test]

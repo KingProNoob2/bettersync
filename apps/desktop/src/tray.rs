@@ -37,10 +37,23 @@ struct Tray {
     icon: TrayIcon,
     status: MenuItem,
     pause: MenuItem,
+    sync_now: MenuItem,
     conflicts: MenuItem,
     /// Checking for and installing updates; none when they're off.
     update: Option<MenuItem>,
     shown: Option<Overall>,
+    /// The menu as last set, so a status change that doesn't change it
+    /// (transfer progress, many times a second) costs nothing.
+    menu_shown: Option<MenuShown>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuShown {
+    text: String,
+    all_paused: bool,
+    folders: bool,
+    conflicts: bool,
+    update: Option<(String, bool)>,
 }
 
 impl Global for Tray {}
@@ -166,9 +179,11 @@ pub(crate) fn install(cx: &mut App) -> Result<(), TrayError> {
         icon: tray,
         status,
         pause,
+        sync_now: sync_now.clone(),
         conflicts,
         update: updates,
         shown: None,
+        menu_shown: None,
     });
     update(cx);
     let model = app::status_model(cx);
@@ -184,15 +199,9 @@ fn run(cmd: TrayCommand, cx: &mut App) {
                 .folders
                 .iter()
                 .all(|f| f.state == engine::supervisor::SyncState::Paused);
-            let done = app::engine(cx).set_paused(None, !paused);
-            cx.spawn(async move |_| {
-                if let Err(e) = done.await {
-                    tracing::error!("pausing: {e}");
-                }
-            })
-            .detach();
+            app::set_all_paused(!paused, cx);
         }
-        TrayCommand::SyncNow => app::engine(cx).sync_now(None),
+        TrayCommand::SyncNow => app::sync_now(None, cx),
         TrayCommand::Settings => crate::settings::open(cx),
         TrayCommand::Conflicts => crate::issues::open_conflicts(cx),
         TrayCommand::Update => crate::update::menu_chosen(cx),
@@ -233,20 +242,37 @@ fn update(cx: &mut App) {
     let Some(tray) = cx.try_global::<Tray>() else {
         return;
     };
-    tray.status.set_text(&text);
-    tray.pause.set_text(if all_paused {
-        "Resume syncing"
-    } else {
-        "Pause syncing"
-    });
-    tray.pause.set_enabled(!status.folders.is_empty());
-    tray.conflicts.set_enabled(conflicts > 0);
-    if let Some(item) = &tray.update {
-        let (text, enabled) = update_item(&crate::update::state(cx));
-        item.set_text(text);
-        item.set_enabled(enabled);
+    let menu = MenuShown {
+        text,
+        all_paused,
+        folders: !status.folders.is_empty(),
+        conflicts: conflicts > 0,
+        update: tray
+            .update
+            .as_ref()
+            .map(|_| update_item(&crate::update::state(cx))),
+    };
+    if tray.menu_shown.as_ref() != Some(&menu) {
+        tray.status.set_text(&menu.text);
+        tray.pause.set_text(if menu.all_paused {
+            "Resume syncing"
+        } else {
+            "Pause syncing"
+        });
+        tray.pause.set_enabled(menu.folders);
+        // Paused folders don't sync: the item would do nothing.
+        tray.sync_now.set_enabled(!menu.all_paused && menu.folders);
+        tray.conflicts.set_enabled(menu.conflicts);
+        if let (Some(item), Some((text, enabled))) = (&tray.update, &menu.update) {
+            item.set_text(text);
+            item.set_enabled(*enabled);
+        }
+        let _ = tray
+            .icon
+            .set_tooltip(Some(format!("BetterSync: {}", menu.text)));
+        cx.global_mut::<Tray>().menu_shown = Some(menu);
     }
-    let _ = tray.icon.set_tooltip(Some(format!("BetterSync: {text}")));
+    let tray = cx.global::<Tray>();
     if tray.shown != Some(overall) {
         match icon(overall) {
             #[cfg(target_os = "macos")]

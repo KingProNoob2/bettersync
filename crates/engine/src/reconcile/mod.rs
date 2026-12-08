@@ -440,6 +440,10 @@ pub enum ProblemKind {
     /// A folder deleted on the server that holds local items with names
     /// that can't be synced. It stays here as it is, so they aren't lost.
     HoldsUnsyncable,
+    /// A folder deleted here that holds server items this sync leaves
+    /// alone: folders left out of syncing, or items that can't be synced.
+    /// It stays on the server, so they aren't lost.
+    HoldsUnsyncedOnServer,
 }
 
 impl std::fmt::Display for ProblemKind {
@@ -458,6 +462,11 @@ impl std::fmt::Display for ProblemKind {
             Self::HoldsUnsyncable => f.write_str(
                 "deleted on the server, but kept here: it holds items whose names \
                  can't be synced",
+            ),
+            Self::HoldsUnsyncedOnServer => f.write_str(
+                "deleted here, but kept on the server: it holds folders left out of \
+                 syncing or items that can't be synced. Delete it on the server if you \
+                 don't need them",
             ),
         }
     }
@@ -508,6 +517,29 @@ pub enum Guard {
         /// Items in the journal.
         total: usize,
     },
+}
+
+impl Guard {
+    /// Whether going past `approved` (a guard the user saw and accepted)
+    /// covers this one too: the same side, and no more deleted. A run that
+    /// would now delete more stops again.
+    pub fn within(&self, approved: &Guard) -> bool {
+        match (self, approved) {
+            (Self::LostRoot { side: a }, Self::LostRoot { side: b }) => a == b,
+            // Accepting that one side is empty accepts deleting its items
+            // on the other side.
+            (Self::MassDelete { side: a, .. }, Self::LostRoot { side: b }) => *a == b.other(),
+            (
+                Self::MassDelete { side: a, count, .. },
+                Self::MassDelete {
+                    side: b,
+                    count: seen,
+                    ..
+                },
+            ) => a == b && count <= seen,
+            (Self::LostRoot { .. }, Self::MassDelete { .. }) => false,
+        }
+    }
 }
 
 /// What to do.

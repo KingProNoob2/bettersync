@@ -268,6 +268,17 @@ impl<'a> Trimmer<'a> {
 
     /// At its journal path, as the journal has it, on both sides.
     fn settled(&self, b: &Item) -> bool {
+        self.settled_as(b, false)
+    }
+
+    /// At its journal path on both sides, as the journal has it, but for a
+    /// folder's ETag, mtime and size: [`Self::settled`] with `summary_free`.
+    /// Those only sum up what's inside it, and its contents are compared
+    /// item by item (a folder holding anything unsettled is dirty). So the
+    /// contents of a folder whose ETag changed only because of uploads the
+    /// journal already has can be left out; the folder itself stays, and
+    /// its new ETag is recorded.
+    fn settled_as(&self, b: &Item, summary_free: bool) -> bool {
         let p = b.path.as_str();
         let (Some(bl), Some(br)) = (&b.local, &b.remote) else {
             return false;
@@ -275,12 +286,25 @@ impl<'a> Trimmer<'a> {
         if self.frozen.at_or_inside(p) {
             return false;
         }
+        let summary_free = summary_free && b.kind == Kind::Dir;
         let local_ok = !self.scanned.strictly_inside(p)
-            || find(self.local, p, |l| &l.path)
-                .is_some_and(|l| l.kind == b.kind && l.state() == *bl);
+            || find(self.local, p, |l| &l.path).is_some_and(|l| {
+                l.kind == b.kind
+                    && if summary_free {
+                        l.device == bl.device && l.inode == bl.inode
+                    } else {
+                        l.state() == *bl
+                    }
+            });
         let remote_ok = self.unchanged.strictly_inside(p)
-            || find(self.remote, p, |r| &r.path)
-                .is_some_and(|r| r.kind == b.kind && same_remote(r, br));
+            || find(self.remote, p, |r| &r.path).is_some_and(|r| {
+                r.kind == b.kind
+                    && if summary_free {
+                        r.file_id == br.file_id && r.permissions == br.permissions
+                    } else {
+                        same_remote(r, br)
+                    }
+            });
         local_ok && remote_ok
     }
 
@@ -293,7 +317,7 @@ impl<'a> Trimmer<'a> {
             return t;
         }
         let t = find(self.base, dir, |b| &b.path)
-            .is_some_and(|b| b.kind == Kind::Dir && self.settled(b));
+            .is_some_and(|b| b.kind == Kind::Dir && self.settled_as(b, true));
         self.trimmed.borrow_mut().insert(dir, t);
         t
     }

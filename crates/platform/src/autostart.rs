@@ -8,13 +8,19 @@
 //! - **Linux:** an XDG autostart entry (`~/.config/autostart`).
 //!
 //! The app is started with `--hidden`, so it goes straight to the tray.
+//!
+//! An entry that starts another copy of the app, or one that isn't there
+//! any more (the app was moved), counts as off on macOS and Linux. On macOS
+//! an app run from the disk image or from Gatekeeper's temporary copy
+//! (App Translocation) can't be set to start: that path is gone after a
+//! reboot.
 
 use std::path::{Path, PathBuf};
 
 /// The name the entry is stored under.
 const ID: &str = "dev.bettersync.BetterSync";
 
-/// Whether the app starts at login.
+/// Whether the app starts at login: this copy of it, on macOS and Linux.
 pub fn is_enabled() -> bool {
     #[cfg(windows)]
     {
@@ -22,8 +28,20 @@ pub fn is_enabled() -> bool {
     }
     #[cfg(not(windows))]
     {
-        entry_file().is_some_and(|f| f.exists())
+        match (entry_file(), this_app()) {
+            (Some(file), Ok(app)) => is_enabled_at(&file, &app),
+            _ => false,
+        }
     }
+}
+
+/// Whether the entry `file` starts `app`, and `app` is there.
+#[cfg(not(windows))]
+fn is_enabled_at(file: &Path, app: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    program(&text).is_some_and(|p| Path::new(&p) == app) && app.exists()
 }
 
 /// The program to start at login: this one, or on Linux the AppImage it
@@ -40,6 +58,9 @@ pub fn this_app() -> std::io::Result<PathBuf> {
 
 /// Start `exe` (this app) at login, or stop doing so.
 pub fn set_enabled(enabled: bool, exe: &Path) -> std::io::Result<()> {
+    if enabled {
+        lasting(exe)?;
+    }
     #[cfg(windows)]
     {
         windows::set(enabled, exe)
@@ -47,17 +68,38 @@ pub fn set_enabled(enabled: bool, exe: &Path) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
         let file = entry_file().ok_or_else(|| std::io::Error::other("no home folder"))?;
-        if !enabled {
-            return match std::fs::remove_file(&file) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            };
-        }
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&file, entry(exe))
+        set_enabled_at(&file, enabled, exe)
     }
+}
+
+#[cfg(not(windows))]
+fn set_enabled_at(file: &Path, enabled: bool, exe: &Path) -> std::io::Result<()> {
+    if !enabled {
+        return match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, entry(exe))
+}
+
+/// Refuses an app that runs from where it won't be after a reboot (macOS):
+/// the disk image, or Gatekeeper's temporary copy of an app that wasn't
+/// moved out of Downloads.
+fn lasting(exe: &Path) -> std::io::Result<()> {
+    let path = exe.to_string_lossy();
+    if cfg!(target_os = "macos")
+        && (path.starts_with("/Volumes/") || path.contains("/AppTranslocation/"))
+    {
+        return Err(std::io::Error::other(
+            "BetterSync runs from the disk image or a temporary copy. \
+             Move it to the Applications folder, open it from there, then turn this on.",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -120,6 +162,34 @@ fn entry(exe: &Path) -> String {
     )
 }
 
+/// The program a LaunchAgent starts: the first of its `ProgramArguments`.
+#[cfg(target_os = "macos")]
+fn program(plist: &str) -> Option<String> {
+    let (_, rest) = plist.split_once("<key>ProgramArguments</key>")?;
+    let (_, rest) = rest.split_once("<string>")?;
+    let (exe, _) = rest.split_once("</string>")?;
+    Some(
+        exe.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// The program a desktop entry starts: the quoted first word of `Exec`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn program(desktop: &str) -> Option<String> {
+    let exec = desktop.lines().find_map(|l| l.strip_prefix("Exec="))?;
+    let mut chars = exec.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(out),
+            '\\' => out.push(chars.next()?),
+            c => out.push(c),
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -164,9 +234,63 @@ mod windows {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, not(windows)))]
 mod tests {
+    use std::path::Path;
+
+    use super::{is_enabled_at, program, set_enabled_at};
+
     #[test]
+    fn the_entry_names_the_program() {
+        for exe in [
+            "/Applications/Better & Sync.app/Contents/MacOS/bettersync",
+            "/home/a/Apps/Better \"$ync\" `x` \\.AppImage",
+            "/opt/<b>/bettersync",
+        ] {
+            assert_eq!(program(&super::entry(Path::new(exe))).as_deref(), Some(exe));
+        }
+    }
+
+    #[test]
+    fn only_an_entry_for_this_app_counts() {
+        // Never the real LaunchAgents or autostart folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("agents/entry");
+        let app = tmp.path().join("BetterSync");
+        std::fs::write(&app, "").unwrap();
+        let other = tmp.path().join("Old/BetterSync");
+
+        assert!(!is_enabled_at(&file, &app), "no entry");
+        set_enabled_at(&file, true, &app).unwrap();
+        assert!(is_enabled_at(&file, &app));
+
+        // An entry for a copy elsewhere (moved, or the disk image).
+        set_enabled_at(&file, true, &other).unwrap();
+        assert!(!is_enabled_at(&file, &app));
+        assert!(!is_enabled_at(&file, &other), "a program that's gone");
+
+        set_enabled_at(&file, false, &app).unwrap();
+        assert!(!file.exists());
+        set_enabled_at(&file, false, &app).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_app_that_goes_away_isnt_started_at_login() {
+        let refused = |p: &str| super::lasting(Path::new(p)).is_err();
+        assert!(refused(
+            "/Volumes/BetterSync/BetterSync.app/Contents/MacOS/bettersync"
+        ));
+        assert!(refused(
+            "/private/var/folders/x/T/AppTranslocation/1234/d/BetterSync.app/Contents/MacOS/bettersync"
+        ));
+        assert!(!refused(
+            "/Applications/BetterSync.app/Contents/MacOS/bettersync"
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn the_launch_agent_starts_hidden() {
         let plist = super::entry(std::path::Path::new("/Applications/Better & Sync.app/x"));
         assert!(plist.contains("<string>/Applications/Better &amp; Sync.app/x</string>"));

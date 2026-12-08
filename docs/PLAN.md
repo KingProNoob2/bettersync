@@ -579,7 +579,7 @@ The walk-through found two engine bugs, both fixed and covered by `a_failed_item
   - Using `gpui-component`'s text field adds its whole editor engine.
   - A plain field of our own would cut that, if size matters.
 - Not done:
-  - Bandwidth limits: the engine has no throttling. The Network tab says so.
+  - Bandwidth limits: the engine has no throttling, and Settings has no Network tab until there is something to set.
   - Login Items via `SMAppService`: start at login uses a LaunchAgent for now.
   - The idle-memory target with 100k files.
   - The idle-memory target after a window was open: 31–32 MB against 30 MB. What stays is the system frameworks' heap and data pages, plus gpui's arenas and Metal buffer pool, which gpui keeps privately (see Measured). Options: ask gpui to drop the arenas and the pool when the last window closes, or move the windows into a separate process.
@@ -650,7 +650,7 @@ The walk-through found two engine bugs, both fixed and covered by `a_failed_item
   - Linux: an AppImage and a `.deb` (package `bettersync`, depending on Vulkan, Wayland, X11 and font libraries).
   - **No `.rpm`:** cargo-packager can't make one; the AppImage covers RPM distributions for the beta.
 - **Signing, switchable without code changes:** `APPLE_SIGNING_IDENTITY` (with the certificate and notarization variables cargo-packager reads) and `WINDOWS_SIGN_COMMAND` (for example Azure Trusted Signing). Neither has been used yet (Q3).
-- **Updates** (`apps/desktop/src/update.rs`, cargo-packager-updater): `latest.json` from the latest GitHub release, checked a minute after start and daily, and from the tray menu. Signed with minisign; the public key is `apps/desktop/updater-key.pub`, which is empty until the key is generated (updates are off until then). Installing stops the engine, replaces the app, and starts the new one once the old process has exited. Updates the macOS app, the Windows installer and the AppImage; not the `.deb`. Not tried end to end yet: that needs a published release in a public repository.
+- **Updates** (`apps/desktop/src/update.rs`, cargo-packager-updater): `latest.json` from the latest GitHub release, checked a minute after start and daily, and from the tray menu. Signed with minisign; the public key is `apps/desktop/updater-key.pub`, which is empty until the key is generated (updates are off until then). Installing replaces the app (only an installed one: never a bare build, whose folder the updater would replace), quits, and starts the new one once the old process has exited. Updates the macOS app, the Windows installer and the AppImage; not the `.deb`. Not tried end to end yet: that needs a published release in a public repository.
 - **Release workflow** (`.github/workflows/release.yml`): on a `v*` tag, checks the version, builds the three platforms, writes `latest.json` (`scripts/latest_json.py`) and creates a draft release.
 - **Docs:** [INSTALL.md](INSTALL.md) (including opening unsigned builds and the GNOME and Vulkan notes), [MIGRATING.md](MIGRATING.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), and [RELEASING.md](RELEASING.md) for the maintainer.
 - Fixed along the way: "Start at login" from an AppImage pointed at its temporary mount; it now uses the AppImage's path.

@@ -1,5 +1,5 @@
-//! `bsync daemon LOCAL REMOTE`: keep a folder in sync until Ctrl-C, with a
-//! line per run that changed something.
+//! `bsync daemon LOCAL REMOTE`: keep a folder in sync until Ctrl-C (or
+//! SIGTERM), with a line per run that changed something.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -51,10 +51,10 @@ pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> an
     let cancel = CancellationToken::new();
     {
         let cancel = cancel.clone();
+        let stop = crate::sync::stop_signal();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                cancel.cancel();
-            }
+            stop.await;
+            cancel.cancel();
         });
     }
     let opts = RunnerOptions {

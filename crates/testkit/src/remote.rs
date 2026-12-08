@@ -32,6 +32,8 @@ pub enum Fault {
     Maintenance,
     /// Fail as if writing to the local disk ran out of space.
     DiskFull,
+    /// Do it, then answer with something that can't be read.
+    BadAnswer,
 }
 
 /// Which calls were made, by name.
@@ -49,6 +51,8 @@ struct State {
     server: MemServer,
     /// Items listings report as unusable, by directory.
     unusable: HashMap<SyncPath, Vec<engine::remote::Unusable>>,
+    /// Request bodies larger than this get 413, as from a proxy.
+    body_limit: Option<u64>,
     sessions: HashMap<String, Session>,
     next_session: u64,
     /// Locked items (files_lock), with who holds the lock, if known.
@@ -60,6 +64,14 @@ impl State {
     fn check_lock(&self, method: &str, path: &SyncPath) -> Result<()> {
         if self.locks.contains_key(path) {
             return Err(http(method, path, 423, &format!("\"{path}\" is locked")));
+        }
+        Ok(())
+    }
+
+    /// 413 if a request body of `len` bytes is over the limit.
+    fn check_size(&self, method: &str, path: &SyncPath, len: usize) -> Result<()> {
+        if self.body_limit.is_some_and(|l| len as u64 > l) {
+            return Err(http(method, path, 413, "Request Entity Too Large"));
         }
         Ok(())
     }
@@ -112,7 +124,7 @@ fn fault_error_for(fault: Fault) -> Option<nc_api::Error> {
             retry_after: None,
         }),
         Fault::DiskFull => Some(nc_api::Error::Io(std::io::ErrorKind::StorageFull.into())),
-        Fault::LoseAnswer | Fault::Crash | Fault::CrashAfter => None,
+        Fault::LoseAnswer | Fault::Crash | Fault::CrashAfter | Fault::BadAnswer => None,
     }
 }
 
@@ -157,6 +169,12 @@ impl MemRemote {
     pub fn without_bulk(mut self) -> Self {
         self.bulk = false;
         self
+    }
+
+    /// Refuse request bodies over `bytes` with 413, like a proxy with a
+    /// body size limit (PUT, chunk PUT, bulk POST); `None`: no limit.
+    pub fn set_body_limit(&self, bytes: Option<u64>) {
+        self.lock().body_limit = bytes;
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -218,6 +236,17 @@ struct Faults {
     calls: u64,
     log: CallLog,
     crash: Option<CancellationToken>,
+    /// Run before these calls.
+    hooks: BTreeMap<u64, Hook>,
+}
+
+/// Something to do before a call, like another program changing a file.
+struct Hook(Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
 }
 
 /// Any [`Remote`], with faults injected at chosen calls. Clones share the
@@ -250,6 +279,12 @@ impl<R: Remote> Faulty<R> {
     /// since this wrapper was made).
     pub fn inject(&self, call: u64, fault: Fault) {
         self.lock().planned.insert(call, fault);
+    }
+
+    /// Run `f` just before call number `call` (counted as for
+    /// [`Self::inject`]).
+    pub fn before(&self, call: u64, f: impl FnOnce() + Send + 'static) {
+        self.lock().hooks.insert(call, Hook(Box::new(f)));
     }
 
     /// Fail every call from now on with `status`, or stop doing so with
@@ -303,16 +338,21 @@ impl<R: Remote> Faulty<R> {
         name: &'static str,
         call: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let fault = {
+        let (fault, hook) = {
             let mut f = self.lock();
             f.calls += 1;
             f.log.push(name);
             let n = f.calls;
-            f.planned
+            let fault = f
+                .planned
                 .remove(&n)
                 .or_else(|| f.named.get(name).copied())
-                .or(f.always)
+                .or(f.always);
+            (fault, f.hooks.remove(&n))
         };
+        if let Some(Hook(hook)) = hook {
+            hook();
+        }
         if let Some(e) = fault.and_then(fault_error_for) {
             return Err(e);
         }
@@ -323,6 +363,9 @@ impl<R: Remote> Faulty<R> {
         let r = call.await;
         match fault {
             Some(Fault::LoseAnswer) => Err(fault_error(0)),
+            Some(Fault::BadAnswer) => Err(nc_api::Error::InvalidResponse(
+                "injected: unreadable answer".into(),
+            )),
             Some(Fault::CrashAfter) => {
                 self.crash_now();
                 std::future::pending().await
@@ -435,9 +478,8 @@ fn item(server: &MemServer, p: &SyncPath) -> Option<RemoteItem> {
     let size = match n.kind {
         Kind::File => n.content.len() as u64,
         Kind::Dir => server
-            .nodes()
-            .filter(|c| p.is_ancestor_of(&c.path))
-            .map(|c| c.content.len() as u64)
+            .descendants(p)
+            .map(|(_, c)| c.content.len() as u64)
             .sum(),
     };
     Some(RemoteItem {
@@ -515,11 +557,7 @@ impl Remote for MemRemote {
                     _ => return Err(http("PROPFIND", dir, 404, "not found")),
                 }
             };
-            let children = s
-                .nodes()
-                .filter(|n| n.path.parent().as_ref() == Some(dir))
-                .filter_map(|n| item(s, &n.path))
-                .collect();
+            let children = s.children(dir).filter_map(|n| item(s, &n.path)).collect();
             Ok(Listing {
                 dir: dir_item,
                 children,
@@ -563,6 +601,7 @@ impl Remote for MemRemote {
     async fn put(&self, path: &SyncPath, data: Bytes, args: &PutArgs) -> Result<Stored> {
         let content = text(path, &data)?;
         self.call(|st| {
+            st.check_size("PUT", path, data.len())?;
             st.check_lock("PUT", path)?;
             store(&mut st.server, path, &content, args, true)
         })
@@ -587,6 +626,8 @@ impl Remote for MemRemote {
             .map(|f| text(&f.path, &f.data))
             .collect::<Result<Vec<_>>>()?;
         self.call(|st| {
+            let len = files.iter().map(|f| f.data.len()).sum();
+            st.check_size("POST", &SyncPath::root(), len)?;
             Ok(files
                 .iter()
                 .zip(&contents)
@@ -646,6 +687,7 @@ impl Remote for MemRemote {
 
     async fn chunk_put(&self, session: &ChunkSession, index: u32, data: Bytes) -> Result<()> {
         self.call(|st| {
+            st.check_size("PUT", &session.path, data.len())?;
             let s = st
                 .sessions
                 .get_mut(&session.id)

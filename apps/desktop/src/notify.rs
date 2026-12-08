@@ -15,8 +15,10 @@ pub(crate) fn install(engine: &EngineHandle, cx: &mut App) {
         let tag = response.tag.as_ref();
         if tag.starts_with("conflicts") {
             crate::issues::open_conflicts(cx);
-        } else if tag.starts_with("login") {
-            crate::setup::open_login_again(cx);
+        } else if let Some(account) = tag.strip_prefix("login-") {
+            crate::setup::open_login_again(Some(account), cx);
+        } else if tag.starts_with("info-") {
+            // Said all it had to say.
         } else {
             crate::settings::open(cx);
         }
@@ -33,6 +35,18 @@ pub(crate) fn install(engine: &EngineHandle, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Tell the user how something they did turned out, when no window is
+/// there to show it (the menu bar menu, the popover). Shown even with
+/// notifications off: they asked.
+pub(crate) fn tell(tag: &str, title: String, body: String, cx: &mut App) {
+    cx.show_system_notification(SystemNotification {
+        tag: format!("info-{tag}").into(),
+        title: title.into(),
+        body: body.into(),
+        actions: Vec::new(),
+    });
 }
 
 fn folder_name(id: &str, cx: &App) -> String {

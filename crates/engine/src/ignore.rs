@@ -224,10 +224,12 @@ struct Parsed {
 }
 
 fn parse_line(raw: &str) -> Option<Parsed> {
-    // Only a trailing \n/\r\n is line structure; a \r inside (Icon\r) is
-    // part of the pattern, written as the two characters `\r`.
-    let line = raw.strip_suffix('\r').unwrap_or(raw);
-    if line.trim().is_empty() || line.starts_with('#') {
+    // Spaces and tabs around a pattern don't count, as in the official
+    // client (Qt's `trimmed()`), and neither does the \r of a \r\n line
+    // end. A carriage return in a name (Icon\r) is written as the two
+    // characters `\r`.
+    let line = raw.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0B');
+    if line.is_empty() || line.starts_with('#') {
         return None;
     }
     let (deletable, rest) = match line.strip_prefix(']') {
@@ -355,6 +357,11 @@ mod tests {
         let r = IgnoreRules::with_case("# comment\n\n   \n*.log\r\n", false).unwrap();
         assert!(ignored(&r, "a.log", false));
         assert!(!ignored(&r, "comment", false));
+        // Spaces around a pattern don't count (the official client trims).
+        let r = IgnoreRules::with_case("*.tmp \n\t build/\t\r\n  # note\n", false).unwrap();
+        assert!(ignored(&r, "a.tmp", false));
+        assert!(ignored(&r, "x/build", true));
+        assert!(!ignored(&r, "note", false));
     }
 
     #[test]

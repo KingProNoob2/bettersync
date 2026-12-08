@@ -78,6 +78,28 @@ the notification area (on Windows, it may be in the overflow behind the ^
 arrow). Only one copy runs at a time; starting it again opens the running
 copy's window.
 
+### "The server's certificate isn't trusted"
+
+Your server uses a certificate this computer doesn't trust: a self-signed
+one, one from your own certificate authority, or one that changed. The setup
+window (or, for an account already set up, **Settings → Accounts**) shows
+its SHA-256 fingerprint and offers **Trust this certificate**. Compare the
+fingerprint with the server's own certificate first; on the server:
+
+```bash
+openssl x509 -in CERTIFICATE.pem -noout -fingerprint -sha256
+```
+
+If they differ, don't trust it: someone may be listening in. Only that
+exact certificate is trusted; when the server gets a new one, you're asked
+again. From the command line: `bsync login SERVER --trust-certificate
+FINGERPRINT`.
+
+A certificate from your own certificate authority can also be trusted for
+the whole computer instead (Keychain Access on macOS, the certificate store
+on Windows, `update-ca-certificates` on Linux); BetterSync then trusts it
+like your browser does.
+
 ### Logging in fails to save on Linux
 
 The app password goes into the Secret Service (GNOME Keyring or KWallet).
@@ -97,6 +119,9 @@ account in the settings; syncing goes on where it stopped.
 BetterSync tries again by itself, waiting a little longer each time. Check
 that the server opens in a browser. Nothing is lost while it waits: changes
 on both sides are synced when the server is back.
+
+Behind a proxy, BetterSync uses the system's proxy settings, and the
+`HTTPS_PROXY` and `NO_PROXY` environment variables if they are set.
 
 ### "Waiting to sync: …"
 
@@ -118,8 +143,12 @@ Some names can't exist on one side: too long for this disk, names Windows
 reserves (`CON`, `COM1`, …), names the server refuses (such as
 `.htaccess`), or two names that differ only in upper and lower case on a
 disk that doesn't tell them apart. They are listed with the reason, and
-nothing is deleted. Rename them on either side and they sync. Symbolic links
-aren't synced.
+nothing is deleted. Rename them on either side and they sync.
+
+Symbolic links (symlinks) aren't synced or followed either, and a folder
+holding one isn't deleted. To stop listing them, click **Ignore symlinks**
+in the menu bar window or the Errors window, or turn off **List symbolic
+links as not synced** in Settings → Advanced. They're still left alone.
 
 ### A file says it's locked
 

@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use engine::exec::{ExecOptions, Trash};
 use engine::ignore::IgnoreRules;
-use engine::runner::{FolderRunner, PowerCheck, RunEnd, RunnerEvent, RunnerOptions};
+use engine::runner::{ADOPT_META, FolderRunner, PowerCheck, RunEnd, RunnerEvent, RunnerOptions};
 use engine::sync::{Folder, Report, SyncOptions};
 use engine::watch::{LocalWatcher, Trigger};
 use journal::Journal;
 use nc_api::RetryPolicy;
-use testkit::{Faulty, MemRemote, p};
+use testkit::{Fault, Faulty, MemRemote, p};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -65,6 +65,7 @@ impl Site {
             min_age: Duration::from_millis(300),
             poll_every: Duration::from_millis(200),
             full_every: Duration::from_secs(3600),
+            scan_without_watcher: None,
             system_every: Duration::from_secs(3600),
             retry: Duration::from_millis(200),
             max_retry: Duration::from_secs(1),
@@ -591,4 +592,99 @@ async fn low_power_holds_runs_back_until_it_is_over() {
     assert_eq!(log.held.first(), Some(&why));
     assert_eq!(log.held.last(), Some(&None), "resumed: {:?}", log.held);
     assert_eq!(s.local_tree(), s.remote_tree());
+}
+
+/// A server that doesn't answer the poll holds up nothing: local changes
+/// still sync, and the runner stops when asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hanging_poll_holds_up_nothing() {
+    let site = Site::new();
+    let s = &site;
+    let log = s
+        .with_runner(move |_tx, log| async move {
+            settled(&log, Duration::from_millis(300)).await;
+            // From now on the server never answers a poll.
+            s.remote.fail_named("stat", Some(Fault::Crash));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(s.remote.log().contains(&"stat"), "a poll is waiting");
+            s.write("a.txt", "a");
+            until("the local change uploaded", || {
+                s.server_read("a.txt").is_some()
+            })
+            .await;
+        })
+        .await;
+    assert!(log.failed.is_empty(), "{:?}", log.failed);
+}
+
+/// Without a file system watcher, local changes are found by scanning the
+/// whole folder now and then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_watcher_the_folder_is_scanned() {
+    let mut site = Site::new();
+    site.opts.scan_without_watcher = Some(Duration::from_millis(300));
+    site.opts.poll_every = Duration::from_secs(3600);
+    let s = &site;
+    s.write("first.txt", "f");
+    // No watcher: only the runner's own timers.
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let folder = Folder {
+        root: s.root.clone(),
+        journal: &s.journal,
+        ignore: &s.rules,
+    };
+    let runner = FolderRunner::new(folder, &s.remote, s.opts.clone());
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let end = tokio::join!(runner.run(rx, None, &cancel), async move {
+        until("the startup sync", || s.server_read("first.txt").is_some()).await;
+        s.write("later.txt", "l");
+        until("the change found by a scan", || {
+            s.server_read("later.txt").is_some()
+        })
+        .await;
+        stop.cancel();
+    })
+    .0;
+    assert_eq!(end, RunEnd::Cancelled);
+}
+
+/// A folder adopted by size and modification time stays so, across
+/// restarts too (the journal's mark), until a run gets through the whole
+/// folder; one stopped half-way doesn't count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_adoption_mark_stays_until_a_run_gets_through() {
+    let mut site = Site::new();
+    site.opts.sync.adopt = true;
+    site.journal
+        .write_blocking(vec![journal::Op::SetMeta {
+            key: ADOPT_META.into(),
+            value: Some("yes".into()),
+        }])
+        .unwrap();
+    site.server_write("a.txt", "a");
+    // A download stops the run (as an unusable answer from the server does).
+    site.remote.fail_named("get", Some(Fault::Fail(501)));
+    let s = &site;
+    s.with_runner(move |_tx, log| async move {
+        until("a run stopped", || {
+            log.lock()
+                .unwrap()
+                .finished
+                .iter()
+                .any(|r| r.outcome.as_ref().is_some_and(|o| o.stopped.is_some()))
+        })
+        .await;
+        assert!(
+            s.journal.meta(ADOPT_META).unwrap().is_some(),
+            "kept after a stopped run"
+        );
+        s.remote.fail_named("get", None);
+        until("the file downloaded", || s.read("a.txt").is_some()).await;
+        until("the mark cleared", || {
+            s.journal.meta(ADOPT_META).unwrap().is_none()
+        })
+        .await;
+    })
+    .await;
 }

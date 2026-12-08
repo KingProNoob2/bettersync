@@ -12,7 +12,7 @@
   Running the app also needs a Vulkan driver.
 - **Docker** (Docker Desktop, OrbStack or similar) for the integration test server.
 
-> **Working inside a synced folder?** If the repo lives in a folder that a sync client watches, exclude `target/` from syncing. It is large and changes constantly.
+> **Working inside a synced folder?** If the repo lives in a folder that a sync client watches, exclude `target/` from syncing. It is large (tens of GB) and changes constantly. Or build elsewhere: `build.target-dir` in `~/.cargo/config.toml` (or `CARGO_TARGET_DIR`) moves it out of the repo, and the scripts follow it.
 
 ## Everyday commands
 
@@ -25,6 +25,7 @@
 | CLI | `cargo run -p bsync -- --help` |
 | Desktop app | `cargo run -p bettersync-desktop` |
 | Desktop release build | `cargo build --release -p bettersync-desktop` |
+| App and `bsync`, ready to run | `scripts/build.sh` (`--debug`, `--install`; see `--help`) |
 
 ### Keeping development state separate
 

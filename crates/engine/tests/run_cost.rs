@@ -22,7 +22,7 @@ use engine::reconcile::{Item, Op};
 use engine::sync::{Folder, LocalScope, Report, SyncOptions, sync_once};
 use journal::Journal;
 use nc_api::RetryPolicy;
-use testkit::{MemRemote, p};
+use testkit::{MemRemote, SyncPath, p};
 use tokio_util::sync::CancellationToken;
 
 /// The system allocator, counting live bytes, their peak and allocations.
@@ -74,6 +74,9 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+/// The counts are for the whole process: one test at a time.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Subfolders per top folder, files per subfolder (like the benchmark's
 /// 100 files per folder, halved).
@@ -249,6 +252,7 @@ impl Site {
 #[tokio::test]
 #[allow(clippy::print_stderr)]
 async fn a_run_costs_little_per_file_when_little_changed() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let small = Site::new(2).await;
     let large = Site::new(6).await;
     let small_costs = small.costs().await;
@@ -283,4 +287,49 @@ async fn a_run_costs_little_per_file_when_little_changed() {
     assert!(full.0 < 800 && full.1 < 25.0, "full run: {full:?}");
     assert!(check.0 < 500 && check.1 < 12.0, "server check: {check:?}");
     assert!(one.0 < 500 && one.1 < 12.0, "one change: {one:?}");
+}
+
+/// After uploads into every folder (from this client: the journal has the
+/// files already), each server folder has a new ETag and nothing else
+/// changed. The run records the new ETags without holding every file.
+#[tokio::test]
+#[allow(clippy::print_stderr)]
+async fn folders_with_only_a_new_etag_cost_little_per_file() {
+    async fn cost(site: &Site) -> (usize, Cost) {
+        let dirs: Vec<SyncPath> = site.remote.with(|s| {
+            s.nodes()
+                .filter(|n| n.kind == engine::reconcile::Kind::Dir)
+                .map(|n| n.path.clone())
+                .collect()
+        });
+        site.remote.with(|s| {
+            for d in &dirs {
+                s.set_etag(d, "after-uploads");
+            }
+        });
+        let (report, cost) = site.run(LocalScope::Full).await;
+        assert!(report.clean(), "{:#?}", report.outcome);
+        assert_eq!(report.listed, dirs.len() + 1, "every folder listed");
+        let records = report
+            .plan
+            .ops
+            .iter()
+            .filter(|o| matches!(o.op, Op::Record { .. }))
+            .count();
+        assert_eq!(records, dirs.len(), "{:#?}", report.plan.ops);
+        assert_eq!(records, report.plan.ops.len());
+        let (after, _) = site.run(LocalScope::Full).await;
+        assert!(after.plan.ops.is_empty(), "{:#?}", after.plan.ops);
+        (dirs.len(), cost)
+    }
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let small = Site::new(2).await;
+    let large = Site::new(6).await;
+    let (_, s) = cost(&small).await;
+    let (_, l) = cost(&large).await;
+    let files = large.items - small.items;
+    let bytes = l.peak.saturating_sub(s.peak) / files;
+    eprintln!("every folder with a new ETag: {bytes} B per item");
+    // Was about 1.7 KB, as if nothing were settled.
+    assert!(bytes < 800, "{bytes} B per item");
 }

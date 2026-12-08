@@ -134,6 +134,7 @@ impl DavBackend {
             })?;
         let server = nc_api::Url::parse(&account.server)
             .map_err(|e| ConnectError::Failed(format!("server address in the config: {e}")))?;
+        account.trust_certificate();
         Client::new(
             &server,
             Credentials {

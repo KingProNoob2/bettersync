@@ -171,8 +171,11 @@ pub(crate) async fn record(
         }
         let prev = old.get(&c.path);
         let remote = c.remote.as_ref().map(side_of_remote);
+        // (The size too: Nextcloud can keep an ETag across a quick rewrite.)
         let keep_stage = prev.is_some_and(|p| {
-            p.staged_etag.is_some() && p.staged_etag == remote.as_ref().and_then(|r| r.etag.clone())
+            p.staged_etag.is_some()
+                && p.staged_etag == remote.as_ref().and_then(|r| r.etag.clone())
+                && p.remote.as_ref().map(|r| r.size) == remote.as_ref().map(|r| r.size)
         });
         let rec = ConflictRecord {
             path: c.path.clone(),
@@ -623,7 +626,7 @@ impl<R: Remote> Resolver<'_, R> {
         let mut ops = Vec::new();
         let mut cur = path.parent();
         while let Some(dir) = cur.filter(|d| !d.is_root()) {
-            if dir.to_local(&self.folder.root).is_dir() {
+            if crate::local::find_on_disk(&self.folder.root, &dir).is_dir() {
                 break;
             }
             if let Some(mut item) = self.journal().get(&dir)?
@@ -639,7 +642,7 @@ impl<R: Remote> Resolver<'_, R> {
 
     /// The local item is still what the conflict saw.
     fn check_local(&self, l: &LocalItem) -> Result<PathBuf, ResolveError> {
-        let path = l.path.to_local(&self.folder.root);
+        let path = crate::local::find_on_disk(&self.folder.root, &l.path);
         let same = std::fs::symlink_metadata(&path).is_ok_and(|m| match l.kind {
             Kind::Dir => m.is_dir(),
             Kind::File => {
@@ -676,7 +679,8 @@ impl<R: Remote> Resolver<'_, R> {
                     l.path
                 )));
             };
-            let to = to_path.to_local(&self.folder.root);
+            // Next to it, in its folder as named on disk.
+            let to = from.with_file_name(&name);
             match platform::rename_noreplace(&from, &to) {
                 Ok(()) => return Ok(to_path),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}

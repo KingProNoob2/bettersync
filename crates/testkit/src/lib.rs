@@ -505,6 +505,14 @@ impl MemServer {
         Ok(())
     }
 
+    /// Set an item's ETag (as Nextcloud sometimes leaves a file's ETag
+    /// after a quick rewrite).
+    pub fn set_etag(&mut self, p: &SyncPath, etag: &str) {
+        if let Some(n) = self.nodes.get_mut(p.as_str()) {
+            n.etag = etag.to_owned();
+        }
+    }
+
     /// Set an item's permissions.
     pub fn set_permissions(&mut self, p: &SyncPath, perms: &str) {
         if let Some(n) = self.nodes.get_mut(p.as_str()) {
@@ -532,6 +540,33 @@ impl MemServer {
     /// Every node.
     pub fn nodes(&self) -> impl Iterator<Item = &RemoteNode> {
         self.nodes.values()
+    }
+
+    /// Everything inside `dir`, at any depth, without walking the rest of
+    /// the tree (a folder's contents are one range of the sorted paths).
+    pub fn descendants<'a>(
+        &'a self,
+        dir: &SyncPath,
+    ) -> impl Iterator<Item = (&'a str, &'a RemoteNode)> + 'a {
+        // Its path relative to `dir`, and the node.
+        let prefix = if dir.is_root() {
+            String::new()
+        } else {
+            format!("{}/", dir.as_str())
+        };
+        let len = prefix.len();
+        self.nodes
+            .range(prefix.clone()..)
+            .take_while(move |(k, _)| k.starts_with(&prefix))
+            .filter(|(k, _)| !k.is_empty())
+            .map(move |(k, n)| (&k[len..], n))
+    }
+
+    /// The items directly in `dir`.
+    pub fn children<'a>(&'a self, dir: &SyncPath) -> impl Iterator<Item = &'a RemoteNode> + 'a {
+        self.descendants(dir)
+            .filter(|(rest, _)| !rest.contains('/'))
+            .map(|(_, n)| n)
     }
 }
 

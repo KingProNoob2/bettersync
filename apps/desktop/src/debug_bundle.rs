@@ -65,7 +65,8 @@ fn describe(s: &EngineStatus) -> String {
         let _ = writeln!(
             out,
             "\nFolder {}: {} <-> {}\n  state: {:?}\n  last synced: {}\n  conflicts: {}, \
-             errors: {}, waiting: {}\n  safety check: {:?}",
+             errors: {}, waiting: {}, can't be synced: {} ({} symlinks)\n  \
+             safety check: {:?}\n  warning: {:?}",
             f.id,
             f.local_path.display(),
             f.remote_path,
@@ -74,7 +75,10 @@ fn describe(s: &EngineStatus) -> String {
             f.conflicts,
             f.errors,
             f.waiting,
-            f.guard
+            f.not_synced_total,
+            f.not_synced_symlinks,
+            f.guard,
+            f.warning
         );
     }
     out

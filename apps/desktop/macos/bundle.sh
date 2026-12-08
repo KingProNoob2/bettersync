@@ -3,7 +3,7 @@
 # and LSUIElement need an app bundle. Unsigned; installers come from
 # cargo-packager (scripts/package.sh).
 #
-#   apps/desktop/macos/bundle.sh [--release]   → target/<profile>/BetterSync.app
+#   apps/desktop/macos/bundle.sh [--release]   → <Cargo's build folder>/<profile>/BetterSync.app
 set -eu
 cd "$(dirname "$0")/../../.."
 profile=debug
@@ -15,9 +15,14 @@ else
 fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/desktop/Cargo.toml | head -1)
 [ -n "$version" ] || version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-app="target/$profile/BetterSync.app"
+# Cargo's build folder: ./target unless Cargo is set up to build elsewhere
+# (build.target-dir, CARGO_TARGET_DIR). Backslashes become slashes (Windows).
+target=$(cargo metadata --format-version 1 --no-deps |
+    sed -e 's/.*"target_directory":"\([^"]*\)".*/\1/' -e 's/\\\\/\//g')
+[ -n "$target" ] || { echo "couldn't find Cargo's build folder" >&2; exit 1; }
+app="$target/$profile/BetterSync.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
-cp "target/$profile/bettersync" "$app/Contents/MacOS/bettersync"
+cp "$target/$profile/bettersync" "$app/Contents/MacOS/bettersync"
 sed "s/@VERSION@/$version/g" apps/desktop/macos/Info.plist > "$app/Contents/Info.plist"
 echo "$app"

@@ -29,6 +29,8 @@ The desktop app updates itself with cargo-packager's updater
 - It reads
   `https://github.com/KingProNoob2/bettersync/releases/latest/download/latest.json`,
   a minute after start and then daily, and when asked from the tray menu.
+  The daily check goes on after an update is found, so a newer release
+  replaces the one offered.
 - `latest.json` (written by `scripts/latest_json.py`) names the version and,
   per platform (`macos-aarch64`, `macos-x86_64`, `windows-x86_64`,
   `linux-x86_64`), the update file and its signature: the `.app.tar.gz`
@@ -37,11 +39,17 @@ The desktop app updates itself with cargo-packager's updater
 - The updater refuses a file whose minisign signature doesn't match the
   public key built into the app, `apps/desktop/updater-key.pub`. **While
   that file is empty, updates are off** (no menu item), as they are in debug
-  builds and when the app doesn't run from an installed package.
+  builds and when the app doesn't run from an installed package: a `.app`
+  outside the disk image (macOS), the AppImage (Linux), the installer's
+  folder (Windows). The updater replaces the executable's whole folder, so
+  a bare `target/release` or `~/.cargo/bin` build must never update.
 - Nothing is installed until the user chooses "Install BetterSync … and
-  restart". The engine stops, the app is replaced, and it starts again with
-  `--hidden` once the old process has exited (only one may run). On Windows
-  the installer replaces and restarts the app.
+  restart". The app is replaced while syncing goes on (a failed install
+  changes nothing), then it quits and starts again with `--hidden` once the
+  old process has exited (only one may run). On Windows syncing stops first,
+  and the installer replaces and restarts the app; if the install fails
+  there, the app starts again (`--update-failed`), so syncing goes on, and
+  the tray menu shows "Update failed".
 
 **While the repository is private, updates can't work:** the updater fetches
 anonymously, and a private repository's releases answer 404. The background
@@ -100,7 +108,9 @@ carries the new public key; releases after it are signed with the new one.
    the repository's *latest* release, and pre-releases never are.
 
 Without the update key secrets the workflow still builds everything, unsigned
-for updates, and warns that there's no `latest.json`.
+for updates, and warns that there's no `latest.json`. (GitHub passes a secret
+that isn't set as an empty variable; `scripts/package.sh` drops those, since
+cargo-packager would take them as set.)
 
 ## Building locally
 
@@ -112,7 +122,8 @@ cargo install cargo-packager --locked --version 0.11.8
 scripts/package.sh
 ```
 
-The files land in `target/packages/`. Options: `--formats app,dmg` (or
+The files land in `target/packages/` (in Cargo's build folder, if it is set
+to another place with `build.target-dir` or `CARGO_TARGET_DIR`). Options: `--formats app,dmg` (or
 `nsis`, `deb`, `appimage`), and on macOS `--universal`. The environment
 variables of the next section apply here too. With
 `CARGO_PACKAGER_SIGN_PRIVATE_KEY[_PASSWORD]` set, each file gets a `.sig`, and

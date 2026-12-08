@@ -1,6 +1,7 @@
 //! The sync engine.
 //!
-//! - Configuration of accounts and folders ([`config`]).
+//! - Configuration of accounts and folders ([`config`]), and which local
+//!   folders may be synced, one process at a time ([`local_folder`]).
 //! - The local layer: the parallel scanner ([`local`]), ignore rules
 //!   ([`ignore`]) and the hasher pool ([`hash`]).
 //! - The server side: the [`remote::Remote`] trait and [`discovery`].
@@ -26,6 +27,7 @@ pub mod exec;
 pub mod hash;
 pub mod ignore;
 pub mod local;
+pub mod local_folder;
 pub mod official_config;
 pub mod reconcile;
 pub mod remote;

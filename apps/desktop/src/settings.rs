@@ -1,5 +1,5 @@
-//! Settings: the account, the folders (with what each syncs), general,
-//! network and advanced settings.
+//! Settings: the account, the folders (with what each syncs), general and
+//! advanced settings.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -21,7 +21,7 @@ use crate::app::{self, Kind, Paths, PrefsGlobal, Status};
 use crate::folder_tree::{self, FolderTree, Source};
 use crate::format;
 
-const TABS: [&str; 5] = ["Account", "Folders", "General", "Network", "Advanced"];
+const TABS: [&str; 4] = ["Account", "Folders", "General", "Advanced"];
 
 /// Open the settings (on the folders).
 pub(crate) fn open(cx: &mut App) {
@@ -66,7 +66,12 @@ enum Confirm {
 struct Settings {
     tab: usize,
     status: Entity<Status>,
+    /// The status revision last shown: Settings shows no transfers, so
+    /// a status where only they changed is skipped.
+    seen: (u64, u64),
     quota: HashMap<String, Loaded<Quota>>,
+    /// When each account's storage use was last asked for.
+    quota_asked: HashMap<String, std::time::Instant>,
     confirm: Option<Confirm>,
     busy: bool,
     trees: HashMap<String, Entity<FolderTree>>,
@@ -87,24 +92,35 @@ impl Settings {
             InputState::new(window, cx).default_value(prefs.new_folder_limit_mb.to_string())
         });
         let subscriptions = vec![
-            cx.observe(&status, |_, _, cx| cx.notify()),
+            cx.observe(&status, |s, status, cx| {
+                let revision = status.read(cx).revision();
+                if revision == s.seen {
+                    return;
+                }
+                s.seen = revision;
+                // An account added (or logged in again) while this is open.
+                s.load_quotas(cx);
+                cx.notify();
+            }),
             cx.subscribe(&mass_delete, |s, input, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     let v = input.read(cx).value().trim().parse::<usize>();
-                    s.save_number(v.ok().filter(|n| *n > 0), |p, n| p.mass_delete_max = n, cx);
+                    s.save_number(v.ok().filter(|n| *n > 0), |p| &mut p.mass_delete_max, cx);
                 }
             }),
             cx.subscribe(&new_folder_limit, |s, input, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     let v = input.read(cx).value().trim().parse::<u64>();
-                    s.save_number(v.ok(), |p, n| p.new_folder_limit_mb = n, cx);
+                    s.save_number(v.ok(), |p| &mut p.new_folder_limit_mb, cx);
                 }
             }),
         ];
         let mut settings = Self {
             tab,
+            seen: status.read(cx).revision(),
             status,
             quota: HashMap::new(),
+            quota_asked: HashMap::new(),
             confirm: None,
             busy: false,
             trees: HashMap::new(),
@@ -121,7 +137,7 @@ impl Settings {
     fn save_number<T: PartialEq + Copy>(
         &mut self,
         value: Option<T>,
-        set: impl Fn(&mut app::Prefs, T),
+        field: impl Fn(&mut app::Prefs) -> &mut T,
         cx: &mut Context<Self>,
     ) {
         let Some(v) = value else {
@@ -130,19 +146,50 @@ impl Settings {
             return;
         };
         let prefs = cx.global_mut::<PrefsGlobal>();
-        set(&mut prefs.prefs, v);
-        prefs.save();
-        self.message = Some((
-            true,
-            "Saved. It applies when BetterSync starts again.".into(),
-        ));
+        // Leaving the field without changing it saves nothing.
+        if *field(&mut prefs.prefs) == v {
+            return;
+        }
+        *field(&mut prefs.prefs) = v;
+        self.message = Some(match prefs.save() {
+            Ok(()) => (
+                true,
+                "Saved. It applies when BetterSync starts again.".into(),
+            ),
+            Err(e) => (false, e),
+        });
         cx.notify();
     }
 
+    /// Load the storage use of accounts that don't have it yet, or whose
+    /// last try failed and that are reachable again.
     fn load_quotas(&mut self, cx: &mut Context<Self>) {
         let engine = app::engine(cx);
-        for account in engine.config().accounts {
+        let status = self.status.read(cx).now.clone();
+        let accounts = engine.config().accounts;
+        self.quota
+            .retain(|id, _| accounts.iter().any(|a| a.id == *id));
+        for account in accounts {
+            let retry = matches!(self.quota.get(&account.id), Some(Loaded::Failed(_)))
+                && self
+                    .quota_asked
+                    .get(&account.id)
+                    .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(60))
+                && status
+                    .accounts
+                    .iter()
+                    .any(|a| a.id == account.id && !a.needs_login)
+                && status
+                    .folders
+                    .iter()
+                    .filter(|f| f.account_id == account.id)
+                    .any(|f| matches!(f.state, SyncState::Idle | SyncState::Syncing));
+            if self.quota.contains_key(&account.id) && !retry {
+                continue;
+            }
             let id = account.id.clone();
+            self.quota_asked
+                .insert(id.clone(), std::time::Instant::now());
             let backend = engine.backend().clone();
             let info = engine.spawn(async move {
                 let client = backend.client(&account).await.map_err(|e| e.to_string())?;
@@ -315,6 +362,11 @@ impl Settings {
             }
         };
         let server = a.server.clone();
+        // A certificate the system doesn't trust was refused (a
+        // self-signed one, maybe changed since it was trusted).
+        let refused = nc_api::Url::parse(&a.server)
+            .ok()
+            .and_then(|u| u.host_str().and_then(nc_api::refused_certificate));
         row(cx)
             .child(
                 div()
@@ -327,7 +379,11 @@ impl Settings {
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .child(div().font_semibold().child(a.display_name.clone()))
+                            .child(div().font_semibold().child(if a.display_name.is_empty() {
+                                a.user_id.clone()
+                            } else {
+                                a.display_name.clone()
+                            }))
                             .child(muted(format!("{} on {}", a.user_id, a.server), cx)),
                     )
                     .child(
@@ -337,10 +393,57 @@ impl Settings {
                             .icon(IconName::ExternalLink)
                             .tooltip("Open in the browser")
                             .accessibility_label("Open Nextcloud in the browser")
-                            .on_click(move |_, _, _| app::open_url(&server)),
+                            .on_click(move |_, _, cx| app::open_url(&server, cx)),
                     ),
             )
             .child(quota)
+            .when_some(refused, |el, fp| {
+                let id = id.clone();
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().warning.opacity(0.15))
+                        .child(div().text_sm().child(
+                            "This computer doesn't trust the server's certificate, so nothing \
+                             syncs. It may be self-signed, or have changed. Its SHA-256 \
+                             fingerprint is:",
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_family("monospace")
+                                .child(fp.to_string()),
+                        )
+                        .child(div().text_sm().child(
+                            "Trust it only if it's the same as the fingerprint of your \
+                             server's own certificate. Otherwise someone may be listening in.",
+                        ))
+                        .child(
+                            div().flex().justify_end().child(
+                                Button::new(SharedString::from(format!("trust-{id}")))
+                                    .small()
+                                    .label("Trust this certificate")
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        let done =
+                                            app::engine(cx).trust_certificate(id.clone(), fp);
+                                        s.run(
+                                            done,
+                                            Some(
+                                                "Trusted. Syncing starts again with this \
+                                                 certificate."
+                                                    .into(),
+                                            ),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                        ),
+                )
+            })
             .when(a.needs_login, |el| {
                 el.child(
                     div()
@@ -355,12 +458,15 @@ impl Settings {
                                 .flex_1()
                                 .child("The server wants you to log in again."),
                         )
-                        .child(
-                            Button::new("relogin")
+                        .child({
+                            let id = id.clone();
+                            Button::new(SharedString::from(format!("relogin-{id}")))
                                 .small()
                                 .label("Log in…")
-                                .on_click(|_, _, cx| crate::setup::open_login_again(cx)),
-                        ),
+                                .on_click(move |_, _, cx| {
+                                    crate::setup::open_login_again(Some(&id), cx);
+                                })
+                        }),
                 )
             })
             .child(
@@ -417,25 +523,47 @@ impl Settings {
         for f in &status.folders {
             list = list.child(self.folder_row(f, cx));
         }
-        let account = status.accounts.first().map(|a| a.id.clone());
-        list.child(
-            div().child(
+        // One button per account when there are several.
+        let mut buttons = div().flex().flex_wrap().gap_2();
+        if status.accounts.is_empty() {
+            buttons = buttons.child(
                 Button::new("add-folder")
                     .icon(IconName::Plus)
                     .label("Add a folder…")
-                    .on_click(move |_, _, cx| match &account {
-                        Some(a) => crate::setup::open_add_folder(a.clone(), cx),
-                        None => crate::setup::open(cx),
-                    }),
-            ),
-        )
-        .into_any_element()
+                    .on_click(|_, _, cx| crate::setup::open(cx)),
+            );
+        }
+        let several = status.accounts.len() > 1;
+        for a in &status.accounts {
+            let label = if several {
+                let name = if a.display_name.is_empty() {
+                    &a.user_id
+                } else {
+                    &a.display_name
+                };
+                format!("Add a folder for {name}…")
+            } else {
+                "Add a folder…".to_owned()
+            };
+            let id = a.id.clone();
+            buttons = buttons.child(
+                Button::new(SharedString::from(format!("add-folder-{id}")))
+                    .icon(IconName::Plus)
+                    .label(label)
+                    .on_click(move |_, _, cx| crate::setup::open_add_folder(id.clone(), cx)),
+            );
+        }
+        list.child(buttons).into_any_element()
     }
 
     fn folder_row(&self, f: &FolderStatus, cx: &mut Context<Self>) -> impl IntoElement {
         let id = f.id.clone();
         let paused = f.state == SyncState::Paused;
         let removing = self.confirm == Some(Confirm::Remove(id.clone()));
+        let asked = app::asked(f, cx);
+        // From the click until the run it asked for is over.
+        let syncing = asked.is_some() || f.state == SyncState::Syncing;
+        let going_anyway = asked == Some(app::Ask::SyncAnyway);
         let tree = self.trees.get(&f.id).cloned();
         let local = f.local_path.clone();
         let state_colour = match &f.state {
@@ -472,7 +600,7 @@ impl Settings {
                             .icon(IconName::FolderOpen)
                             .tooltip("Open the folder")
                             .accessibility_label(format!("Open {}", f.local_path.display()))
-                            .on_click(move |_, _, _| app::open_path(&local)),
+                            .on_click(move |_, _, cx| app::open_path(&local, cx)),
                     ),
             )
             .child(
@@ -481,6 +609,14 @@ impl Settings {
                     .text_color(state_colour)
                     .child(format::folder_state(f)),
             )
+            .when_some(f.warning.as_deref(), |el, w| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(format::sentence(w)),
+                )
+            })
             .when_some(f.guard.clone(), |el, g| {
                 let id = id.clone();
                 let sure = self.confirm == Some(Confirm::SyncAnyway(id.clone()));
@@ -493,27 +629,36 @@ impl Settings {
                         .rounded_md()
                         .bg(cx.theme().warning.opacity(0.15))
                         .child(div().text_sm().child(format::guard(&g)))
-                        .child(
-                            div().flex().gap_2().child(div().flex_1()).child(
-                                Button::new(key("anyway"))
-                                    .small()
-                                    .when(sure, |b| b.danger())
-                                    .label(if sure {
-                                        "Yes, sync anyway"
-                                    } else {
-                                        "Sync anyway…"
-                                    })
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        if s.confirm == Some(Confirm::SyncAnyway(id.clone())) {
-                                            s.confirm = None;
-                                            app::engine(cx).confirm(&id);
+                        .when(going_anyway, |el| {
+                            el.child(muted(
+                                "Syncing anyway… This goes away once the sync is past the \
+                                 check.",
+                                cx,
+                            ))
+                        })
+                        .when(!going_anyway, |el| {
+                            el.child(
+                                div().flex().gap_2().child(div().flex_1()).child(
+                                    Button::new(key("anyway"))
+                                        .small()
+                                        .when(sure, |b| b.danger())
+                                        .label(if sure {
+                                            "Yes, sync anyway"
                                         } else {
-                                            s.confirm = Some(Confirm::SyncAnyway(id.clone()));
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                        ),
+                                            "Sync anyway…"
+                                        })
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            if s.confirm == Some(Confirm::SyncAnyway(id.clone())) {
+                                                s.confirm = None;
+                                                app::sync_anyway(&id, cx);
+                                            } else {
+                                                s.confirm = Some(Confirm::SyncAnyway(id.clone()));
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        }),
                 )
             })
             .when(
@@ -578,9 +723,10 @@ impl Settings {
                         Button::new(key("sync"))
                             .small()
                             .icon(IconName::RefreshCw)
-                            .label("Sync now")
-                            .disabled(paused)
-                            .on_click(move |_, _, cx| app::engine(cx).sync_now(Some(&id)))
+                            .label(if syncing { "Syncing…" } else { "Sync now" })
+                            .loading(syncing)
+                            .disabled(paused || syncing)
+                            .on_click(move |_, _, cx| app::sync_now(Some(&id), cx))
                     })
                     .child({
                         let id = id.clone();
@@ -698,10 +844,10 @@ impl Settings {
                         Switch::new("notifications")
                             .checked(notifications)
                             .label("Show notifications")
-                            .on_click(cx.listener(|_, on: &bool, _, cx| {
+                            .on_click(cx.listener(|s, on: &bool, _, cx| {
                                 let prefs = cx.global_mut::<PrefsGlobal>();
                                 prefs.prefs.notifications = *on;
-                                prefs.save();
+                                s.message = prefs.save().err().map(|e| (false, e));
                                 cx.notify();
                             })),
                     )
@@ -714,36 +860,10 @@ impl Settings {
             .into_any_element()
     }
 
-    fn network_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section("Network", cx))
-            .child(
-                row(cx)
-                    .child(div().font_semibold().child("Proxy"))
-                    .child(muted(
-                        "BetterSync uses the system's proxy settings, and the HTTPS_PROXY \
-                         and NO_PROXY environment variables if they are set.",
-                        cx,
-                    )),
-            )
-            .child(
-                row(cx)
-                    .child(div().font_semibold().child("Bandwidth"))
-                    .child(muted(
-                        "Transfers use the full connection: at most four at a time, \
-                         large files in resumable chunks. Limits come in a later version.",
-                        cx,
-                    )),
-            )
-            .into_any_element()
-    }
-
     fn advanced_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let paths = cx.global::<Paths>().clone();
         let ignore = paths.ignore_file.clone();
+        let hide_symlinks = cx.global::<PrefsGlobal>().prefs.hide_symlinks;
         let logs = paths.log_dir.clone();
         let bundle_paths = paths.clone();
         div()
@@ -794,9 +914,39 @@ impl Settings {
                             Button::new("ignore")
                                 .small()
                                 .label("Edit the patterns…")
-                                .on_click(move |_, _, _| edit_ignore_file(&ignore)),
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.message = Some(match edit_ignore_file(&ignore) {
+                                        Ok(()) => (
+                                            true,
+                                            "Opened in your text editor. Save it there; the \
+                                             patterns apply when BetterSync starts again."
+                                                .into(),
+                                        ),
+                                        Err(e) => (false, e),
+                                    });
+                                    cx.notify();
+                                })),
                         ),
                     ),
+            )
+            .child(
+                row(cx)
+                    .child(
+                        Switch::new("symlinks")
+                            .checked(!hide_symlinks)
+                            .label("List symbolic links as not synced")
+                            .on_click(cx.listener(|s, on: &bool, _, cx| {
+                                s.message =
+                                    app::set_hide_symlinks(!*on, cx).err().map(|e| (false, e));
+                                cx.notify();
+                            })),
+                    )
+                    .child(muted(
+                        "Symbolic links (symlinks) are never synced or followed, and a \
+                         folder holding one isn't deleted. Turned off, they're left \
+                         alone without a warning.",
+                        cx,
+                    )),
             )
             .child(
                 row(cx)
@@ -822,7 +972,7 @@ impl Settings {
                                                 &status,
                                             ) {
                                                 Ok(dir) => {
-                                                    app::reveal(&dir);
+                                                    app::reveal(&dir, cx);
                                                     (true, format!("Saved in {}", dir.display()))
                                                 }
                                                 Err(e) => (false, format!("Debug bundle: {e}")),
@@ -836,7 +986,7 @@ impl Settings {
                                     .small()
                                     .ghost()
                                     .label("Open the logs folder")
-                                    .on_click(move |_, _, _| app::open_path(&logs)),
+                                    .on_click(move |_, _, cx| app::open_path(&logs, cx)),
                             ),
                     ),
             )
@@ -863,17 +1013,15 @@ impl Settings {
 
 /// Open the ignore file in the default editor, creating it with a short
 /// explanation first.
-fn edit_ignore_file(file: &Path) {
+fn edit_ignore_file(file: &Path) -> Result<(), String> {
     if !file.exists() {
         let text = "# Files BetterSync never syncs, in every folder: one pattern per line.\n\
                     # * matches within a name, ** across folders; a / at the end means\n\
                     # folders only. Examples:\n#   *.iso\n#   build/\n";
-        if let Err(e) = std::fs::write(file, text) {
-            tracing::error!("creating {}: {e}", file.display());
-            return;
-        }
+        std::fs::write(file, text)
+            .map_err(|e| format!("Couldn't create {}: {e}", file.display()))?;
     }
-    app::open_path(file);
+    open::that_detached(file).map_err(|e| format!("Couldn't open {}: {e}", file.display()))
 }
 
 impl Render for Settings {
@@ -882,7 +1030,6 @@ impl Render for Settings {
             0 => self.account_tab(cx),
             1 => self.folders_tab(cx),
             2 => self.general_tab(cx),
-            3 => self.network_tab(cx),
             _ => self.advanced_tab(cx),
         };
         div()

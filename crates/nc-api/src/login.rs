@@ -60,8 +60,12 @@ impl LoginFlow {
         let resp = error::check("POST", "/index.php/login/v2", resp).await?;
         let start: Start = serde_json::from_slice(&resp.bytes().await.map_err(Error::Network)?)
             .map_err(|e| Error::InvalidResponse(format!("login flow start: {e}")))?;
+        // Started over TLS: the addresses it gives stay on TLS.
+        let secure = server.scheme() == "https";
         let parse = |u: &str| {
-            Url::parse(u).map_err(|e| Error::InvalidResponse(format!("login flow URL {u}: {e}")))
+            Url::parse(u)
+                .map(|url| crate::client::keep_tls(url, secure))
+                .map_err(|e| Error::InvalidResponse(format!("login flow URL {u}: {e}")))
         };
         Ok(Self {
             login_url: parse(&start.login)?,
@@ -101,7 +105,10 @@ impl LoginFlow {
         let resp = error::check("POST", self.poll_endpoint.path(), resp).await?;
         let done: Done = serde_json::from_slice(&resp.bytes().await.map_err(Error::Network)?)
             .map_err(|e| Error::InvalidResponse(format!("login flow result: {e}")))?;
-        let server = crate::client::normalize_server_url(&done.server)?;
+        let server = crate::client::keep_tls(
+            crate::client::normalize_server_url(&done.server)?,
+            self.poll_endpoint.scheme() == "https",
+        );
         Ok(Some(LoginResult {
             server,
             credentials: Credentials {

@@ -14,6 +14,7 @@ mod debug_bundle;
 mod folder_tree;
 mod format;
 mod issues;
+mod latest;
 mod notify;
 mod popover;
 mod settings;
@@ -69,6 +70,8 @@ fn main() -> ExitCode {
     let ignore_file = dirs.config.join("sync-exclude.lst");
     let mut opts = EngineOptions::new(dirs.config_file(), dirs.data.clone());
     opts.ignore_file = Some(ignore_file.clone());
+    // No synced folder may hold these (nor the config and data folders).
+    opts.own_dirs = vec![dirs.logs.clone(), dirs.cache.clone()];
     prefs.prefs.apply(&mut opts);
     let engine = match EngineHandle::start(DavBackend::new(Secrets::for_dirs(&dirs)), opts) {
         Ok(e) => e,
@@ -134,10 +137,16 @@ fn main() -> ExitCode {
 
         // Before the tray, which offers updates only if they're on.
         update::install(cx);
-        match tray::install(cx) {
-            Ok(()) => tracing::info!("tray icon installed"),
-            Err(err) => tracing::error!(%err, "could not create the tray icon"),
-        }
+        let tray = match tray::install(cx) {
+            Ok(()) => {
+                tracing::info!("tray icon installed");
+                true
+            }
+            Err(err) => {
+                tracing::error!(%err, "could not create the tray icon");
+                false
+            }
+        };
         notify::install(&engine, cx);
 
         // Another start of the app shows this one.
@@ -153,9 +162,10 @@ fn main() -> ExitCode {
         })
         .detach();
 
-        // `--hidden` (start at login): the tray only, unless setup is due.
+        // `--hidden` (start at login): the tray only, unless setup is due,
+        // or there's no tray icon to open anything from.
         let unset = engine.config().accounts.is_empty();
-        if unset || !start_hidden {
+        if unset || !start_hidden || !tray {
             show_main(cx);
         }
     });

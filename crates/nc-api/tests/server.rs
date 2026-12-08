@@ -460,6 +460,7 @@ async fn chunked_upload_survives_interruption() {
             mtime: Some(1_600_000_000),
             checksum: Some(checksum.clone()),
             if_match: None,
+            create_only: true,
         })
         .await
         .unwrap();
@@ -505,6 +506,56 @@ async fn chunked_upload_survives_interruption() {
             .is_not_found()
     );
     fx.cleanup().await;
+}
+
+/// The final MOVE of a chunked upload replaces a file only while it has the
+/// ETag we know, and creates a new one only if nothing is there.
+#[tokio::test]
+async fn chunked_finish_guards_the_destination() {
+    let server = server_or_skip!();
+    let fx = Fixture::new(&server).await;
+    let dest = fx.path("guarded.bin");
+    let chunked = |byte: u8, create_only: bool, if_match: Option<String>| {
+        let (client, dest) = (fx.client.clone(), dest.clone());
+        let data = Bytes::from(vec![byte; 3000]);
+        async move {
+            let up = client.chunked_upload(&dest, 3000, 1024).await.unwrap();
+            for i in 1..=up.chunk_count() {
+                let r = up.chunk_range(i);
+                up.put_chunk(i, data.slice(r.start as usize..r.end as usize))
+                    .await
+                    .unwrap();
+            }
+            // A different time per upload: the server keeps the ETag when
+            // a chunked replace has the same size and time.
+            up.finish(&FinishOptions {
+                mtime: Some(1_600_000_000 + i64::from(byte)),
+                checksum: None,
+                if_match,
+                create_only,
+            })
+            .await
+        }
+    };
+
+    // New file, nothing there: created.
+    chunked(1, true, None).await.unwrap();
+    let etag = fx.client.stat(&dest).await.unwrap().etag;
+    // New file, but something is there now: refused.
+    let e = chunked(2, true, None).await.unwrap_err();
+    assert!(e.is_precondition_failed(), "{e}");
+    // Update with the ETag it has: replaced.
+    chunked(3, false, Some(etag.clone())).await.unwrap();
+    assert_eq!(first_byte(&fx, &dest).await, 3);
+    // Update with an old ETag: refused.
+    let e = chunked(4, false, Some(etag)).await.unwrap_err();
+    assert!(e.is_precondition_failed(), "{e}");
+    assert_eq!(first_byte(&fx, &dest).await, 3);
+}
+
+async fn first_byte(fx: &Fixture, path: &str) -> u8 {
+    let mut dl = fx.client.get(path, None).await.unwrap();
+    dl.chunk().await.unwrap().unwrap()[0]
 }
 
 #[tokio::test]

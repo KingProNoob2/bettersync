@@ -279,7 +279,16 @@ impl Client {
     /// like notify_push are included).
     pub async fn capabilities(&self) -> Result<Capabilities> {
         let data: serde_json::Value = self.ocs_get("cloud/capabilities").await?;
-        Capabilities::from_json(data)
+        let mut caps = Capabilities::from_json(data)?;
+        let secure = self.server().scheme() == "https";
+        if let Some(np) = &mut caps.notify_push {
+            np.websocket = crate::client::keep_tls(np.websocket.clone(), secure);
+            np.pre_auth = np
+                .pre_auth
+                .take()
+                .map(|u| crate::client::keep_tls(u, secure));
+        }
+        Ok(caps)
     }
 
     /// Fetch the logged-in user's details.

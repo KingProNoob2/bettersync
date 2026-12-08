@@ -311,6 +311,23 @@ async fn refusals_and_checks() {
     adopt::import_official(&theirs, &other.root, &j).unwrap();
     let m = adopt::match_server(&other.remote, &j).await.unwrap();
     assert_eq!((m.known, m.same), (1, 0));
+    assert!(m.wrong());
+
+    // A journal for another folder of the same server: no names in common.
+    let elsewhere = Site::new();
+    elsewhere
+        .remote
+        .with(|srv| srv.write(&p("Taxes.pdf"), "t"))
+        .unwrap();
+    let j = Journal::open(&elsewhere.tmp.path().join("elsewhere.db")).unwrap();
+    adopt::import_official(&db, &elsewhere.root, &j).unwrap();
+    let m = adopt::match_server(&elsewhere.remote, &j).await.unwrap();
+    assert_eq!((m.known, m.server, m.base), (0, 1, 1));
+    assert!(m.wrong());
+
+    // The right one.
+    let m = adopt::match_server(&s.remote, &s.journal).await.unwrap();
+    assert!(!m.wrong());
 }
 
 /// Adopting many files: zero transfers, zero hashing. 3,000 files by

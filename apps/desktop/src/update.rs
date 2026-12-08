@@ -7,13 +7,18 @@
 //!   public key built into the app ([`PUBKEY`]).
 //! - Checked a minute after start and then daily, and from the tray menu.
 //!   Nothing is installed without the user choosing "Install … and
-//!   restart" there.
-//! - Installing: the file is downloaded and verified while syncing goes on,
-//!   then the engine stops, the app is replaced and started again (with
-//!   `--hidden`). On Windows the installer does the replacing and restarts
-//!   the app itself.
-//! - Off in debug builds, in builds without a public key, and when the app
-//!   doesn't run from an installed package (`cargo run`).
+//!   restart" there. A found update doesn't stop the daily checks: a newer
+//!   release replaces it.
+//! - Installing: the file is downloaded, verified and put in place while
+//!   syncing goes on; then the app quits (stopping the engine) and starts
+//!   again (with `--hidden`). On Windows the engine stops first, and the
+//!   installer does the replacing and restarts the app. If the install
+//!   fails there, the app starts again (so syncing does) and shows the
+//!   failure in the tray menu.
+//! - Off in debug builds, in builds without a public key, and unless the
+//!   app runs from an installed package ([`installed`]): a `.app` outside
+//!   the disk image on macOS, the AppImage on Linux, the installer's folder
+//!   on Windows.
 //!
 //! The updater blocks, so checks and downloads run on their own threads and
 //! report back through a channel.
@@ -36,6 +41,10 @@ const ENDPOINT: &str =
 /// The public half of the update signing key (`cargo packager signer
 /// generate`; see docs/RELEASING.md). Empty: updates are off in this build.
 const PUBKEY: &str = include_str!("../updater-key.pub");
+
+/// Passed to the app started again after a failed install on Windows: it
+/// starts with the update shown as failed.
+pub(crate) const UPDATE_FAILED_ARG: &str = "--update-failed";
 
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 3600);
@@ -90,8 +99,13 @@ pub(crate) fn install(cx: &mut App) {
         return;
     }
     let (tx, mut rx) = mpsc::unbounded::<Msg>();
+    let failed_before = std::env::args().skip(1).any(|a| a == UPDATE_FAILED_ARG);
     cx.set_global(Updates {
-        state: UpdateState::Idle { up_to_date: false },
+        state: if failed_before {
+            UpdateState::Failed
+        } else {
+            UpdateState::Idle { up_to_date: false }
+        },
         found: None,
         tx,
     });
@@ -106,11 +120,12 @@ pub(crate) fn install(cx: &mut App) {
         loop {
             cx.background_executor().timer(wait).await;
             wait = CHECK_EVERY;
-            cx.update(|cx| {
+            cx.update(|cx| match state(cx) {
+                UpdateState::Idle { .. } | UpdateState::Failed => check(false, cx),
+                // A newer release may be out since: look again, quietly.
+                UpdateState::Available(_) => check_quietly(cx),
                 // Not while something else is going on.
-                if matches!(state(cx), UpdateState::Idle { .. } | UpdateState::Failed) {
-                    check(false, cx);
-                }
+                UpdateState::Off | UpdateState::Checking | UpdateState::Installing => {}
             });
         }
     })
@@ -134,7 +149,46 @@ fn available() -> Result<(), String> {
     if PUBKEY.trim().is_empty() {
         return Err("no update key in this build".into());
     }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    installed(
+        &exe,
+        std::env::var_os("APPIMAGE")
+            .filter(|a| !a.is_empty())
+            .is_some(),
+    )?;
     updater().map(|_| ())
+}
+
+/// Whether `exe` runs from a package the updater can replace. Anything
+/// else is refused: the updater replaces the executable's whole folder
+/// (macOS), so a bare build in `target/release` or `~/.cargo/bin` would
+/// lose that folder.
+fn installed(exe: &std::path::Path, appimage: bool) -> Result<(), String> {
+    let path = exe.to_string_lossy();
+    if cfg!(target_os = "macos") {
+        if !path.contains(".app/Contents/MacOS/") {
+            return Err("not running from BetterSync.app".into());
+        }
+        // Read-only places: the disk image, or Gatekeeper's copy of an app
+        // that wasn't moved out of Downloads.
+        if path.starts_with("/Volumes/") || path.contains("/AppTranslocation/") {
+            return Err("running from the disk image or a temporary copy; \
+                        move BetterSync to Applications"
+                .into());
+        }
+    } else if cfg!(target_os = "linux") {
+        if !appimage {
+            return Err(
+                "not running from the AppImage (a .deb is updated with its package)".into(),
+            );
+        }
+    } else if cfg!(windows) {
+        let uninstaller = exe.parent().map(|d| d.join("uninstall.exe"));
+        if !uninstaller.is_some_and(|u| u.is_file()) {
+            return Err("not installed with the installer".into());
+        }
+    }
+    Ok(())
 }
 
 fn updater() -> Result<cargo_packager_updater::Updater, String> {
@@ -166,6 +220,15 @@ fn sender(cx: &App) -> mpsc::UnboundedSender<Msg> {
 
 fn check(asked: bool, cx: &mut App) {
     set(UpdateState::Checking, cx);
+    start_check(asked, cx);
+}
+
+/// Check without showing it: the found update stays offered meanwhile.
+fn check_quietly(cx: &mut App) {
+    start_check(false, cx);
+}
+
+fn start_check(asked: bool, cx: &mut App) {
     let tx = sender(cx);
     std::thread::spawn(move || {
         let result = updater().and_then(|u| {
@@ -192,30 +255,59 @@ fn download(cx: &mut App) {
 
 fn handle(msg: Msg, cx: &mut App) {
     match msg {
-        Msg::Checked { result, asked } => match result {
-            Ok(Some(update)) => {
-                tracing::info!(version = %update.version, "an update is available");
-                let version = update.version.clone();
-                cx.global_mut::<Updates>().found = Some(*update);
-                set(UpdateState::Available(version), cx);
-            }
-            Ok(None) => {
-                tracing::info!("no update available");
-                set(UpdateState::Idle { up_to_date: true }, cx);
-            }
-            Err(e) => {
-                tracing::warn!("checking for updates: {e}");
-                // A failed background check (offline) isn't worth showing.
-                let shown = if asked {
-                    UpdateState::Failed
-                } else {
-                    UpdateState::Idle { up_to_date: false }
+        Msg::Checked { result, asked } => {
+            let found = match &result {
+                Ok(Some(update)) => {
+                    tracing::info!(version = %update.version, "an update is available");
+                    Found::Version(update.version.clone())
+                }
+                Ok(None) => {
+                    tracing::info!("no update available");
+                    Found::Nothing
+                }
+                Err(e) => {
+                    tracing::warn!("checking for updates: {e}");
+                    Found::Error
+                }
+            };
+            // Asked for from the menu, which is closed by now: say how it
+            // went.
+            if asked {
+                let (title, body) = match (&found, &result) {
+                    (Found::Version(v), _) => (
+                        format!("BetterSync {v} is available"),
+                        format!(
+                            "Choose \u{201c}Install BetterSync {v} and restart\u{201d} in the \
+                             menu bar menu."
+                        ),
+                    ),
+                    (Found::Nothing, _) => (
+                        "BetterSync is up to date".to_owned(),
+                        format!("You have version {}.", env!("CARGO_PKG_VERSION")),
+                    ),
+                    (Found::Error, Err(e)) => ("Couldn't check for updates".to_owned(), e.clone()),
+                    (Found::Error, Ok(_)) => {
+                        ("Couldn't check for updates".to_owned(), String::new())
+                    }
                 };
-                set(shown, cx);
+                crate::notify::tell("update", title, body, cx);
             }
-        },
+            let Some(next) = after_check(&state(cx), found, asked) else {
+                return;
+            };
+            if let (UpdateState::Available(_), Ok(Some(update))) = (&next, result) {
+                cx.global_mut::<Updates>().found = Some(*update);
+            }
+            set(next, cx);
+        }
         Msg::Downloaded(Err(e)) => {
             tracing::error!("downloading the update: {e}");
+            crate::notify::tell(
+                "update",
+                "The update couldn't be downloaded".into(),
+                format!("{e}. Syncing goes on with this version."),
+                cx,
+            );
             set(UpdateState::Failed, cx);
         }
         Msg::Downloaded(Ok(bytes)) => {
@@ -223,16 +315,27 @@ fn handle(msg: Msg, cx: &mut App) {
                 return;
             };
             tracing::info!(version = %update.version, "installing the update");
-            // Stop syncing first: on Windows the installer ends this process.
-            app::engine(cx).shutdown();
+            // On Windows the installer ends this process: stop syncing
+            // first. Elsewhere the files are replaced while syncing goes on,
+            // and it stops when the app quits, so a failed install leaves
+            // it running.
+            let windows = cfg!(windows);
+            if windows {
+                app::engine(cx).shutdown();
+            }
             let tx = sender(cx);
             std::thread::spawn(move || {
-                // Let the runs that were going unwind.
-                std::thread::sleep(Duration::from_millis(500));
-                let result = update
-                    .install(bytes)
-                    .map_err(|e| e.to_string())
-                    .and_then(|()| relaunch_when_gone(&update));
+                if windows {
+                    // Let the runs that were going unwind.
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                // The Windows install panics if PowerShell doesn't start:
+                // report that as a failure too.
+                let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    update.install(bytes).map_err(|e| e.to_string())
+                }))
+                .unwrap_or_else(|_| Err("the installer didn't start".into()));
+                let result = installed.and_then(|()| relaunch_when_gone(&update));
                 let _ = tx.unbounded_send(Msg::Installed(result));
             });
         }
@@ -241,11 +344,88 @@ fn handle(msg: Msg, cx: &mut App) {
             crate::quit(cx);
         }
         Msg::Installed(Err(e)) => {
-            // Syncing has stopped: the user has to start the app again.
             tracing::error!("installing the update: {e}");
+            // Syncing goes on, except on Windows, where it stopped for the
+            // installer. The engine can't start again in this process:
+            // start the app again, which shows that the update failed.
+            if cfg!(windows) {
+                match restart_after_failed_install() {
+                    Ok(()) => return crate::quit(cx),
+                    Err(e) => tracing::error!("syncing stays stopped until restart: {e}"),
+                }
+            }
+            crate::notify::tell(
+                "update",
+                "The update couldn't be installed".into(),
+                if cfg!(windows) {
+                    format!("{e}. Start BetterSync again to keep syncing.")
+                } else {
+                    format!("{e}. Syncing goes on with this version.")
+                },
+                cx,
+            );
             set(UpdateState::Failed, cx);
         }
     }
+}
+
+/// What a check found, without the update itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Found {
+    Version(String),
+    Nothing,
+    Error,
+}
+
+/// The state after a check, or `None` to leave it as it is.
+fn after_check(now: &UpdateState, found: Found, asked: bool) -> Option<UpdateState> {
+    match (now, found) {
+        // An install began meanwhile: it goes on with what it has.
+        (UpdateState::Installing | UpdateState::Off, _) => None,
+        (_, Found::Version(v)) => Some(UpdateState::Available(v)),
+        // A quiet check of an offered update: keep offering it. (Nothing
+        // newer can mean the release was pulled, but the found one is
+        // still signed and newer than this version.)
+        (UpdateState::Available(_), Found::Nothing | Found::Error) => None,
+        (_, Found::Nothing) => Some(UpdateState::Idle { up_to_date: true }),
+        // A failed background check (offline) isn't worth showing.
+        (_, Found::Error) if asked => Some(UpdateState::Failed),
+        (_, Found::Error) => Some(UpdateState::Idle { up_to_date: false }),
+    }
+}
+
+/// Windows, after a failed install: start this app again once this
+/// process has exited (only one may run), showing the update as failed.
+fn restart_after_failed_install() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let powershell = std::env::var("SYSTEMROOT").map_or_else(
+        |_| "powershell.exe".to_owned(),
+        |root| format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+    );
+    let mut cmd = std::process::Command::new(powershell);
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command"])
+        .arg(restart_script(&exe, std::process::id()));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("starting the app again: {e}"))
+}
+
+/// The PowerShell that waits for process `pid` to end (a minute at most)
+/// and starts `exe` hidden, with the update shown as failed.
+fn restart_script(exe: &std::path::Path, pid: u32) -> String {
+    // In single quotes, PowerShell takes everything literally but `'`,
+    // which is written twice.
+    let exe = exe.to_string_lossy().replace('\'', "''");
+    format!(
+        "Wait-Process -Id {pid} -Timeout 60 -ErrorAction SilentlyContinue; \
+         Start-Process -FilePath '{exe}' -ArgumentList '--hidden','{UPDATE_FAILED_ARG}'"
+    )
 }
 
 /// Start the updated app once this process has exited (only one may run).
@@ -272,4 +452,79 @@ fn relaunch_when_gone(update: &Update) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("restarting: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{Found, UpdateState, after_check, installed, restart_script};
+
+    #[test]
+    fn a_found_update_is_replaced_by_a_newer_one() {
+        let offered = UpdateState::Available("1.1.0".into());
+        assert_eq!(
+            after_check(&offered, Found::Version("1.2.0".into()), false),
+            Some(UpdateState::Available("1.2.0".into()))
+        );
+        // Offline, or nothing newer: the found one stays offered.
+        assert_eq!(after_check(&offered, Found::Error, false), None);
+        assert_eq!(after_check(&offered, Found::Nothing, false), None);
+    }
+
+    #[test]
+    fn a_check_doesnt_disturb_an_install() {
+        let found = Found::Version("1.2.0".into());
+        assert_eq!(after_check(&UpdateState::Installing, found, false), None);
+    }
+
+    #[test]
+    fn check_results() {
+        let checking = UpdateState::Checking;
+        assert_eq!(
+            after_check(&checking, Found::Nothing, false),
+            Some(UpdateState::Idle { up_to_date: true })
+        );
+        assert_eq!(
+            after_check(&checking, Found::Error, true),
+            Some(UpdateState::Failed)
+        );
+        assert_eq!(
+            after_check(&checking, Found::Error, false),
+            Some(UpdateState::Idle { up_to_date: false })
+        );
+    }
+
+    #[test]
+    fn the_restart_script_quotes_the_path() {
+        let script = restart_script(Path::new(r"C:\Users\O'Neil\BetterSync\bettersync.exe"), 42);
+        assert!(script.starts_with("Wait-Process -Id 42 "));
+        assert!(script.contains(r"-FilePath 'C:\Users\O''Neil\BetterSync\bettersync.exe'"));
+        assert!(script.ends_with("-ArgumentList '--hidden','--update-failed'"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn only_an_installed_app_updates() {
+        let ok = |p: &str| installed(Path::new(p), false).is_ok();
+        assert!(ok("/Applications/BetterSync.app/Contents/MacOS/bettersync"));
+        assert!(ok(
+            "/Users/a/Applications/BetterSync.app/Contents/MacOS/bettersync"
+        ));
+        assert!(!ok("/Users/a/src/bettersync/target/release/bettersync"));
+        assert!(!ok("/Users/a/.cargo/bin/bettersync"));
+        assert!(!ok(
+            "/Volumes/BetterSync/BetterSync.app/Contents/MacOS/bettersync"
+        ));
+        assert!(!ok(
+            "/private/var/folders/x/AppTranslocation/1234/d/BetterSync.app/Contents/MacOS/bettersync"
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_an_appimage_updates() {
+        assert!(installed(Path::new("/tmp/.mount_x/usr/bin/bettersync"), true).is_ok());
+        assert!(installed(Path::new("/usr/bin/bettersync"), false).is_err());
+    }
 }

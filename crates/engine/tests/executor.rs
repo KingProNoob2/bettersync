@@ -1083,3 +1083,387 @@ async fn names_new_on_both_sides_that_differ_in_case_are_both_kept() {
     assert_eq!(s.server_read("README").as_deref(), Some("theirs"));
     assert_eq!(s.read("readme").as_deref(), Some("mine"));
 }
+
+/// Going past a safety check accepts what was shown, not more: if more
+/// would be deleted by the time the run goes ahead, it stops again.
+#[tokio::test]
+async fn an_accepted_safety_check_covers_only_what_was_shown() {
+    use engine::reconcile::Guard;
+
+    let s = Site::new();
+    for i in 0..20 {
+        s.write(&format!("f{i}"), "x");
+    }
+    s.settle().await;
+    let guarded = SyncOptions {
+        confirmed: false,
+        ..s.opts()
+    };
+
+    // 12 of 20 deleted on the server: stopped, and shown.
+    s.remote
+        .with(|srv| (0..12).try_for_each(|i| srv.remove(&p(&format!("f{i}")))))
+        .unwrap();
+    let r = s.run(&guarded).await.unwrap().unwrap();
+    let shown = r.plan.guard.clone().expect("stopped by the guard");
+    assert!(
+        matches!(shown, Guard::MassDelete { count: 12, .. }),
+        "{shown:?}"
+    );
+
+    // Meanwhile 4 more go. Accepting the 12 doesn't let 16 through.
+    s.remote
+        .with(|srv| (12..16).try_for_each(|i| srv.remove(&p(&format!("f{i}")))))
+        .unwrap();
+    let accepted = SyncOptions {
+        approved: Some(shown),
+        ..guarded.clone()
+    };
+    let r = s.run(&accepted).await.unwrap().unwrap();
+    assert!(r.stopped_by_guard());
+    assert_eq!(s.read("f0").as_deref(), Some("x"), "nothing deleted");
+
+    // Accepting what is shown now goes ahead.
+    let accepted = SyncOptions {
+        approved: r.plan.guard.clone(),
+        ..guarded
+    };
+    let r = s.run(&accepted).await.unwrap().unwrap();
+    assert!(!r.stopped_by_guard());
+    assert_eq!(s.read("f0"), None);
+    assert_eq!(s.read("f16").as_deref(), Some("x"));
+}
+
+/// BetterSync's temporary download files in the folder.
+fn temps(root: &Path) -> Vec<String> {
+    std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(".~bsync-"))
+        .collect()
+}
+
+/// A download that replaces a file keeps that file's permissions.
+#[cfg(unix)]
+#[tokio::test]
+async fn downloads_keep_the_permissions_of_the_file_they_replace() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Site::new();
+    s.write("private.txt", "1");
+    s.write("run.sh", "1");
+    s.settle().await;
+    let set = |rel: &str, mode| {
+        std::fs::set_permissions(s.path(rel), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set("private.txt", 0o600);
+    set("run.sh", 0o755);
+    s.server_write("private.txt", "edited elsewhere");
+    s.server_write("run.sh", "edited elsewhere");
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    assert_eq!(s.read("private.txt").as_deref(), Some("edited elsewhere"));
+    let mode = |rel: &str| std::fs::metadata(s.path(rel)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode("private.txt"), 0o600);
+    assert_eq!(mode("run.sh"), 0o755);
+}
+
+/// A download stopped half way (the run was cancelled) leaves no partial
+/// file behind; one left by a crash is removed by a later run once old.
+#[tokio::test]
+async fn partial_downloads_dont_stay_behind() {
+    let s = Site::new();
+    s.server_write("f", "from the server");
+    let base = s.remote.calls();
+    // Call 1 lists the root, call 2 is the download: stopped there.
+    s.remote.inject(base + 2, Fault::Crash);
+    let _ = s.run(&s.opts()).await;
+    assert_eq!(s.remote.log()[usize::try_from(base).unwrap() + 1], "get");
+    assert!(temps(&s.root).is_empty(), "{:?}", temps(&s.root));
+
+    // Left by a crash: one from long ago and one being written now (by
+    // something else).
+    let old = s.path(".~bsync-00000000000000aa.part");
+    let new = s.path(".~bsync-00000000000000bb.part");
+    std::fs::write(&old, "partial").unwrap();
+    std::fs::write(&new, "partial").unwrap();
+    let hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(hours_ago)
+        .unwrap();
+    // A dry run changes nothing.
+    s.run(&SyncOptions {
+        dry_run: true,
+        ..s.opts()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(old.exists());
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    assert!(!old.exists());
+    assert!(new.exists());
+    assert_eq!(s.read("f").as_deref(), Some("from the server"));
+}
+
+#[tokio::test]
+async fn a_dry_run_leaves_interrupted_downloads_alone() {
+    let s = Site::new();
+    s.server_write("f", "f");
+    s.settle().await;
+    let item = s.journal.get(&p("f")).unwrap().unwrap();
+    std::fs::write(s.path(".~bsync-1.part"), "f2").unwrap();
+    s.journal
+        .write_blocking(vec![journal::Op::PutPendingDownload(
+            journal::PendingDownload {
+                item,
+                temp: p(".~bsync-1.part"),
+            },
+        )])
+        .unwrap();
+    let r = s
+        .run(&SyncOptions {
+            dry_run: true,
+            ..s.opts()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.recovered, 0);
+    assert_eq!(s.journal.pending_downloads().unwrap().len(), 1);
+    assert!(s.path(".~bsync-1.part").exists());
+    assert_eq!(s.sync().await.recovered, 1);
+    assert!(s.journal.pending_downloads().unwrap().is_empty());
+}
+
+/// Behind a proxy with a body size limit, chunks that grew too large
+/// (also those of a session resumed from an earlier run) shrink until the
+/// server takes them.
+#[tokio::test]
+async fn chunks_shrink_when_the_server_refuses_them_as_too_large() {
+    let mut s = Site::new();
+    s.exec.max_chunk_size = 64;
+    s.write("a.bin", &big("a"));
+    s.settle().await;
+    // The next upload uses 64-byte chunks; it stops half way.
+    s.write("b.bin", &big("b"));
+    let base = s.remote.calls();
+    // list, chunk_start, chunk_put, chunk_put: stopped there.
+    s.remote.inject(base + 4, Fault::Crash);
+    let _ = s.run(&s.opts()).await;
+    let uploads = s.journal.uploads().unwrap();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].chunk_size, 64);
+
+    // Now a proxy refuses bodies over 40 bytes.
+    s.remote.inner().set_body_limit(Some(40));
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    assert_eq!(s.server_read("b.bin"), Some(big("b")));
+    assert!(s.journal.uploads().unwrap().is_empty());
+    assert_eq!(s.exec.chunk_rate.limit(), Some(32));
+    // The next upload starts small enough.
+    s.write("c.bin", &big("c"));
+    let before = s.remote.log().len();
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    assert_eq!(count(&s.remote.log()[before..], "chunk_start"), 1);
+    assert_eq!(count(&s.remote.log()[before..], "chunk_abort"), 0);
+    s.assert_in_sync();
+}
+
+#[tokio::test]
+async fn chunks_the_server_refuses_even_at_their_smallest_are_an_item_error() {
+    let s = Site::new();
+    s.remote.inner().set_body_limit(Some(10));
+    s.write("big", &big("x"));
+    let r = s.sync().await;
+    assert_eq!(failed_with(&r, FailClass::Item), ["big".to_owned()].into());
+    assert!(s.journal.uploads().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bulk_batches_the_server_refuses_as_too_large_are_split() {
+    let s = Site::new();
+    s.remote.inner().set_body_limit(Some(50));
+    for i in 0..10 {
+        s.write(&format!("f{i}"), "0123456789");
+    }
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    let log = s.remote.log();
+    // 100 bytes refused, then two batches of 50.
+    assert_eq!(count(&log, "bulk"), 3, "{log:?}");
+    assert_eq!(count(&log, "put"), 0, "{log:?}");
+    s.assert_in_sync();
+    // Later batches are made small enough from the start.
+    for i in 0..10 {
+        s.write(&format!("g{i}"), "0123456789");
+    }
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    assert_eq!(count(&s.remote.log()[log.len()..], "bulk"), 2);
+    s.assert_in_sync();
+}
+
+#[tokio::test]
+async fn a_file_too_large_for_one_request_goes_in_chunks() {
+    let s = Site::with_remote(MemRemote::default().without_bulk());
+    s.remote.inner().set_body_limit(Some(40));
+    // Below the chunked upload threshold (100).
+    s.write("f", &"x".repeat(90));
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    let log = s.remote.log();
+    assert_eq!(count(&log, "put"), 1, "{log:?}");
+    assert_eq!(count(&log, "chunk_finish"), 1, "{log:?}");
+    s.assert_in_sync();
+}
+
+/// An answer to a bulk upload that can't be read doesn't stop the run;
+/// the files are sent singly, and those that arrived are compared.
+#[tokio::test]
+async fn an_unreadable_bulk_answer_does_not_stop_the_run() {
+    let s = Site::new();
+    s.write("a", "a");
+    s.write("b", "b");
+    let base = s.remote.calls();
+    // Call 1 lists the root, call 2 is the bulk upload.
+    s.remote.inject(base + 2, Fault::BadAnswer);
+    let r = s.sync().await;
+    assert_eq!(s.remote.log()[usize::try_from(base).unwrap() + 1], "bulk");
+    let out = r.outcome.unwrap();
+    assert!(out.stopped.is_none(), "{out:#?}");
+    assert!(
+        out.failures().all(|(_, e)| e.class == FailClass::Changed),
+        "{out:#?}"
+    );
+    let r = s.settle().await;
+    assert!(r.plan.conflicts.is_empty());
+    s.assert_in_sync();
+}
+
+/// A move or a new folder whose answer was lost: the retry finds it done.
+#[tokio::test]
+async fn a_move_or_mkcol_whose_answer_was_lost_is_done() {
+    let s = Site::new();
+    s.write("a", "a");
+    s.settle().await;
+    std::fs::rename(s.path("a"), s.path("b")).unwrap();
+    let base = s.remote.calls();
+    // Call 1 lists the root, call 2 is the move.
+    s.remote.inject(base + 2, Fault::LoseAnswer);
+    let r = s.sync().await;
+    assert_eq!(s.remote.log()[usize::try_from(base).unwrap() + 1], "rename");
+    assert!(r.clean(), "{r:#?}");
+    assert!(s.journal.get(&p("b")).unwrap().is_some());
+    assert!(s.journal.get(&p("a")).unwrap().is_none());
+
+    std::fs::create_dir(s.path("d")).unwrap();
+    let base = s.remote.calls();
+    s.remote.inject(base + 2, Fault::LoseAnswer);
+    let r = s.sync().await;
+    assert_eq!(s.remote.log()[usize::try_from(base).unwrap() + 1], "mkdir");
+    assert!(r.clean(), "{r:#?}");
+    s.assert_in_sync();
+}
+
+/// A file changed in place while it's uploaded in chunks (same size, same
+/// time) isn't stored with the checksum of what it was before.
+#[tokio::test]
+async fn a_chunked_upload_checks_the_bytes_it_sent() {
+    let s = Site::new();
+    s.write("big", &big("one"));
+    let path = s.path("big");
+    let base = s.remote.calls();
+    // Hashed first, then (call 2) the session starts: change it there.
+    s.remote.before(base + 2, move || {
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, big("two")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    });
+    let r = s.sync().await;
+    assert_eq!(
+        s.remote.log()[usize::try_from(base).unwrap() + 1],
+        "chunk_start"
+    );
+    assert_eq!(
+        failed_with(&r, FailClass::Changed),
+        ["big".to_owned()].into()
+    );
+    assert_eq!(s.server_read("big"), None);
+    assert!(s.journal.uploads().unwrap().is_empty());
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    let server = s.remote.server();
+    let node = server.get(&p("big")).unwrap();
+    assert_eq!(node.content, big("two"));
+    assert_eq!(node.checksum, Some(testkit::checksum(&big("two"))));
+}
+
+/// A folder removed after the scan, before a download into it: changed,
+/// not an error.
+#[tokio::test]
+async fn a_download_into_a_folder_gone_since_the_scan_is_changed() {
+    use engine::remote::Remote;
+    let s = Site::new();
+    s.server_write("gone/x", "x");
+    let remote = s.remote.inner().stat(&p("gone/x")).await.unwrap();
+    let plan = engine::reconcile::Plan {
+        ops: vec![engine::reconcile::PlannedOp {
+            op: Op::Download {
+                path: p("gone/x"),
+                remote,
+                replace: None,
+            },
+            deps: vec![],
+        }],
+        ..Default::default()
+    };
+    let exec = Executor::new(&s.remote, &s.journal, &s.root, s.exec.clone());
+    let out = exec
+        .run(&plan, &BTreeSet::new(), &CancellationToken::new())
+        .await;
+    match &out.status[0] {
+        OpStatus::Failed(e) => assert_eq!(e.class, FailClass::Changed, "{e}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A same-size conflict whose server file has no checksum is compared by
+/// downloading it once; later runs use the staged copy of that version.
+#[tokio::test]
+async fn a_same_size_conflict_is_compared_with_its_staged_copy() {
+    let s = Site::new();
+    s.write("f", "mine");
+    s.server_write("f", "them");
+    let opts = SyncOptions {
+        conflict_stage: Some(s._tmp.path().join("stage")),
+        ..s.opts()
+    };
+    let r = s.run(&opts).await.unwrap().unwrap();
+    assert_eq!(r.plan.conflicts.len(), 1);
+    assert_eq!(r.compared, 1);
+    let before = s.remote.log().len();
+    let r = s.run(&opts).await.unwrap().unwrap();
+    assert_eq!(r.plan.conflicts.len(), 1);
+    assert_eq!(r.compared, 0);
+    assert_eq!(count(&s.remote.log()[before..], "get"), 0);
+    // A new server version is compared again.
+    s.server_write("f", "thee");
+    let r = s.run(&opts).await.unwrap().unwrap();
+    assert_eq!(r.plan.conflicts.len(), 1);
+    assert_eq!(r.compared, 1);
+    // And one equal to the local file isn't a conflict.
+    s.server_write("f", "mine");
+    let r = s.run(&opts).await.unwrap().unwrap();
+    assert!(r.plan.conflicts.is_empty(), "{:#?}", r.plan.conflicts);
+}

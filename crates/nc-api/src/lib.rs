@@ -33,6 +33,7 @@ pub use error::{Error, ErrorClass, Result};
 pub use ocs::{Capabilities, Quota, ServerInfo, ServerStatus, UserInfo};
 pub use push::{PushEvent, PushListener};
 pub use retry::{Backoff, RetryPolicy};
+pub use tls::{BadFingerprint, Fingerprint, refused_certificate, trust_certificate};
 
 /// Re-exported so callers can build request bodies without naming `reqwest`.
 pub use reqwest::Body;

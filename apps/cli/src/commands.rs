@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
-use engine::config::{self, Account, Config};
+use engine::config::{self, Account, Config, ConfigError};
+use engine::local_folder::FolderLock;
 use nc_api::dav::PutOptions;
 use nc_api::login::{self, LoginFlow};
 use nc_api::push::PushListener;
@@ -17,12 +18,33 @@ use sha1::{Digest, Sha1};
 use crate::{Command, Ctx, format};
 
 pub(crate) async fn run(ctx: &Ctx, command: Command, out: &mut impl Write) -> anyhow::Result<()> {
+    // Commands that change a sync folder hold its lock until they end.
+    let _lock = match &command {
+        Command::Daemon { local, .. }
+        | Command::Sync { local, .. }
+        | Command::Exclude { local, .. }
+        | Command::Include { local, .. }
+        | Command::Resolve { local, .. }
+        | Command::Adopt { local, .. } => Some(lock_folder(ctx, local)?),
+        _ => None,
+    };
     match command {
         Command::Login {
             server,
             user,
             no_browser,
-        } => login(ctx, &server, user.as_deref(), no_browser, out).await,
+            trust_certificate,
+        } => {
+            login(
+                ctx,
+                &server,
+                user.as_deref(),
+                no_browser,
+                trust_certificate,
+                out,
+            )
+            .await
+        }
         Command::Logout => logout(ctx, out).await,
         Command::Info => info(ctx, out).await,
         Command::Ls { path, long } => ls(&client(ctx).await?, &path, long, out).await,
@@ -166,6 +188,30 @@ pub(crate) fn load_config(ctx: &Ctx) -> anyhow::Result<Config> {
     Ok(Config::load(&ctx.dirs.config_file())?)
 }
 
+/// Change the config as it is on disk now: the app may have changed it
+/// since this command read it.
+fn update_config(ctx: &Ctx, f: impl FnOnce(&mut Config)) -> anyhow::Result<()> {
+    Config::update(&ctx.dirs.config_file(), |c| {
+        f(c);
+        Ok::<_, ConfigError>(())
+    })?;
+    Ok(())
+}
+
+/// The lock that keeps the app and other `bsync` commands from syncing
+/// `local` while this command does.
+pub(crate) fn lock_folder(ctx: &Ctx, local: &Path) -> anyhow::Result<FolderLock> {
+    FolderLock::try_acquire(&ctx.dirs.data, local)
+        .with_context(|| format!("locking {}", local.display()))?
+        .ok_or_else(|| {
+            anyhow!(
+                "another BetterSync process is syncing {} (the app, or another `bsync` \
+                 command); try again when it is done",
+                local.display()
+            )
+        })
+}
+
 /// The account selected with `--account`, or the only one there is.
 pub(crate) fn pick_account(ctx: &Ctx, cfg: &Config) -> anyhow::Result<Account> {
     match (&ctx.account, cfg.accounts.as_slice()) {
@@ -201,6 +247,7 @@ pub(crate) async fn client_for(ctx: &Ctx, account: &Account) -> anyhow::Result<C
         )
     })?;
     let server = nc_api::Url::parse(&account.server).context("server address in config")?;
+    account.trust_certificate();
     Ok(Client::new(
         &server,
         Credentials {
@@ -216,18 +263,48 @@ async fn login(
     server: &str,
     user: Option<&str>,
     no_browser: bool,
+    trust: Option<nc_api::Fingerprint>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     let typed_scheme = server.contains("://");
     let server = nc_api::client::normalize_server_url(server)?;
-    let status = ServerStatus::fetch(&server).await.with_context(|| {
+    let host = server.host_str().unwrap_or_default().to_owned();
+    // Certificates trusted before (logging in again), and the one given.
+    for account in &load_config(ctx)?.accounts {
+        account.trust_certificate();
+    }
+    if let Some(fp) = trust {
+        nc_api::trust_certificate(&host, fp);
+    }
+    let contacting = || {
         let hint = if typed_scheme {
             ""
         } else {
             " (https was assumed; for a plain-http test server, write http:// in front)"
         };
         format!("contacting {server}{hint}")
-    })?;
+    };
+    let mut trusted = trust;
+    let status = match ServerStatus::fetch(&server).await {
+        Err(e) if e.is_certificate() => {
+            let Some(fp) = nc_api::refused_certificate(&host) else {
+                return Err(e).with_context(contacting);
+            };
+            if trust.is_some() {
+                bail!(
+                    "{server} presented another certificate than the one given; its SHA-256 \
+                     fingerprint is {fp}"
+                );
+            }
+            ask_to_trust(&server, fp)?;
+            nc_api::trust_certificate(&host, fp);
+            trusted = Some(fp);
+            ServerStatus::fetch(&server)
+                .await
+                .with_context(contacting)?
+        }
+        r => r.with_context(contacting)?,
+    };
     status.check_available()?;
 
     let (server, creds) = match user {
@@ -256,7 +333,7 @@ async fn login(
 
     let (client, info) = Client::connect(&server, creds.clone()).await?;
     let server_str = client.server().to_string();
-    let mut cfg = load_config(ctx)?;
+    let cfg = load_config(ctx)?;
     let mut account = cfg
         .find_account(&server_str, &info.user.id)
         .cloned()
@@ -266,6 +343,7 @@ async fn login(
             login_name: String::new(),
             user_id: String::new(),
             display_name: String::new(),
+            trusted_certificate: None,
             folders: Vec::new(),
         });
     let previous = if account.login_name.is_empty() {
@@ -275,6 +353,9 @@ async fn login(
     };
     account.login_name = creds.login_name.clone();
     account.user_id = info.user.id.clone();
+    if trusted.is_some() {
+        account.trusted_certificate = trusted;
+    }
     account.display_name = info.user.display_name.clone();
 
     let (secrets, id, pw) = (
@@ -283,8 +364,14 @@ async fn login(
         creds.app_password.clone(),
     );
     blocking(move || secrets.set(&id, &pw)).await??;
-    cfg.upsert_account(account.clone());
-    cfg.save(&ctx.dirs.config_file())?;
+    update_config(ctx, |cfg| {
+        let mut account = account.clone();
+        // The folders as they are now (the app may have added one).
+        if let Some(now) = cfg.account(&account.id) {
+            account.folders = now.folders.clone();
+        }
+        cfg.upsert_account(account);
+    })?;
 
     // Logging in again replaces the old app password; revoke it on the server.
     if let Some(old) = previous
@@ -300,6 +387,32 @@ async fn login(
         info.user.display_name, info.user.id, info.capabilities.version.string
     )?;
     writeln!(out, "Account id: {}", account.id)?;
+    Ok(())
+}
+
+/// Show the refused certificate `fp` of `server` and ask whether to trust
+/// it; an error if not.
+fn ask_to_trust(server: &nc_api::Url, fp: nc_api::Fingerprint) -> anyhow::Result<()> {
+    let mut err = std::io::stderr().lock();
+    writeln!(
+        err,
+        "This computer doesn't trust the certificate of {server} (it may be \
+         self-signed).\nIts SHA-256 fingerprint is:\n\n  {fp}\n\nTrust it only if it's \
+         the same as the server's own certificate, which on the server shows:\n\n  \
+         openssl x509 -in CERTIFICATE.pem -noout -fingerprint -sha256\n"
+    )?;
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "the server's certificate isn't trusted; to trust it, log in with --trust-certificate {fp}"
+        );
+    }
+    write!(err, "Trust this certificate? [y/N] ")?;
+    err.flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if !matches!(line.trim(), "y" | "Y" | "yes") {
+        bail!("the server's certificate isn't trusted; not logged in");
+    }
     Ok(())
 }
 
@@ -320,8 +433,7 @@ fn read_password(user: &str) -> anyhow::Result<String> {
 }
 
 async fn logout(ctx: &Ctx, out: &mut impl Write) -> anyhow::Result<()> {
-    let mut cfg = load_config(ctx)?;
-    let account = pick_account(ctx, &cfg)?;
+    let account = pick_account(ctx, &load_config(ctx)?)?;
     match client_for(ctx, &account).await {
         Ok(client) => {
             if let Err(err) = client.revoke_app_password().await {
@@ -335,8 +447,9 @@ async fn logout(ctx: &Ctx, out: &mut impl Write) -> anyhow::Result<()> {
     }
     let (secrets, id) = (ctx.secrets.clone(), account.id.clone());
     blocking(move || secrets.delete(&id)).await??;
-    cfg.remove_account(&account.id);
-    cfg.save(&ctx.dirs.config_file())?;
+    update_config(ctx, |cfg| {
+        cfg.remove_account(&account.id);
+    })?;
     writeln!(
         out,
         "Logged out {} from {}.",
@@ -604,6 +717,7 @@ async fn put_chunked(client: &Client, f: &LocalFile, chunk_size: u64) -> anyhow:
             mtime: f.mtime,
             checksum: Some(checksum),
             if_match: None,
+            create_only: false,
         })
         .await?;
     Ok(())

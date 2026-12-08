@@ -75,7 +75,9 @@ pub struct ExecOptions {
     /// Files larger than this are uploaded in chunks.
     pub chunk_threshold: u64,
     /// Chunk size to start with, and the smallest (raised for very large
-    /// files to stay within the server's chunk count limit).
+    /// files to stay within the server's chunk count limit). Chunks the
+    /// server refuses as too large (413) shrink below it, down to
+    /// [`MIN_CHUNK_SIZE`].
     pub chunk_size: u64,
     /// The largest chunk size. Chunks grow towards it as fast uploads
     /// show they would take [`CHUNK_TARGET`] or less (docs/PLAN.md §3.4).
@@ -117,9 +119,13 @@ impl Default for ExecOptions {
 pub const CHUNK_TARGET: Duration = Duration::from_secs(10);
 
 /// The upload rate of one connection, in bytes per second, as measured on
-/// whole chunks (a moving average).
+/// whole chunks (a moving average), and the largest request body the
+/// server is known to take.
 #[derive(Debug, Default)]
-pub struct ChunkRate(std::sync::Mutex<Option<f64>>);
+pub struct ChunkRate {
+    rate: std::sync::Mutex<Option<f64>>,
+    limit: std::sync::Mutex<Option<u64>>,
+}
 
 impl ChunkRate {
     /// A chunk of `bytes` took `took` to send.
@@ -127,7 +133,7 @@ impl ChunkRate {
         #[allow(clippy::cast_precision_loss)]
         let rate = bytes as f64 / took.as_secs_f64().max(1e-3);
         let mut avg = self
-            .0
+            .rate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *avg = Some(avg.map_or(rate, |a| a * 0.7 + rate * 0.3));
@@ -136,11 +142,34 @@ impl ChunkRate {
     /// The rate so far, if any chunk was measured.
     pub fn get(&self) -> Option<f64> {
         *self
-            .0
+            .rate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A request body of `bytes` was refused as too large (413, usually
+    /// from a proxy): from now on, send at most half that per request.
+    pub fn too_large(&self, bytes: u64) {
+        let mut limit = self
+            .limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let half = (bytes / 2).max(1);
+        *limit = Some(limit.map_or(half, |l| l.min(half)));
+    }
+
+    /// The most bytes to send in one request, if a 413 said.
+    pub fn limit(&self) -> Option<u64> {
+        *self
+            .limit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
+
+/// Chunks don't shrink below this (or the configured chunk size, if
+/// smaller) when the server refuses them as too large.
+pub const MIN_CHUNK_SIZE: u64 = 1 << 20;
 
 /// The chunk size for a new upload: what takes [`CHUNK_TARGET`] at `rate`,
 /// in whole MiB above one, between `min` and `max` (`min` with no rate yet).
@@ -210,6 +239,8 @@ pub struct ExecError {
     /// The server said the item is locked (423): who holds the lock is
     /// looked up for the message.
     locked: bool,
+    /// The server refused the request body as too large (413).
+    too_large: bool,
 }
 
 impl ExecError {
@@ -218,6 +249,7 @@ impl ExecError {
             class,
             message: message.into(),
             locked: false,
+            too_large: false,
         }
     }
 
@@ -301,6 +333,9 @@ pub enum Event {
     Started {
         /// Index in the plan.
         op: usize,
+        /// Sent with other small files in one bulk upload: no progress
+        /// until the server answers for the whole batch.
+        batched: bool,
     },
     /// Bytes transferred so far by a running op.
     Progress {
@@ -389,10 +424,7 @@ impl<'a, R: Remote> Executor<'a, R> {
     }
 
     fn local(&self, p: &SyncPath) -> PathBuf {
-        match self.local_names.get(p) {
-            Some(rel) => self.root.join(rel),
-            None => p.to_local(&self.root),
-        }
+        local_path(&self.root, &self.local_names, p)
     }
 
     /// Run `plan`. Ops in `held` (and the ops that depend on them) aren't
@@ -452,18 +484,27 @@ impl<'a, R: Remote> Executor<'a, R> {
                     }
                     match lane(op) {
                         Lane::Journal => {
-                            self.emit(Event::Started { op: i });
+                            self.emit(Event::Started {
+                                op: i,
+                                batched: false,
+                            });
                             running.push(self.single(i, op, Lane::Journal));
                         }
                         Lane::Transfer if self.bulk_eligible(op) => bulk.push(i),
                         Lane::Transfer if transfers < self.opts.transfers.max(1) => {
                             transfers += 1;
-                            self.emit(Event::Started { op: i });
+                            self.emit(Event::Started {
+                                op: i,
+                                batched: false,
+                            });
                             running.push(self.single(i, op, Lane::Transfer));
                         }
                         Lane::Meta if metadata < self.opts.metadata.max(1) => {
                             metadata += 1;
-                            self.emit(Event::Started { op: i });
+                            self.emit(Event::Started {
+                                op: i,
+                                batched: false,
+                            });
                             running.push(self.single(i, op, Lane::Meta));
                         }
                         _ => deferred.push_back(i),
@@ -479,7 +520,10 @@ impl<'a, R: Remote> Executor<'a, R> {
                     transfers += 1;
                     bulks += 1;
                     for &i in &batch {
-                        self.emit(Event::Started { op: i });
+                        self.emit(Event::Started {
+                            op: i,
+                            batched: true,
+                        });
                     }
                     running.push(self.bulk_upload(plan, batch).boxed());
                 }
@@ -600,11 +644,19 @@ impl<'a, R: Remote> Executor<'a, R> {
                 local,
                 if_match,
             } => {
-                if local.size > self.opts.chunk_threshold {
-                    self.upload_chunked(i, path, local, if_match.as_deref())
-                        .await
-                } else {
-                    self.upload(path, local, if_match.as_deref()).await
+                let if_match = if_match.as_deref();
+                let limit = self.opts.chunk_rate.limit();
+                if local.size > self.opts.chunk_threshold || limit.is_some_and(|l| local.size > l) {
+                    return self.upload_chunked(i, path, local, if_match).await;
+                }
+                match self.upload(path, local, if_match).await {
+                    // Too large for a proxy in front of the server: send
+                    // it in smaller pieces.
+                    Err(e) if e.too_large && local.size > self.min_chunk_size() => {
+                        self.opts.chunk_rate.too_large(local.size);
+                        self.upload_chunked(i, path, local, if_match).await
+                    }
+                    r => r,
                 }
             }
             Op::Download {
@@ -621,11 +673,29 @@ impl<'a, R: Remote> Executor<'a, R> {
                 self.move_journal(journal.as_ref()).await
             }
             Op::MoveRemote { from, to, journal } => {
-                self.retry("move", || self.remote.rename(from, to))
-                    .await
-                    .map_err(|e| {
-                        remote_error(&format!("moving {from} to {to}"), &e, &[404, 409, 412])
-                    })?;
+                let tries = std::sync::atomic::AtomicU32::new(0);
+                let moved = self
+                    .retry("move", || {
+                        tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.remote.rename(from, to)
+                    })
+                    .await;
+                match moved {
+                    Ok(()) => {}
+                    // A retry after an attempt whose answer was lost: that
+                    // attempt may have done it.
+                    Err(e)
+                        if tries.into_inner() > 1
+                            && matches!(e.status(), Some(404 | 412))
+                            && self.moved_anyway(from, to, journal.as_ref()).await => {}
+                    Err(e) => {
+                        return Err(remote_error(
+                            &format!("moving {from} to {to}"),
+                            &e,
+                            &[404, 409, 412],
+                        ));
+                    }
+                }
                 self.move_journal(journal.as_ref()).await
             }
             Op::DeleteLocal {
@@ -658,6 +728,28 @@ impl<'a, R: Remote> Executor<'a, R> {
             .write(ops)
             .await
             .map_err(|e| ExecError::new(FailClass::Fatal, format!("writing the journal: {e}")))
+    }
+
+    /// After a failed retry of a move: whether an earlier attempt did it.
+    /// The source must be gone, and the target there (the same item, if
+    /// the journal knows its file id).
+    async fn moved_anyway(
+        &self,
+        from: &SyncPath,
+        to: &SyncPath,
+        journal: Option<&(SyncPath, SyncPath)>,
+    ) -> bool {
+        if !matches!(self.remote.stat(from).await, Err(e) if e.status() == Some(404)) {
+            return false;
+        }
+        let Ok(now) = self.remote.stat(to).await else {
+            return false;
+        };
+        let known = journal
+            .and_then(|(f, _)| self.journal.get(f).ok().flatten())
+            .and_then(|i| i.remote)
+            .map(|r| r.file_id);
+        known.is_none_or(|id| id == now.file_id)
     }
 
     async fn move_journal(
@@ -725,10 +817,20 @@ impl<'a, R: Remote> Executor<'a, R> {
             }
         })
         .await?;
-        let stored = self
-            .retry("mkcol", || self.remote.mkdir(path))
-            .await
-            .map_err(|e| remote_error(&format!("creating {path}"), &e, &[405, 409]))?;
+        let stored = match self.retry("mkcol", || self.remote.mkdir(path)).await {
+            Ok(s) => s,
+            // Already a folder: made by an attempt whose answer was lost,
+            // or by someone else. Either way, it's the folder wanted.
+            Err(e) if e.status() == Some(405) => match self.remote.stat(path).await {
+                Ok(now) if now.kind == Kind::Dir => Stored {
+                    etag: String::new(),
+                    file_id: now.file_id,
+                    mtime: now.mtime,
+                },
+                _ => return Err(remote_error(&format!("creating {path}"), &e, &[405, 409])),
+            },
+            Err(e) => return Err(remote_error(&format!("creating {path}"), &e, &[405, 409])),
+        };
         self.commit(vec![journal::Op::Put(Item {
             path: path.clone(),
             kind: Kind::Dir,
@@ -769,8 +871,23 @@ impl<'a, R: Remote> Executor<'a, R> {
         let guard = (local.size, local.mtime_ns);
         let (data, state) = blocking(move || read_stable(&file, guard)).await?;
         let checksum = sha1_hex(&data);
+        let mtime = local.mtime_ns.div_euclid(1_000_000_000);
+        self.put_file(path, data, state, checksum, mtime, if_match)
+            .await
+    }
+
+    /// Send a file read already in one `PUT`, and record it.
+    async fn put_file(
+        &self,
+        path: &SyncPath,
+        data: Bytes,
+        state: LocalState,
+        checksum: String,
+        mtime: i64,
+        if_match: Option<&str>,
+    ) -> Result<Moved, ExecError> {
         let args = PutArgs {
-            mtime: local.mtime_ns.div_euclid(1_000_000_000),
+            mtime,
             checksum: checksum.clone(),
             if_match: if_match.map(str::to_owned),
         };
@@ -857,37 +974,99 @@ impl<'a, R: Remote> Executor<'a, R> {
         if files.is_empty() {
             return (Lane::Bulk, results);
         }
-        match self.retry("bulk upload", || self.remote.bulk(&files)).await {
-            Ok(stored) => {
-                for ((f, (i, state, checksum)), s) in files.iter().zip(meta).zip(stored) {
-                    let size = f.data.len() as u64;
-                    let r = match s {
-                        Ok(stored) => self
-                            .record_upload(&f.path, state, &stored, size, checksum, vec![])
-                            .await
-                            .map(|()| (size, 0)),
-                        // A file locked on the server is busy, not broken.
-                        Err(msg) if msg.to_ascii_lowercase().contains("locked") => {
-                            Err(ExecError::new(
-                                FailClass::Transient,
-                                format!("uploading {}: {msg}", f.path),
-                            )
-                            .locked())
-                        }
-                        Err(msg) => Err(ExecError::new(
-                            FailClass::Item,
-                            format!("uploading {}: {msg}", f.path),
-                        )),
-                    };
-                    results.push((i, r));
+        // Batches within the largest request the server is known to take;
+        // a batch it refuses as too large is split in two.
+        let mut todo: Vec<(std::ops::Range<usize>, bool)> = split_by_size(
+            &files
+                .iter()
+                .map(|f| f.data.len() as u64)
+                .collect::<Vec<_>>(),
+            self.opts.chunk_rate.limit(),
+        )
+        .into_iter()
+        .rev()
+        .map(|r| (r, false))
+        .collect();
+        while let Some((range, alone)) = todo.pop() {
+            let batch = &files[range.clone()];
+            if alone {
+                // One at a time, with a plain PUT.
+                for (f, (i, state, checksum)) in batch.iter().zip(&meta[range.clone()]) {
+                    let r = self
+                        .put_file(
+                            &f.path,
+                            f.data.clone(),
+                            *state,
+                            checksum.clone(),
+                            f.mtime,
+                            None,
+                        )
+                        .await;
+                    results.push((*i, r));
                 }
+                continue;
             }
-            Err(e) => {
-                let err = remote_error("bulk upload", &e, &[]);
-                results.extend(meta.into_iter().map(|(i, ..)| (i, Err(err.clone()))));
+            match self.retry("bulk upload", || self.remote.bulk(batch)).await {
+                Ok(stored) => {
+                    for ((f, (i, state, checksum)), s) in
+                        batch.iter().zip(&meta[range.clone()]).zip(stored)
+                    {
+                        let size = f.data.len() as u64;
+                        let r = match s {
+                            Ok(stored) => self
+                                .record_upload(
+                                    &f.path,
+                                    *state,
+                                    &stored,
+                                    size,
+                                    checksum.clone(),
+                                    vec![],
+                                )
+                                .await
+                                .map(|()| (size, 0)),
+                            // A file locked on the server is busy, not broken.
+                            Err(msg) if msg.to_ascii_lowercase().contains("locked") => {
+                                Err(ExecError::new(
+                                    FailClass::Transient,
+                                    format!("uploading {}: {msg}", f.path),
+                                )
+                                .locked())
+                            }
+                            Err(msg) => Err(ExecError::new(
+                                FailClass::Item,
+                                format!("uploading {}: {msg}", f.path),
+                            )),
+                        };
+                        results.push((*i, r));
+                    }
+                }
+                Err(e) if e.is_too_large() && range.len() > 1 => {
+                    let bytes = batch.iter().map(|f| f.data.len() as u64).sum();
+                    self.opts.chunk_rate.too_large(bytes);
+                    let mid = range.start + range.len() / 2;
+                    todo.push((mid..range.end, false));
+                    todo.push((range.start..mid, false));
+                }
+                // Too large even alone, or an answer that can't be read
+                // (the files may have arrived or not): send them singly.
+                // A file that did arrive fails its create-only PUT, and the
+                // next run compares it.
+                Err(e) if e.is_too_large() || matches!(e, nc_api::Error::InvalidResponse(_)) => {
+                    tracing::warn!("bulk upload: {e}; sending the files one by one");
+                    todo.push((range, true));
+                }
+                Err(e) => {
+                    let err = remote_error("bulk upload", &e, &[]);
+                    results.extend(meta[range].iter().map(|(i, ..)| (*i, Err(err.clone()))));
+                }
             }
         }
         (Lane::Bulk, results)
+    }
+
+    /// The smallest chunk size a 413 can shrink chunks to.
+    fn min_chunk_size(&self) -> u64 {
+        self.opts.chunk_size.clamp(1, MIN_CHUNK_SIZE)
     }
 
     fn chunk_size_for(&self, size: u64) -> u64 {
@@ -896,7 +1075,9 @@ impl<'a, R: Remote> Executor<'a, R> {
             self.opts.chunk_size.max(1),
             self.opts.max_chunk_size,
         )
-        .max(size.div_ceil(u64::from(nc_api::upload::MAX_CHUNKS as u32)))
+        .min(self.opts.chunk_rate.limit().unwrap_or(u64::MAX))
+        .max(self.min_chunk_size())
+        .max(size.div_ceil(nc_api::upload::MAX_CHUNKS))
     }
 
     async fn upload_chunked(
@@ -932,116 +1113,38 @@ impl<'a, R: Remote> Executor<'a, R> {
         }
         let checksum = hashed.checksum;
 
-        // Resume a session from an earlier run if it's for this content.
-        let mut resumed = None;
-        if let Some(u) = self.journal.upload(path).map_err(journal_error)? {
-            let s = ChunkSession {
-                id: u.upload_id.clone(),
-                path: path.clone(),
-                total_len: u.total_len,
-                chunk_size: u.chunk_size,
-            };
-            let same = u.total_len == local.size
-                && u.local_mtime_ns == local.mtime_ns
-                && u.checksum.as_deref() == Some(checksum.as_str());
-            if same
-                && let Ok(done) = self
-                    .retry("chunk list", || self.remote.chunk_done(&s))
-                    .await
-            {
-                tracing::info!(path = %path, done = done.len(), of = s.chunk_count(), "resuming upload");
-                resumed = Some((s, done));
-            } else {
-                let _ = self.remote.chunk_abort(&s).await;
-                self.commit(vec![journal::Op::RemoveUpload(path.clone())])
-                    .await?;
-            }
-        }
-        let (session, done) = match resumed {
-            Some(r) => r,
-            None => {
-                let chunk_size = self.chunk_size_for(local.size);
-                let s = self
-                    .retry("chunk start", || {
-                        self.remote.chunk_start(path, local.size, chunk_size)
-                    })
-                    .await
-                    .map_err(|e| remote_error(&format!("uploading {path}"), &e, &[]))?;
-                self.commit(vec![journal::Op::PutUpload(Upload {
-                    path: path.clone(),
-                    upload_id: s.id.clone(),
-                    total_len: s.total_len,
-                    chunk_size: s.chunk_size,
-                    local_mtime_ns: local.mtime_ns,
-                    checksum: Some(checksum.clone()),
-                    started_at: unix_now(),
-                })])
-                .await?;
-                (s, Vec::new())
+        let (session, sent) = loop {
+            let (session, done) = self.chunk_session(path, local, &checksum).await?;
+            match self.send_chunks(i, &file, &session, &done).await {
+                Ok(sent) => break (session, sent),
+                // Chunks too large for a proxy in front of the server:
+                // start again with smaller ones, down to a floor.
+                Err(e) if e.too_large => {
+                    self.drop_session(&session).await?;
+                    self.opts.chunk_rate.too_large(session.chunk_size);
+                    if self.chunk_size_for(local.size) >= session.chunk_size {
+                        return Err(ExecError::new(
+                            FailClass::Item,
+                            format!(
+                                "uploading {path}: the server refuses requests of {} bytes",
+                                session.chunk_size
+                            ),
+                        ));
+                    }
+                    tracing::info!(path = %path, chunk_size = session.chunk_size, "chunks too large; trying smaller ones");
+                }
+                Err(e) => return Err(e),
             }
         };
 
-        let total = session.total_len;
-        let confirmed = std::sync::atomic::AtomicU64::new(
-            done.iter()
-                .map(|&c| {
-                    let r = session.chunk_range(c);
-                    r.end - r.start
-                })
-                .sum(),
-        );
-        let todo: Vec<u32> = (1..=session.chunk_count())
-            .filter(|c| !done.contains(c))
-            .collect();
-        futures::stream::iter(todo)
-            .map(|index| {
-                let (file, session, confirmed) = (&file, &session, &confirmed);
-                async move {
-                    let range = session.chunk_range(index);
-                    let f = file.clone();
-                    let r = range.clone();
-                    let data = blocking(move || read_range(&f, r)).await?;
-                    let started = std::time::Instant::now();
-                    self.retry("chunk upload", || {
-                        self.remote.chunk_put(session, index, data.clone())
-                    })
-                    .await
-                    .map_err(|e| remote_error(&format!("uploading {}", session.path), &e, &[]))?;
-                    // Only whole chunks: the last one is often short.
-                    if range.end - range.start == session.chunk_size {
-                        self.opts
-                            .chunk_rate
-                            .note(session.chunk_size, started.elapsed());
-                    }
-                    let now = confirmed.fetch_add(
-                        range.end - range.start,
-                        std::sync::atomic::Ordering::Relaxed,
-                    ) + (range.end - range.start);
-                    self.emit(Event::Progress {
-                        op: i,
-                        done: now,
-                        total,
-                    });
-                    Ok::<(), ExecError>(())
-                }
-            })
-            .buffer_unordered(chunks_at_once(
-                session.chunk_size,
-                self.opts.chunk_memory,
-                self.opts.parallel_chunks,
-            ))
-            .try_collect::<()>()
-            .await?;
-
-        // The file must not have changed while it was sent.
+        // The file must not have changed while it was sent: the same size
+        // and time, and the bytes read for sending the ones hashed first.
         let state = {
             let file = file.clone();
             blocking(move || local_state(&file)).await?
         };
-        if state.size != local.size || state.mtime_ns != local.mtime_ns {
-            let _ = self.remote.chunk_abort(&session).await;
-            self.commit(vec![journal::Op::RemoveUpload(path.clone())])
-                .await?;
+        if state.size != local.size || state.mtime_ns != local.mtime_ns || sent != checksum {
+            self.drop_session(&session).await?;
             return Err(ExecError::changed(format!(
                 "{} changed during the upload",
                 file.display()
@@ -1052,6 +1155,7 @@ impl<'a, R: Remote> Executor<'a, R> {
             checksum: checksum.clone(),
             if_match: if_match.map(str::to_owned),
         };
+        let total = session.total_len;
         let stored = match self
             .retry("chunk finish", || self.remote.chunk_finish(&session, &args))
             .await
@@ -1063,9 +1167,7 @@ impl<'a, R: Remote> Executor<'a, R> {
                 } else {
                     let err = remote_error(&format!("uploading {path}"), &e, &[404, 409, 412]);
                     if err.class != FailClass::Transient {
-                        let _ = self.remote.chunk_abort(&session).await;
-                        self.commit(vec![journal::Op::RemoveUpload(path.clone())])
-                            .await?;
+                        self.drop_session(&session).await?;
                     }
                     return Err(err);
                 }
@@ -1083,6 +1185,147 @@ impl<'a, R: Remote> Executor<'a, R> {
         Ok((total, 0))
     }
 
+    /// The session to upload `path` with, and the chunks it has already: one
+    /// from an earlier run if it's for this content, else a new one.
+    async fn chunk_session(
+        &self,
+        path: &SyncPath,
+        local: &LocalItem,
+        checksum: &str,
+    ) -> Result<(ChunkSession, Vec<u32>), ExecError> {
+        if let Some(u) = self.journal.upload(path).map_err(journal_error)? {
+            let s = ChunkSession {
+                id: u.upload_id.clone(),
+                path: path.clone(),
+                total_len: u.total_len,
+                chunk_size: u.chunk_size,
+            };
+            let same = u.total_len == local.size
+                && u.local_mtime_ns == local.mtime_ns
+                && u.checksum.as_deref() == Some(checksum)
+                && u.chunk_size > 0
+                // Not with chunks larger than the server takes.
+                && self
+                    .opts
+                    .chunk_rate
+                    .limit()
+                    .is_none_or(|l| u.chunk_size <= l);
+            if same
+                && let Ok(done) = self
+                    .retry("chunk list", || self.remote.chunk_done(&s))
+                    .await
+            {
+                tracing::info!(path = %path, done = done.len(), of = s.chunk_count(), "resuming upload");
+                return Ok((s, done));
+            }
+            self.drop_session(&s).await?;
+        }
+        let chunk_size = self.chunk_size_for(local.size);
+        let s = self
+            .retry("chunk start", || {
+                self.remote.chunk_start(path, local.size, chunk_size)
+            })
+            .await
+            .map_err(|e| remote_error(&format!("uploading {path}"), &e, &[]))?;
+        self.commit(vec![journal::Op::PutUpload(Upload {
+            path: path.clone(),
+            upload_id: s.id.clone(),
+            total_len: s.total_len,
+            chunk_size: s.chunk_size,
+            local_mtime_ns: local.mtime_ns,
+            checksum: Some(checksum.to_owned()),
+            started_at: unix_now(),
+        })])
+        .await?;
+        Ok((s, Vec::new()))
+    }
+
+    /// Throw a session away, on the server and in the journal.
+    async fn drop_session(&self, session: &ChunkSession) -> Result<(), ExecError> {
+        let _ = self.remote.chunk_abort(session).await;
+        self.commit(vec![journal::Op::RemoveUpload(session.path.clone())])
+            .await
+    }
+
+    /// Send the chunks the server doesn't have yet. Every chunk is read in
+    /// order, those the server has too, and hashed as read: returns the
+    /// checksum of the bytes the server ends up with.
+    async fn send_chunks(
+        &self,
+        i: usize,
+        file: &Path,
+        session: &ChunkSession,
+        done: &[u32],
+    ) -> Result<String, ExecError> {
+        let total = session.total_len;
+        let confirmed = std::sync::atomic::AtomicU64::new(
+            done.iter()
+                .map(|&c| {
+                    let r = session.chunk_range(c);
+                    r.end - r.start
+                })
+                .sum(),
+        );
+        let hasher = std::sync::Arc::new(std::sync::Mutex::new(Sha1::new()));
+        let confirmed = &confirmed;
+        futures::stream::iter(1..=session.chunk_count())
+            // One read at a time, in order, so the hash is of the file.
+            .then(|index| {
+                let (f, range, hasher) =
+                    (file.to_owned(), session.chunk_range(index), hasher.clone());
+                let skip = done.contains(&index);
+                blocking(move || {
+                    let data = read_range(&f, range)?;
+                    hasher
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .update(&data);
+                    Ok((!skip).then_some((index, data)))
+                })
+                .boxed()
+            })
+            .boxed()
+            .try_filter_map(futures::future::ok)
+            .map_ok(|(index, data)| async move {
+                let range = session.chunk_range(index);
+                let started = std::time::Instant::now();
+                self.retry("chunk upload", || {
+                    self.remote.chunk_put(session, index, data.clone())
+                })
+                .await
+                .map_err(|e| remote_error(&format!("uploading {}", session.path), &e, &[]))?;
+                // Only whole chunks: the last one is often short.
+                if range.end - range.start == session.chunk_size {
+                    self.opts
+                        .chunk_rate
+                        .note(session.chunk_size, started.elapsed());
+                }
+                let now = confirmed.fetch_add(
+                    range.end - range.start,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) + (range.end - range.start);
+                self.emit(Event::Progress {
+                    op: i,
+                    done: now,
+                    total,
+                });
+                Ok::<(), ExecError>(())
+            })
+            .try_buffer_unordered(chunks_at_once(
+                session.chunk_size,
+                self.opts.chunk_memory,
+                self.opts.parallel_chunks,
+            ))
+            .try_collect::<()>()
+            .await?;
+        let sum = hasher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .finalize();
+        Ok(format!("SHA1:{}", hex::encode(sum)))
+    }
+
     async fn download(
         &self,
         i: usize,
@@ -1098,16 +1341,14 @@ impl<'a, R: Remote> Executor<'a, R> {
             .join(&temp_name)
             .map_err(|e| ExecError::new(FailClass::Item, e.to_string()))?;
         let temp = target.with_file_name(&temp_name);
+        // Removes the temporary file when the download fails, and when it's
+        // dropped half way (the run was cancelled).
+        let guard = TempFile(Some(temp.clone()));
         let result = self
             .download_into(i, path, remote, replace, &target, &temp, &temp_rel)
             .await;
-        if result.is_err() {
-            let t = temp.clone();
-            let _ = blocking(move || {
-                let _ = std::fs::remove_file(&t);
-                Ok(())
-            })
-            .await;
+        if result.is_ok() {
+            guard.keep();
         }
         result
     }
@@ -1286,7 +1527,9 @@ impl<'a, R: Remote> Executor<'a, R> {
                 let same = known.get(&child.path).is_some_and(|k| {
                     k.kind == child.kind
                         && (child.kind == Kind::Dir
-                            || k.remote.as_ref().is_some_and(|r| r.etag == child.etag))
+                            || k.remote
+                                .as_ref()
+                                .is_some_and(|r| r.etag == child.etag && r.size == child.size))
                 });
                 if !same {
                     return Err(ExecError::changed(format!(
@@ -1390,6 +1633,9 @@ fn remote_error(what: &str, e: &nc_api::Error, changed: &[u16]) -> ExecError {
     }
     let class = match e.status() {
         _ if e.is_disk_full() => FailClass::DiskFull,
+        // Local file trouble during a transfer (a folder removed since the
+        // scan, a file cut short): the next run sees what changed.
+        _ if matches!(e, nc_api::Error::Io(io) if changed_on_disk(io)) => FailClass::Changed,
         _ if e.is_quota_exceeded() => FailClass::QuotaFull,
         Some(s) if changed.contains(&s) || s == 412 => FailClass::Changed,
         _ => match e.class() {
@@ -1399,8 +1645,51 @@ fn remote_error(what: &str, e: &nc_api::Error, changed: &[u16]) -> ExecError {
             nc_api::ErrorClass::Fatal => FailClass::Fatal,
         },
     };
-    let err = ExecError::new(class, format!("{what}: {e}"));
+    let mut err = ExecError::new(class, format!("{what}: {e}"));
+    err.too_large = e.is_too_large();
     if e.is_locked() { err.locked() } else { err }
+}
+
+/// Split files of these sizes into runs of at most `limit` bytes each (a
+/// file larger than that alone). One run without a limit.
+fn split_by_size(sizes: &[u64], limit: Option<u64>) -> Vec<std::ops::Range<usize>> {
+    let Some(limit) = limit else {
+        return std::iter::once(0..sizes.len()).collect();
+    };
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0, 0u64);
+    for (i, &size) in sizes.iter().enumerate() {
+        if i > start && bytes.saturating_add(size) > limit {
+            out.push(start..i);
+            (start, bytes) = (i, 0);
+        }
+        bytes = bytes.saturating_add(size);
+    }
+    if start < sizes.len() {
+        out.push(start..sizes.len());
+    }
+    out
+}
+
+/// Where `path` is on disk: below the on-disk name of its nearest
+/// ancestor (or itself) in `names`, the names that aren't NFC on disk;
+/// else at its NFC path. A new item in a folder whose name isn't NFC on
+/// disk goes into that folder.
+pub(crate) fn local_path(
+    root: &Path,
+    names: &HashMap<SyncPath, PathBuf>,
+    path: &SyncPath,
+) -> PathBuf {
+    let mut cur = Some(path.clone());
+    while let Some(p) = cur.filter(|p| !p.is_root() && !names.is_empty()) {
+        if let Some(rel) = names.get(&p) {
+            let mut out = root.join(rel);
+            out.extend(path.segments().skip(p.depth()));
+            return out;
+        }
+        cur = p.parent();
+    }
+    path.to_local(root)
 }
 
 /// Chunks of `chunk_size` sent at a time within `memory`, at most `most`.
@@ -1422,15 +1711,26 @@ fn server_path(op: &Op) -> Option<&SyncPath> {
 }
 
 fn io_error(what: &str, path: &Path, e: &io::Error) -> ExecError {
-    let class = match e.kind() {
-        // The plan's view of the disk is out of date.
-        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory => {
-            FailClass::Changed
-        }
-        _ if nc_api::error::is_disk_full(e) => FailClass::DiskFull,
-        _ => FailClass::Item,
+    let class = if changed_on_disk(e) {
+        FailClass::Changed
+    } else if nc_api::error::is_disk_full(e) {
+        FailClass::DiskFull
+    } else {
+        FailClass::Item
     };
     ExecError::new(class, format!("{what} {}: {e}", path.display()))
+}
+
+/// The plan's view of the disk is out of date: something is gone, or there
+/// already, or a file got shorter while it was read.
+fn changed_on_disk(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::AlreadyExists
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::UnexpectedEof
+    )
 }
 
 fn local_state(path: &Path) -> Result<LocalState, ExecError> {
@@ -1486,7 +1786,33 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// A download's temporary file: removed when this is dropped, unless kept.
+struct TempFile(Option<PathBuf>);
+
+impl TempFile {
+    /// It was renamed into place, or recorded for [`recover`].
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Whether `name` is one of the executor's temporary download files.
+pub(crate) fn is_temp_name(name: &str) -> bool {
+    name.strip_prefix(".~bsync-")
+        .and_then(|r| r.strip_suffix(".part"))
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Put a finished download in place, if the target is still as planned.
+/// A file it replaces keeps its permissions (Unix).
 fn place(temp: &Path, target: &Path, replace: Option<LocalGuard>) -> Result<(), ExecError> {
     match replace {
         None => {
@@ -1499,6 +1825,14 @@ fn place(temp: &Path, target: &Path, replace: Option<LocalGuard>) -> Result<(), 
                     "{} changed since the scan",
                     target.display()
                 )));
+            }
+            #[cfg(unix)]
+            {
+                let perms = std::fs::symlink_metadata(target)
+                    .map_err(|e| io_error("reading", target, &e))?
+                    .permissions();
+                std::fs::set_permissions(temp, perms)
+                    .map_err(|e| io_error("setting the permissions of", temp, &e))?;
             }
             std::fs::rename(temp, target).map_err(|e| io_error("saving", target, &e))?;
         }
@@ -1598,7 +1932,7 @@ pub fn recover(journal: &Journal, root: &Path) -> Result<usize, journal::Error> 
     let pending = journal.pending_downloads()?;
     let mut ops = Vec::new();
     for p in &pending {
-        let target = p.item.path.to_local(root);
+        let target = crate::local::find_on_disk(root, &p.item.path);
         let placed = local_state(&target)
             .ok()
             .zip(p.item.local.as_ref())
@@ -1607,7 +1941,7 @@ pub fn recover(journal: &Journal, root: &Path) -> Result<usize, journal::Error> 
             tracing::info!(path = %p.item.path, "recording a download from an interrupted run");
             ops.push(journal::Op::Put(p.item.clone()));
         } else {
-            let _ = std::fs::remove_file(p.temp.to_local(root));
+            let _ = std::fs::remove_file(crate::local::find_on_disk(root, &p.temp));
         }
         ops.push(journal::Op::RemovePendingDownload(p.item.path.clone()));
     }
@@ -1719,6 +2053,108 @@ mod tests {
         assert_eq!(chunks_at_once(32 * mib, 64 * mib, 3), 2);
         assert_eq!(chunks_at_once(64 * mib, 64 * mib, 3), 1);
         assert_eq!(chunks_at_once(100 * mib, 64 * mib, 3), 1);
+    }
+
+    #[test]
+    fn new_items_go_into_folders_as_named_on_disk() {
+        let root = Path::new("/r");
+        let p = |s: &str| SyncPath::new(s).unwrap();
+        // "Café" stored decomposed (NFD) on disk.
+        let nfd = "Cafe\u{301}";
+        let names: HashMap<SyncPath, PathBuf> = [
+            (p("Café"), PathBuf::from(nfd)),
+            (p("Café/old.txt"), Path::new(nfd).join("old.txt")),
+        ]
+        .into();
+        assert_eq!(
+            local_path(root, &names, &p("Café/old.txt")),
+            root.join(nfd).join("old.txt")
+        );
+        // New below it: in the folder as it is on disk.
+        assert_eq!(
+            local_path(root, &names, &p("Café/new.txt")),
+            root.join(nfd).join("new.txt")
+        );
+        assert_eq!(
+            local_path(root, &names, &p("Café/sub/deep.txt")),
+            root.join(nfd).join("sub").join("deep.txt")
+        );
+        assert_eq!(local_path(root, &names, &p("Café")), root.join(nfd));
+        // Elsewhere: the NFC path.
+        assert_eq!(
+            local_path(root, &names, &p("other/x")),
+            root.join("other").join("x")
+        );
+        assert_eq!(
+            local_path(root, &HashMap::new(), &p("Café/new.txt")),
+            p("Café/new.txt").to_local(root)
+        );
+    }
+
+    #[test]
+    fn requests_too_large_are_split_and_shrunk() {
+        assert_eq!(split_by_size(&[5, 5, 5], None), vec![0..3]);
+        assert_eq!(split_by_size(&[5, 5, 5, 5], Some(10)), vec![0..2, 2..4]);
+        // A file over the limit goes alone.
+        assert_eq!(split_by_size(&[3, 20, 3], Some(10)), vec![0..1, 1..2, 2..3]);
+        assert_eq!(
+            split_by_size(&[], Some(10)),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+
+        let rate = ChunkRate::default();
+        assert_eq!(rate.limit(), None);
+        rate.too_large(64);
+        assert_eq!(rate.limit(), Some(32));
+        // A larger refused size doesn't raise it.
+        rate.too_large(100);
+        assert_eq!(rate.limit(), Some(32));
+        rate.too_large(1);
+        assert_eq!(rate.limit(), Some(1));
+    }
+
+    #[test]
+    fn temp_names_and_local_races() {
+        assert!(is_temp_name(".~bsync-0123456789abcdef.part"));
+        assert!(!is_temp_name(".~bsync-staging.part"));
+        assert!(!is_temp_name(".~bsync-0123456789abcdef.part.txt"));
+        assert!(!is_temp_name("report.part"));
+
+        // A file cut short while read, a folder gone: changed, not broken.
+        let p = Path::new("/x");
+        for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::NotFound] {
+            assert_eq!(
+                io_error("reading", p, &kind.into()).class,
+                FailClass::Changed
+            );
+            let e = nc_api::Error::Io(kind.into());
+            assert_eq!(
+                remote_error("downloading", &e, &[]).class,
+                FailClass::Changed
+            );
+        }
+        let e = nc_api::Error::Io(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(remote_error("downloading", &e, &[]).class, FailClass::Item);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (target, temp) = (dir.path().join("f"), dir.path().join("t"));
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        let now = local_state(&target).unwrap();
+        let guard = LocalGuard {
+            size: now.size,
+            mtime_ns: now.mtime_ns,
+        };
+        place(&temp, &target, Some(guard)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

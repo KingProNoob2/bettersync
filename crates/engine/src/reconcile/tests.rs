@@ -184,3 +184,72 @@ fn hundred_thousand_items() {
         eprintln!("reconcile 101k items: unchanged {unchanged:.2?}, all new {fresh:.2?}");
     }
 }
+
+#[test]
+fn swap_names_stay_within_the_limit() {
+    assert_eq!(schedule::swap_name(3, "a.txt"), ".bsync-swap-3-a.txt");
+    let long = schedule::swap_name(12, &"x".repeat(255));
+    assert_eq!(long.len(), 250);
+    assert!(long.starts_with(".bsync-swap-12-x"));
+    // Cut on a character boundary.
+    let wide = schedule::swap_name(1, &"字".repeat(85));
+    assert!(wide.len() <= 250 && wide.ends_with('字'), "{wide}");
+}
+
+/// A base checksum equal to the local one, but a new size: the checksum
+/// is stale, the file changed.
+#[test]
+fn an_equal_checksum_with_a_new_size_is_a_change() {
+    let mut f = Fixture::new();
+    f.synced("local", 1);
+    f.synced("remote", 2);
+    for b in &mut f.base {
+        b.checksum = Some("SHA1:same".into());
+    }
+    f.local[0].size = 99;
+    f.local[0].mtime_ns += 5;
+    f.local[0].checksum = Some("SHA1:same".into());
+    f.remote[1].size = 99;
+    f.remote[1].etag = "new".into();
+    f.remote[1].checksum = Some("SHA1:same".into());
+    let plan = reconcile(&f.input(), &f.opts());
+    let mut ops: Vec<String> = plan
+        .ops
+        .iter()
+        .map(|o| match &o.op {
+            Op::Upload { path, .. } => format!("upload {path}"),
+            Op::Download { path, .. } => format!("download {path}"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    ops.sort();
+    assert_eq!(ops, ["download /remote", "upload /local"]);
+
+    // The same size: the checksum still shows it's the same content.
+    f.local[0].size = 10;
+    f.remote[1].size = 10;
+    let plan = reconcile(&f.input(), &f.opts());
+    assert!(
+        plan.ops.iter().all(|o| matches!(o.op, Op::Record { .. })),
+        "{:#?}",
+        plan.ops
+    );
+}
+
+#[test]
+fn an_accepted_guard_covers_the_same_deletes_or_fewer() {
+    let empty_server = Guard::LostRoot { side: Side::Remote };
+    let mass = |side, count| Guard::MassDelete {
+        side,
+        count,
+        total: 12,
+    };
+    // The server emptied: its files go here too.
+    assert!(mass(Side::Local, 12).within(&empty_server));
+    assert!(!mass(Side::Remote, 12).within(&empty_server));
+    assert!(empty_server.within(&empty_server));
+    assert!(!Guard::LostRoot { side: Side::Local }.within(&empty_server));
+    assert!(mass(Side::Local, 5).within(&mass(Side::Local, 12)));
+    assert!(!mass(Side::Local, 13).within(&mass(Side::Local, 12)));
+    assert!(!empty_server.within(&mass(Side::Local, 12)));
+}

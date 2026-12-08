@@ -13,6 +13,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use bytes::Bytes;
+use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -46,8 +47,14 @@ pub struct FinishOptions {
     pub mtime: Option<i64>,
     /// Checksum of the whole file.
     pub checksum: Option<Checksum>,
-    /// Only replace the destination if it still has this ETag.
+    /// Only replace the destination if it still has this ETag. Sent as an
+    /// `If: <destination> (["etag"])` header: an `If-Match` would be
+    /// checked against the upload's `.file`, not the destination, and always
+    /// fail.
     pub if_match: Option<String>,
+    /// Fail with 412 if something is at the destination already
+    /// (`Overwrite: F`). Ignored when `if_match` is set.
+    pub create_only: bool,
 }
 
 impl Client {
@@ -84,7 +91,8 @@ impl Client {
     }
 
     /// Reattach to a session started earlier. Does no I/O; call
-    /// [`ChunkedUpload::uploaded_chunks`] to see what the server has.
+    /// [`ChunkedUpload::uploaded_chunks`] to see what the server has. A
+    /// chunk size of 0 (a corrupt record) counts as 1.
     pub fn resume_chunked_upload(
         &self,
         id: &str,
@@ -97,7 +105,7 @@ impl Client {
             id: id.to_owned(),
             dest: normalize_path(dest),
             total_len,
-            chunk_size,
+            chunk_size: chunk_size.max(1),
         }
     }
 }
@@ -225,7 +233,15 @@ impl ChunkedUpload {
         );
         req = apply_write_headers(req, opts.mtime, opts.checksum.as_ref());
         if let Some(etag) = &opts.if_match {
-            req = req.header(reqwest::header::IF_MATCH, quote_etag(etag));
+            let dest = self.client.files_url(&self.dest);
+            let quoted = quote_etag(etag);
+            let value = format!("<{dest}> ([{}])", quoted.to_str().unwrap_or("\"\""));
+            req = req.header(
+                "If",
+                HeaderValue::from_str(&value).map_err(|e| Error::InvalidArgument(e.to_string()))?,
+            );
+        } else if opts.create_only {
+            req = req.header("Overwrite", "F");
         }
         let resp = req.send().await.map_err(Error::Network)?;
         let resp = error::check("MOVE", &format!("{}/.file", self.display()), resp).await?;
@@ -322,5 +338,12 @@ mod tests {
         let u = upload(20, 10);
         assert_eq!(u.chunk_count(), 2);
         assert_eq!(u.chunk_range(2), 10..20);
+    }
+
+    #[test]
+    fn a_resumed_chunk_size_of_zero_does_not_divide_by_zero() {
+        let u = upload(3, 0);
+        assert_eq!(u.chunk_size(), 1);
+        assert_eq!(u.chunk_count(), 3);
     }
 }
