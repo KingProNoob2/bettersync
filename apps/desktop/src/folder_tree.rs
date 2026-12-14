@@ -6,6 +6,7 @@
 //! click changes the engine at once.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 
 use futures::future::BoxFuture;
 use gpui::{
@@ -53,8 +54,25 @@ pub(crate) struct FolderTree {
     /// A change in progress, for [`Source::Folder`].
     busy: Option<SyncPath>,
     /// The outcome of the last change.
-    message: Option<(bool, String)>,
+    message: Option<Message>,
 }
+
+/// What the last change did.
+#[derive(Clone)]
+enum Message {
+    /// Done (`true`) or failed, in words.
+    Text(bool, String),
+    /// `path` is left out, but its local copy (`local`) stayed: `unsynced`
+    /// in it aren't on the server.
+    Kept {
+        path: SyncPath,
+        local: PathBuf,
+        unsynced: Vec<SyncPath>,
+    },
+}
+
+/// How many of the items keeping a local copy are named.
+const NAMED: usize = 4;
 
 impl FolderTree {
     pub(crate) fn new(source: Source, cx: &mut Context<Self>) -> Self {
@@ -193,17 +211,23 @@ impl FolderTree {
         let engine = app::engine(cx);
         self.busy = Some(path.clone());
         self.message = (!sync && syncing(&engine.status_now(), &folder)).then(|| {
-            (
+            Message::Text(
                 true,
                 "Waiting for the sync in progress to finish…".to_owned(),
             )
         });
+        let root = engine
+            .status_now()
+            .folders
+            .iter()
+            .find(|f| f.id == folder)
+            .map(|f| f.local_path.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let outcome: Result<String, EngineError> = async {
+            let outcome: Result<Message, EngineError> = async {
                 if sync {
                     engine.include(folder.clone(), path.clone()).await?;
-                    return Ok(format!("{path} will be downloaded."));
+                    return Ok(Message::Text(true, format!("{path} will be downloaded.")));
                 }
                 // The engine checks the local copy once no sync runs, right
                 // before leaving it out, and keeps it if anything in it
@@ -211,26 +235,29 @@ impl FolderTree {
                 let check = engine.exclude(folder.clone(), path.clone(), true).await?;
                 let trash = check.local_exists && check.unsynced.is_empty();
                 Ok(if !check.local_exists {
-                    format!("{path} is no longer synced.")
+                    Message::Text(true, format!("{path} is no longer synced."))
                 } else if trash {
-                    format!(
-                        "{path} is no longer synced; its local copy ({}) is in the trash.",
-                        format::size(check.bytes)
+                    Message::Text(
+                        true,
+                        format!(
+                            "{path} is no longer synced; its local copy ({}) is in the trash.",
+                            format::size(check.bytes)
+                        ),
                     )
                 } else {
-                    format!(
-                        "{path} is no longer synced. Its local copy stays where it is: {} \
-                         item(s) in it aren't on the server (new, changed or ignored).",
-                        check.unsynced.len()
-                    )
+                    Message::Kept {
+                        local: root.map(|r| path.to_local(&r)).unwrap_or_default(),
+                        path: path.clone(),
+                        unsynced: check.unsynced,
+                    }
                 })
             }
             .await;
             let _ = this.update(cx, |tree, cx| {
                 tree.busy = None;
                 tree.message = Some(match outcome {
-                    Ok(m) => (true, m),
-                    Err(e) => (false, e.to_string()),
+                    Ok(m) => m,
+                    Err(e) => Message::Text(false, e.to_string()),
                 });
                 let parent = path.parent().unwrap_or_default();
                 tree.load(parent, cx);
@@ -240,6 +267,110 @@ impl FolderTree {
             });
         })
         .detach();
+    }
+
+    /// Move the local copy kept when `path` was left out to the trash, as
+    /// the user asks after seeing what isn't on the server.
+    fn trash_kept(&mut self, path: SyncPath, local: PathBuf, cx: &mut Context<Self>) {
+        self.busy = Some(path.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let target = local.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { platform::move_to_trash(&target) })
+                .await;
+            let _ = this.update(cx, |tree, cx| {
+                tree.busy = None;
+                tree.message = Some(match result {
+                    Ok(()) => Message::Text(true, format!("{path}'s local copy is in the trash.")),
+                    Err(e) => Message::Text(
+                        false,
+                        format!("Couldn't move {} to the trash: {}", local.display(), e.message),
+                    ),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The message about a local copy that stayed: what in it isn't on the
+    /// server, and what the user can do about it.
+    fn kept_message(
+        &self,
+        path: &SyncPath,
+        local: &std::path::Path,
+        unsynced: &[SyncPath],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let n = unsynced.len();
+        let names: Vec<String> = unsynced
+            .iter()
+            .take(NAMED)
+            .map(|u| {
+                u.as_str()
+                    .strip_prefix(path.as_str())
+                    .and_then(|r| r.strip_prefix('/'))
+                    .unwrap_or(u.as_str())
+                    .to_owned()
+            })
+            .collect();
+        let mut list = names.join(", ");
+        if n > NAMED {
+            list.push_str(&format!(" and {} more", n - NAMED));
+        }
+        let (count, verb) = if n == 1 {
+            ("1 item".to_owned(), "isn't")
+        } else {
+            (format!("{n} items"), "aren't")
+        };
+        let busy = self.busy.is_some();
+        let reveal_label = if cfg!(target_os = "macos") {
+            "Show in Finder"
+        } else if cfg!(windows) {
+            "Show in Explorer"
+        } else {
+            "Show the folder"
+        };
+        let (shown, trashed) = (local.to_path_buf(), local.to_path_buf());
+        let trash_path = path.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().warning.opacity(0.12))
+            .text_sm()
+            .child(format!(
+                "{path} is no longer synced, but its local copy was kept: {count} in it \
+                 {verb} on the server ({list}). They'd be lost with it, so nothing was \
+                 moved to the trash."
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("kept-show")
+                            .small()
+                            .label(reveal_label)
+                            .on_click(move |_, _, cx| app::reveal(&shown, cx)),
+                    )
+                    .child(
+                        Button::new("kept-trash")
+                            .small()
+                            .danger()
+                            .label("Move to trash anyway")
+                            .disabled(busy || local.as_os_str().is_empty())
+                            .on_click(cx.listener(move |tree, _, _, cx| {
+                                tree.trash_kept(trash_path.clone(), trashed.clone(), cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn rows(
@@ -386,8 +517,8 @@ impl Render for FolderTree {
                     .p_1()
                     .children(rows),
             )
-            .when_some(self.message.clone(), |el, (ok, text)| {
-                el.child(
+            .when_some(self.message.clone(), |el, message| match message {
+                Message::Text(ok, text) => el.child(
                     div()
                         .text_sm()
                         .text_color(if ok {
@@ -396,7 +527,12 @@ impl Render for FolderTree {
                             cx.theme().danger
                         })
                         .child(text),
-                )
+                ),
+                Message::Kept {
+                    path,
+                    local,
+                    unsynced,
+                } => el.child(self.kept_message(&path, &local, &unsynced, cx)),
             })
     }
 }

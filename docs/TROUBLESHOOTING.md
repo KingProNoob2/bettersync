@@ -178,6 +178,15 @@ The limit is under **Large new folders** in the settings.
 This only applies to folders that appear later. When you add a folder, its
 first sync downloads everything you chose in the setup, however large.
 
+### An unchecked folder is still on this computer
+
+Unchecking a folder in **Choose what syncs** moves its local copy to the
+trash, unless something in it isn't on the server: a file added or changed
+since the last sync, or one the ignore rules leave out (those are never on
+the server). Then the copy stays where it is, no longer synced, and the
+settings name what kept it. **Show in Finder** opens it; **Move to trash
+anyway** removes it once you've checked you don't need those files.
+
 ### A project's build folder isn't synced
 
 Build output is left out, so a build doesn't upload thousands of files:

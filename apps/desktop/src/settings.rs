@@ -803,9 +803,10 @@ impl Settings {
                         .flex_col()
                         .gap_1()
                         .child(muted(
-                            "Unchecked folders aren't kept on this computer. Their local \
-                             copy goes to the trash, unless it has changes that aren't on \
-                             the server yet.",
+                            "Unchecked folders aren't synced, and their local copy goes to \
+                             the trash. If something in it isn't on the server (a new or \
+                             changed file, an ignored one), the copy stays, and you see \
+                             what kept it.",
                             cx,
                         ))
                         .child(div().h(px(260.)).child(tree)),
