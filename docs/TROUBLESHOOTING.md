@@ -123,6 +123,11 @@ on both sides are synced when the server is back.
 Behind a proxy, BetterSync uses the system's proxy settings, and the
 `HTTPS_PROXY` and `NO_PROXY` environment variables if they are set.
 
+### Syncing is paused
+
+**Pause** in the menu bar window pauses every folder until you choose
+**Resume**. **Pause for 1 hour** in the menu resumes by itself after an hour.
+
 ### "Waiting to sync: …"
 
 On battery below 20 %, or in Low Power Mode (macOS), syncing waits until the
@@ -163,8 +168,15 @@ are tried again within 30 minutes, or at once with **Sync now**.
 ### A new folder on the server isn't downloaded
 
 New server folders larger than 500 MB wait for you, so a big share doesn't
-fill your disk. Include them with **Choose what syncs** next to the folder in
-the settings. The limit is under **Large new folders** in the settings.
+fill your disk. BetterSync tells you with a notification, and the menu bar
+window says how many wait and how large they are. To download them, choose
+**Download** in the notification or the menu bar window, or in the settings,
+where each one is listed next to its folder with **Download** and **Don't
+sync**. **Choose what syncs** next to the folder shows them in the tree too.
+The limit is under **Large new folders** in the settings.
+
+This only applies to folders that appear later. When you add a folder, its
+first sync downloads everything you chose in the setup, however large.
 
 ### Conflicts
 

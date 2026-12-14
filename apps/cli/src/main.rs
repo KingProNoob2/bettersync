@@ -148,7 +148,8 @@ enum Command {
         #[arg(long)]
         retry_now: bool,
         /// New server folders larger than this (MB) aren't downloaded until
-        /// you include them (0: no limit).
+        /// you include them (0: no limit). Not on the folder's first sync,
+        /// which downloads everything you didn't exclude.
         #[arg(long, value_name = "MB", default_value_t = 500)]
         new_folder_limit: u64,
     },
@@ -174,7 +175,8 @@ enum Command {
         #[arg(long)]
         yes: bool,
         /// New server folders larger than this (MB) aren't downloaded until
-        /// you include them (0: no limit).
+        /// you include them (0: no limit). Not on the folder's first sync,
+        /// which downloads everything you didn't exclude.
         #[arg(long, value_name = "MB", default_value_t = 500)]
         new_folder_limit: u64,
     },

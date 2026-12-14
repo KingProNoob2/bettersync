@@ -44,8 +44,9 @@ From the command line, `bsync adopt LOCAL REMOTE` does the same, and
   folder's "…" menu → Remove folder sync connection), or uninstall it. If
   both are started later on the same folder, they fight over it. Removing
   the connection doesn't delete any files.
-- **Turn off the official client's start at login**, and turn on BetterSync's
-  in its settings ("Start BetterSync when you log in").
+- **Turn off the official client's start at login.** BetterSync's is offered
+  at the end of its setup, and can be changed in its settings ("Start
+  BetterSync when you log in").
 - The `.sync_*.db` file can stay. BetterSync doesn't use it after the
   takeover. Delete it once you're sure you won't go back.
 - **Ignored files:** BetterSync doesn't import the official client's ignore
@@ -64,7 +65,9 @@ From the command line, `bsync adopt LOCAL REMOTE` does the same, and
   syncing waits until the computer is charging (or Low Power Mode is off);
   the status says why.
 - **Folders that are new on the server and larger than 500 MB** wait for you
-  to include them, so a big share doesn't fill your disk unasked.
+  to download them (one click, from the notification or the menu bar window),
+  so a big share doesn't fill your disk unasked. A folder's first sync isn't
+  held up: it downloads everything you chose.
 - **One account for now.** Several accounts are planned.
 
 ## Going back

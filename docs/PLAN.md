@@ -643,7 +643,7 @@ The walk-through found two engine bugs, both fixed and covered by `a_failed_item
 5. User docs: install, migrating from the official client, troubleshooting.
 6. **Public beta.**
 
-**Status (2026-12-07): installers, updates, the release workflow and the user docs are in place; no release has been made, nothing is signed, and the Windows and Linux packages have only been built by the workflow, which hasn't run yet (there's no remote).**
+**Status (2026-12-14): installers, updates, the release workflow and the user docs are in place, and the repository is public on GitHub, where CI builds and tests macOS, Windows and Linux on every push. No release has been made, nothing is signed, and the release workflow hasn't run yet (it runs on a `v*` tag).**
 - **Packaging:** cargo-packager 0.11.8, configured in `apps/desktop/Cargo.toml`; `scripts/package.sh` builds this platform's installers into `target/packages/`.
   - macOS: a universal `.app` (`LSUIElement`, macOS 11+, hardened runtime) and `.dmg`, ad-hoc signed. Built and checked locally (see below).
   - Windows: an NSIS installer for the current user (no admin).
@@ -654,12 +654,14 @@ The walk-through found two engine bugs, both fixed and covered by `a_failed_item
 - **Release workflow** (`.github/workflows/release.yml`): on a `v*` tag, checks the version, builds the three platforms, writes `latest.json` (`scripts/latest_json.py`) and creates a draft release.
 - **Docs:** [INSTALL.md](INSTALL.md) (including opening unsigned builds and the GNOME and Vulkan notes), [MIGRATING.md](MIGRATING.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), and [RELEASING.md](RELEASING.md) for the maintainer.
 - Fixed along the way: "Start at login" from an AppImage pointed at its temporary mount; it now uses the AppImage's path.
+- **A full review (2026-12-14)** of every crate and app found 27 bugs, all fixed with a regression test each: ignored files lost when their folder was deleted on the other side, a symlinked folder followed by a targeted scan, unsafe server names on Windows, bulk upload replacing a newer server file, adopted virtual files never downloaded, runner retries and lost confirmations, and CLI commands skipping their checks. ARCHITECTURE.md and RECONCILER.md describe the fixed behaviour.
+- **Quality of life (2026-12-14):** a folder's first sync ignores the new-folder size limit; large folders that wait are announced and downloaded with one button (popover, settings, folder tree, notification); windows close from their own buttons and ⌘W again; Pause for 1 hour; setup ends by offering start at login; banners and messages wrap and scroll instead of running out of their windows.
 - **Still to do before the public beta:**
   - Generate the update key (RELEASING.md) and add the secrets.
-  - Create the GitHub repository and push; let CI and the release workflow run, and fix what fails on Windows and Linux.
+  - Tag a first version so the release workflow runs, and fix what fails in it.
   - Try each installer on a clean machine, and an update from one release to the next.
   - The Phase 9 leftovers: the comparison with the official client, re-measuring at 100k files, dogfooding.
-  - Make the repository public, then publish the first release.
+  - Publish the first release.
 
 ### After v1 (roughly in priority order)
 1. Multi-account UI (the data model already supports it).
