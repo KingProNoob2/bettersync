@@ -220,6 +220,40 @@ fn symlinks_and_special_files_are_reported_not_followed() {
     );
 }
 
+/// A scan that starts at a symbolic link, or below one, reports the link
+/// and lists nothing: never the link's target as the folder's contents.
+#[cfg(unix)]
+#[test]
+fn a_scan_starting_at_or_below_a_symlink_does_not_follow_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(outside.path(), "private.txt", b"secret");
+    write(outside.path(), "sub/deep.txt", b"secret");
+    write(root, "real/sub/kept.txt", b"");
+    std::os::unix::fs::symlink(outside.path(), root.join("Work")).unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+    let opts = ScanOptions::default();
+    for (start, link) in [
+        ("Work", "Work"),
+        ("Work/sub", "Work"),
+        ("alias/sub", "alias"),
+    ] {
+        let s = scan(root, &p(start), &rules(), &opts).unwrap();
+        assert!(s.entries.is_empty(), "{start}: {:?}", s.entries);
+        assert_eq!(s.problems, [Problem::Symlink { path: p(link) }], "{start}");
+    }
+    // Real folders on the way are scanned as before.
+    let s = scan(root, &p("real/sub"), &rules(), &opts).unwrap();
+    assert_eq!(paths(&s), ["real/sub/kept.txt"]);
+    assert!(s.problems.is_empty());
+    // A sync root that is itself a link is fine: only what's below counts.
+    let linked_root = outside.path().join("root-link");
+    std::os::unix::fs::symlink(root, &linked_root).unwrap();
+    let s = scan(&linked_root, &p("real"), &rules(), &opts).unwrap();
+    assert_eq!(paths(&s), ["real/sub", "real/sub/kept.txt"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn invalid_names_are_reported() {

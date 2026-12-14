@@ -17,9 +17,10 @@
 //! Either way the official client must be quit first
 //! ([`platform::official_client_running`]).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use journal::official::{OfficialJournal, OfficialType};
+use journal::official::{OfficialJournal, OfficialType, VIRTUAL_FILE_SUFFIX};
 use journal::{Item, Journal, LocalState, Op, RemoteState, SelectiveEntry};
 use rayon::prelude::*;
 use sync_path::SyncPath;
@@ -50,6 +51,15 @@ pub enum AdoptError {
     Remote(#[from] nc_api::Error),
 }
 
+/// The [`IGNORE_META`](crate::sync::IGNORE_META) an import stores: the
+/// folder ETags were recorded under the official client's ignore rules.
+const OFFICIAL_RULES: &str = "official client";
+
+/// The journal `meta` key holding the suffix placeholders an import found
+/// ([`Imported::placeholders`]), one path per line, until a run got
+/// through the whole folder and [`finish_placeholders`] removed them.
+pub const PLACEHOLDERS_META: &str = "adopt.placeholders";
+
 /// What an import found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Imported {
@@ -59,9 +69,15 @@ pub struct Imported {
     pub dirs: usize,
     /// Of the files, those whose local copy is as recorded (no hashing).
     pub unchanged: usize,
-    /// Placeholders of the official client's virtual files: not local, so
-    /// not imported (the first sync downloads them).
+    /// The official client's virtual files: not local, so not imported.
+    /// Their folders lose the official ETag, so the first sync lists them
+    /// and downloads the files.
     pub virtual_files: usize,
+    /// Of those, the placeholders found here in the official client's
+    /// suffix mode (`report.pdf.nextcloud`), sorted. They are never synced
+    /// (a built-in ignore rule); [`remove_placeholders`] deletes them once
+    /// their files are here.
+    pub placeholders: Vec<SyncPath>,
     /// Rows that couldn't be used (names BetterSync can't sync, symbolic
     /// links, missing file ids).
     pub skipped: usize,
@@ -110,35 +126,61 @@ pub fn import_official(db: &Path, root: &Path, journal: &Journal) -> Result<Impo
         .par_iter()
         .map(|row| convert(row, root, root_device))
         .collect();
+    // Folders with something on the server that the base leaves out.
+    let mut incomplete = HashSet::new();
     let mut items = Vec::with_capacity(converted.len());
-    for c in converted {
+    for (row, c) in rows.iter().zip(converted) {
         match c {
-            Converted::Item { item, unchanged } => {
-                match item.kind {
-                    Kind::File => report.files += 1,
-                    Kind::Dir => report.dirs += 1,
-                }
-                report.unchanged += usize::from(unchanged);
-                items.push(item);
+            Converted::Item { item, unchanged } => items.push((item, unchanged)),
+            Converted::Virtual { placeholder } => {
+                report.virtual_files += 1;
+                report.placeholders.extend(placeholder);
+                mark_folders(&row.path, &mut incomplete);
             }
-            Converted::Virtual => report.virtual_files += 1,
-            Converted::Skipped => report.skipped += 1,
+            Converted::Skipped => {
+                report.skipped += 1;
+                mark_folders(&row.path, &mut incomplete);
+            }
         }
     }
     // The base is a tree: a row whose folder isn't there would be ignored.
-    items.sort_by(|a, b| a.path.cmp(&b.path));
-    let dirs: std::collections::HashSet<SyncPath> = items
-        .iter()
-        .filter(|i| i.kind == Kind::Dir)
-        .map(|i| i.path.clone())
-        .collect();
-    let before = items.len();
-    items.retain(|i| {
-        i.path
+    // A folder sorts before what is in it.
+    items.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
+    let mut dirs = HashSet::new();
+    let mut kept = Vec::with_capacity(items.len());
+    for (item, unchanged) in items {
+        if !item
+            .path
             .parent()
             .is_none_or(|p| p.is_root() || dirs.contains(&p))
-    });
-    report.skipped += before - items.len();
+        {
+            report.skipped += 1;
+            mark_folders(item.path.as_str(), &mut incomplete);
+            continue;
+        }
+        match item.kind {
+            Kind::File => report.files += 1,
+            Kind::Dir => {
+                report.dirs += 1;
+                dirs.insert(item.path.clone());
+            }
+        }
+        report.unchanged += usize::from(unchanged);
+        kept.push(item);
+    }
+    // With the official ETag, discovery would take such a folder (and every
+    // folder above it) as unchanged and never list it, so what the base
+    // leaves out (virtual files above all) would never be downloaded.
+    // Without one, the first sync lists it.
+    for item in &mut kept {
+        if item.kind == Kind::Dir
+            && incomplete.contains(&item.path)
+            && let Some(remote) = &mut item.remote
+        {
+            remote.etag.clear();
+        }
+    }
+    report.placeholders.sort();
 
     let selective: Vec<SelectiveEntry> = official
         .selective()?
@@ -155,8 +197,29 @@ pub fn import_official(db: &Path, root: &Path, journal: &Journal) -> Result<Impo
     report.selective = selective.len();
 
     let mut ops: Vec<Op> = selective.into_iter().map(Op::PutSelective).collect();
+    // The folder ETags came with the official client's ignore list, which
+    // isn't taken over: a folder whose server files it hid would never be
+    // listed. A fingerprint no rules have makes the first sync list
+    // everything once.
+    ops.push(Op::SetMeta {
+        key: crate::sync::IGNORE_META.into(),
+        value: Some(OFFICIAL_RULES.into()),
+    });
+    if !report.placeholders.is_empty() {
+        ops.push(Op::SetMeta {
+            key: PLACEHOLDERS_META.into(),
+            value: Some(
+                report
+                    .placeholders
+                    .iter()
+                    .map(SyncPath::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        });
+    }
     let mut tickets = Vec::new();
-    for item in items {
+    for item in kept {
         ops.push(Op::Put(item));
         if ops.len() >= 5000 {
             tickets.push(journal.write(std::mem::take(&mut ops)));
@@ -169,26 +232,79 @@ pub fn import_official(db: &Path, root: &Path, journal: &Journal) -> Result<Impo
     Ok(report)
 }
 
+/// Every folder above `path` (`a/b/c` → `a`, `a/b`) into `out`.
+fn mark_folders(path: &str, out: &mut HashSet<SyncPath>) {
+    for (i, _) in path.match_indices('/') {
+        if let Ok(dir) = SyncPath::new(&path[..i]) {
+            out.insert(dir);
+        }
+    }
+}
+
+/// A virtual file's own path: the official client's journal may name it
+/// with the placeholder's suffix.
+fn real_name(path: &str) -> &str {
+    path.strip_suffix(VIRTUAL_FILE_SUFFIX)
+        .filter(|p| !p.is_empty() && !p.ends_with('/'))
+        .unwrap_or(path)
+}
+
+/// The NFC path of a row, if it has one BetterSync can address.
+fn nfc_path(path: &str) -> Option<SyncPath> {
+    let p = SyncPath::new(path).ok()?;
+    // Only NFC names can be addressed by their path on the server.
+    (p.as_str() == path && !p.is_root()).then_some(p)
+}
+
 enum Converted {
-    Item { item: Item, unchanged: bool },
-    Virtual,
+    Item {
+        item: Item,
+        unchanged: bool,
+    },
+    /// Not local; `placeholder` is its suffix placeholder, if one is here.
+    Virtual {
+        placeholder: Option<SyncPath>,
+    },
     Skipped,
 }
 
+/// A virtual file: not imported, so the first sync downloads it. Its
+/// placeholder in the suffix mode, a file of at most one byte, is noted.
+fn virtual_file(row: &journal::official::OfficialItem, root: &Path) -> Converted {
+    let placeholder = nfc_path(&format!("{}{VIRTUAL_FILE_SUFFIX}", real_name(&row.path)))
+        .filter(|p| is_placeholder(&p.to_local(root)));
+    Converted::Virtual { placeholder }
+}
+
+/// Whether `path` looks like a suffix placeholder: a regular file of at
+/// most one byte (the official client writes a single space).
+fn is_placeholder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 1)
+}
+
 fn convert(row: &journal::official::OfficialItem, root: &Path, root_device: u64) -> Converted {
-    let kind = match row.kind {
-        OfficialType::File => Kind::File,
-        OfficialType::Dir => Kind::Dir,
-        OfficialType::VirtualFile => return Converted::Virtual,
+    let (kind, path) = match row.kind {
+        OfficialType::File => (Kind::File, nfc_path(&row.path)),
+        OfficialType::Dir => (Kind::Dir, nfc_path(&row.path)),
+        OfficialType::VirtualFile => return virtual_file(row, root),
+        // Still local, under its own name: a synced file like any other
+        // (compared with the record below, so not uploaded unless it
+        // changed). Without it here, it is virtual after all.
+        OfficialType::Dehydrating => {
+            let path = nfc_path(real_name(&row.path));
+            let here = path.as_ref().is_some_and(|p| {
+                std::fs::symlink_metadata(p.to_local(root)).is_ok_and(|m| m.is_file())
+            });
+            if !here {
+                return virtual_file(row, root);
+            }
+            (Kind::File, path)
+        }
         OfficialType::Other(_) => return Converted::Skipped,
     };
-    let Ok(path) = SyncPath::new(&row.path) else {
+    let Some(path) = path else {
         return Converted::Skipped;
     };
-    // Only NFC names can be addressed by their path on the server.
-    if path.as_str() != row.path || path.is_root() {
-        return Converted::Skipped;
-    }
     let Some(file_id) = row.file_id.clone() else {
         return Converted::Skipped;
     };
@@ -245,6 +361,64 @@ fn convert(row: &journal::official::OfficialItem, root: &Path, root_device: u64)
     }
 }
 
+/// Delete the suffix placeholders `placeholders` ([`Imported::placeholders`])
+/// whose files the journal has as synced and that are here now: they only
+/// stood for those files, and they have no content (at most one byte).
+/// Run it after the first sync; the others are kept. Returns how many were
+/// deleted.
+pub fn remove_placeholders(
+    root: &Path,
+    journal: &Journal,
+    placeholders: &[SyncPath],
+) -> Result<usize, journal::Error> {
+    let mut removed = 0;
+    for placeholder in placeholders {
+        let Some(file) = placeholder
+            .as_str()
+            .strip_suffix(VIRTUAL_FILE_SUFFIX)
+            .and_then(nfc_path)
+        else {
+            continue;
+        };
+        let synced = journal
+            .get(&file)?
+            .is_some_and(|i| i.kind == Kind::File && i.local.is_some() && i.remote.is_some());
+        let here = std::fs::symlink_metadata(file.to_local(root)).is_ok_and(|m| m.is_file());
+        let local = placeholder.to_local(root);
+        if synced && here && is_placeholder(&local) && std::fs::remove_file(&local).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// After a run that got through the whole folder: delete the placeholders
+/// an import recorded ([`PLACEHOLDERS_META`]) with [`remove_placeholders`].
+/// Those still here (their files didn't arrive yet) stay recorded for the
+/// next time; they are ignored, so never synced. Returns how many were
+/// deleted.
+pub async fn finish_placeholders(root: &Path, journal: &Journal) -> Result<usize, journal::Error> {
+    let Some(list) = journal.meta(PLACEHOLDERS_META)? else {
+        return Ok(0);
+    };
+    let placeholders: Vec<SyncPath> = list.lines().filter_map(|l| SyncPath::new(l).ok()).collect();
+    let removed = remove_placeholders(root, journal, &placeholders)?;
+    let left: Vec<&str> = placeholders
+        .iter()
+        .filter(|p| std::fs::symlink_metadata(p.to_local(root)).is_ok())
+        .map(SyncPath::as_str)
+        .collect();
+    if removed > 0 || left.is_empty() {
+        journal
+            .write(vec![Op::SetMeta {
+                key: PLACEHOLDERS_META.into(),
+                value: (!left.is_empty()).then(|| left.join("\n")),
+            }])
+            .await?;
+    }
+    Ok(removed)
+}
+
 /// How well the imported base matches the server: of the items at the top
 /// of the server folder that the base knows by path, how many have the same
 /// file id. A journal from another server or folder matches none.
@@ -266,6 +440,26 @@ impl ServerMatch {
     /// (another server folder of the same account).
     pub fn wrong(&self) -> bool {
         (self.known > 0 && self.same == 0) || (self.known == 0 && self.server > 0 && self.base > 0)
+    }
+
+    /// Why the imported journal can't be used for this server folder, if it
+    /// can't: it is [`wrong`](Self::wrong), or the server folder is empty
+    /// although the journal recorded items in it (then every file here
+    /// would look deleted on the server, and go to the trash).
+    pub fn mismatch(&self) -> Option<String> {
+        if self.wrong() {
+            Some(format!(
+                "none of the {} item(s) at the top match what it recorded",
+                self.server
+            ))
+        } else if self.server == 0 && self.base > 0 {
+            Some(format!(
+                "the server folder is empty, but it recorded {} item(s) at the top",
+                self.base
+            ))
+        } else {
+            None
+        }
     }
 }
 

@@ -6,10 +6,12 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use engine::config::Config;
 use engine::exec::{Event, ExecOptions, OpStatus};
 use engine::ignore::IgnoreRules;
 use engine::reconcile::{Guard, Op, Plan, Side};
-use engine::remote::DavRemote;
+use engine::remote::{DavRemote, Remote};
+use engine::runner::ADOPT_META;
 use engine::sync::{Folder, Report, SyncOptions, sync_once};
 use journal::Journal;
 use sha1::{Digest, Sha1};
@@ -56,6 +58,10 @@ pub(crate) struct Setup {
     /// The local folder, absolute and canonical.
     pub(crate) root: PathBuf,
     pub(crate) remote: DavRemote,
+    /// The local folder isn't there yet ([`Missing::Note`] only).
+    pub(crate) local_missing: bool,
+    /// The server folder isn't there yet ([`Missing::Note`] only).
+    pub(crate) remote_missing: bool,
 }
 
 impl Setup {
@@ -68,16 +74,39 @@ impl Setup {
     }
 }
 
-/// Log in, read the ignore rules, open the journal and make sure the local
-/// folder is there.
+/// What [`prepare`] does with a local or server folder that isn't there
+/// and was never synced. (One that was synced before is always an error:
+/// more likely an unmounted drive or a moved folder than a wish to start
+/// over.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Missing {
+    /// Create it: a first sync.
+    Create,
+    /// Leave it and say so in [`Setup`]: a dry run, which changes nothing.
+    Note,
+    /// Refuse: the command needs the folder to be there (adopting, which
+    /// takes over files that are on both sides already).
+    Refuse,
+}
+
+/// Log in, read the ignore rules, check the local folder, open the journal
+/// and make sure the local and server folders are there (see [`Missing`]).
 pub(crate) async fn prepare(
     ctx: &Ctx,
     local: &Path,
     remote: &str,
     exclude: Option<&Path>,
+    missing: Missing,
 ) -> anyhow::Result<Setup> {
     let cfg = crate::commands::load_config(ctx)?;
     let account = crate::commands::pick_account(ctx, &cfg)?;
+
+    // The same path whether the folder is there yet or not, so the first
+    // run and later ones share a journal.
+    let root = absolute(local)?;
+    // The checks the app makes before it adds a folder.
+    check_folder(&ctx.dirs, &cfg, &root)?;
+
     let client = crate::commands::client_for(ctx, &account).await?;
     let caps = client
         .capabilities()
@@ -92,52 +121,12 @@ pub(crate) async fn prepare(
     };
     let rules = IgnoreRules::new(&user_rules)?;
 
-    // The same path whether the folder is there yet or not, so the first
-    // run and later ones share a journal.
-    let root = absolute(local)?;
     let journal_file = journal_path(ctx, &account.id, &root, remote);
     let journal = Journal::open(&journal_file)
         .with_context(|| format!("opening the journal {}", journal_file.display()))?;
-    // A missing folder is created for a first sync only. Later, a missing
-    // folder is more likely an unmounted drive than a wish to start over.
-    if !local.exists() {
-        if journal.count()? > 0 {
-            bail!(
-                "{} is missing, but it was synced before; is the drive mounted?",
-                local.display()
-            );
-        }
-        std::fs::create_dir_all(local).with_context(|| format!("creating {}", local.display()))?;
-    }
-    // The same for the server folder.
-    let remote_dir = nc_api::client::normalize_path(remote);
-    if !remote_dir.is_empty() {
-        match client.stat(&remote_dir).await {
-            Ok(_) => {}
-            Err(e) if e.status() == Some(404) && journal.count()? == 0 => {
-                let mut dir = String::new();
-                for part in remote_dir.split('/') {
-                    dir = if dir.is_empty() {
-                        part.to_owned()
-                    } else {
-                        format!("{dir}/{part}")
-                    };
-                    match client.mkcol(&dir).await {
-                        Ok(_) => {}
-                        Err(e) if e.status() == Some(405) => {} // already there
-                        Err(e) => {
-                            return Err(e)
-                                .with_context(|| format!("creating /{dir} on the server"));
-                        }
-                    }
-                }
-            }
-            Err(e) if e.status() == Some(404) => bail!(
-                "/{remote_dir} is missing on the server, but it was synced before; was it moved or deleted?"
-            ),
-            Err(e) => return Err(e).context("checking the server folder"),
-        }
-    }
+    let synced_before = journal.count()? > 0;
+    let local_missing = local_folder(&root, synced_before, missing)?;
+    let remote_missing = server_folder(&client, remote, synced_before, missing).await?;
     let dav =
         DavRemote::new(client.clone(), remote, caps.bulk_upload.is_some()).with_name_rules(&caps);
     Ok(Setup {
@@ -147,19 +136,171 @@ pub(crate) async fn prepare(
         journal,
         root,
         remote: dav,
+        local_missing,
+        remote_missing,
     })
 }
 
+/// BetterSync's own folders: no sync folder may be inside or around them.
+/// The same as the app's (its data, config, logs and cache).
+fn own_dirs(dirs: &platform::AppDirs) -> Vec<PathBuf> {
+    vec![
+        dirs.data.clone(),
+        dirs.config.clone(),
+        dirs.logs.clone(),
+        dirs.cache.clone(),
+    ]
+}
+
+/// [`engine::local_folder::check`], as the app makes it: not a whole disk,
+/// not the home folder or one around it, not inside or around BetterSync's
+/// own files, and not inside or around a folder the app syncs.
+fn check_folder(dirs: &platform::AppDirs, cfg: &Config, root: &Path) -> anyhow::Result<()> {
+    let synced: Vec<PathBuf> = cfg
+        .accounts
+        .iter()
+        .flat_map(|a| a.folders.iter().map(|f| f.local_path.clone()))
+        .collect();
+    engine::local_folder::check(root, &synced, &own_dirs(dirs)).map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+/// Whether the local folder `root` is missing (and left so), after
+/// creating it if `missing` says to.
+fn local_folder(root: &Path, synced_before: bool, missing: Missing) -> anyhow::Result<bool> {
+    if root.exists() {
+        return Ok(false);
+    }
+    if synced_before {
+        bail!(
+            "{} is missing, but it was synced before; is the drive mounted?",
+            root.display()
+        );
+    }
+    match missing {
+        Missing::Create => {
+            std::fs::create_dir_all(root)
+                .with_context(|| format!("creating {}", root.display()))?;
+            Ok(false)
+        }
+        Missing::Note => Ok(true),
+        Missing::Refuse => bail!("{} isn't there", root.display()),
+    }
+}
+
+/// Whether the server folder `remote` is missing (and left so), after
+/// creating it if `missing` says to.
+async fn server_folder(
+    client: &nc_api::Client,
+    remote: &str,
+    synced_before: bool,
+    missing: Missing,
+) -> anyhow::Result<bool> {
+    let remote_dir = nc_api::client::normalize_path(remote);
+    if remote_dir.is_empty() {
+        return Ok(false);
+    }
+    match client.stat(&remote_dir).await {
+        Ok(_) => return Ok(false),
+        Err(e) if e.status() == Some(404) => {}
+        Err(e) => return Err(e).context("checking the server folder"),
+    }
+    if synced_before {
+        bail!(
+            "/{remote_dir} is missing on the server, but it was synced before; was it moved or deleted?"
+        );
+    }
+    match missing {
+        Missing::Create => {}
+        Missing::Note => return Ok(true),
+        Missing::Refuse => bail!(
+            "/{remote_dir} isn't on the server. Check the server folder (`bsync ls` lists \
+             what is there); nothing was changed"
+        ),
+    }
+    let mut dir = String::new();
+    for part in remote_dir.split('/') {
+        dir = if dir.is_empty() {
+            part.to_owned()
+        } else {
+            format!("{dir}/{part}")
+        };
+        match client.mkcol(&dir).await {
+            Ok(_) => {}
+            Err(e) if e.status() == Some(405) => {} // already there
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating /{dir} on the server"));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `journal`'s folder is being adopted by size and modification
+/// time, and no run got through the whole folder yet (see
+/// [`ADOPT_META`]): `bsync adopt` set the mark, and an interrupted
+/// adoption goes on with `sync`, `daemon` or `adopt` again.
+pub(crate) fn adopting(journal: &Journal) -> anyhow::Result<bool> {
+    Ok(journal.meta(ADOPT_META)?.is_some())
+}
+
 pub(crate) async fn run(ctx: &Ctx, args: SyncArgs, out: &mut impl Write) -> anyhow::Result<()> {
-    let setup = prepare(ctx, &args.local, &args.remote, args.exclude.as_deref()).await?;
-    run_folder(&setup.folder(), &setup.remote, &args, false, out).await
+    let missing = if args.dry_run {
+        Missing::Note
+    } else {
+        Missing::Create
+    };
+    let setup = prepare(
+        ctx,
+        &args.local,
+        &args.remote,
+        args.exclude.as_deref(),
+        missing,
+    )
+    .await?;
+    let remote_dir = nc_api::client::normalize_path(&args.remote);
+    if setup.remote_missing {
+        // Nothing to list, and nothing to compare with.
+        writeln!(
+            out,
+            "/{remote_dir} isn't on the server{}: a sync creates it and uploads what is in {}.",
+            if setup.local_missing {
+                format!(", nor {} here", setup.root.display())
+            } else {
+                String::new()
+            },
+            setup.root.display()
+        )?;
+        writeln!(out, "dry run, nothing changed")?;
+        return Ok(());
+    }
+    let adopt = adopting(&setup.journal)?;
+    if setup.local_missing {
+        writeln!(
+            out,
+            "{} isn't there: a sync creates it, then does this:",
+            setup.root.display()
+        )?;
+        // The plan for an empty folder, in a scratch folder of our own.
+        let empty = ctx.dirs.cache.join("dry-run-empty");
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).with_context(|| format!("creating {}", empty.display()))?;
+        let folder = Folder {
+            root: empty,
+            journal: &setup.journal,
+            ignore: &setup.rules,
+        };
+        return run_folder(&folder, &setup.remote, &args, adopt, out).await;
+    }
+    run_folder(&setup.folder(), &setup.remote, &args, adopt, out).await
 }
 
 /// One run of `folder`, asking before going past a safety check, and the
-/// report. `adopt`: see [`SyncOptions::adopt`].
-pub(crate) async fn run_folder(
+/// report. `adopt`: see [`SyncOptions::adopt`]; once a run gets through
+/// the whole folder, the [`ADOPT_META`] mark is cleared.
+pub(crate) async fn run_folder<R: Remote>(
     folder: &Folder<'_>,
-    remote: &DavRemote,
+    remote: &R,
     args: &SyncArgs,
     adopt: bool,
     out: &mut impl Write,
@@ -173,7 +314,18 @@ pub(crate) async fn run_folder(
             cancel.cancel();
         });
     }
+    run_folder_until(folder, remote, args, adopt, &cancel, out).await
+}
 
+/// [`run_folder`], stopped by `cancel`.
+async fn run_folder_until<R: Remote>(
+    folder: &Folder<'_>,
+    remote: &R,
+    args: &SyncArgs,
+    adopt: bool,
+    cancel: &CancellationToken,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     let mut opts = SyncOptions {
         exec: ExecOptions::default(),
         confirmed: args.yes,
@@ -184,7 +336,7 @@ pub(crate) async fn run_folder(
         conflict_stage: crate::conflicts::stage_dir(folder.journal),
         ..SyncOptions::default()
     };
-    let mut report = run_once(folder, remote, &opts, &cancel).await?;
+    let mut report = run_once(folder, remote, &opts, cancel).await?;
     if report.stopped_by_guard() && !args.dry_run {
         describe_guard(&report.plan, out)?;
         if !confirm("Sync anyway?")? {
@@ -193,10 +345,34 @@ pub(crate) async fn run_folder(
         // Only what was shown: if the drive went away meanwhile and the
         // plan grew, it stops again.
         opts.approved = report.plan.guard.clone();
-        report = run_once(folder, remote, &opts, &cancel).await?;
+        report = run_once(folder, remote, &opts, cancel).await?;
         if report.stopped_by_guard() {
             describe_guard(&report.plan, out)?;
             bail!("more would be deleted than you confirmed; nothing was changed");
+        }
+    }
+    // Adopted: once a run got through the whole folder, every file on both
+    // sides is recorded, and later runs needn't trust size and time.
+    let whole = !args.dry_run
+        && !cancel.is_cancelled()
+        && report.outcome.as_ref().is_some_and(|o| o.stopped.is_none());
+    if adopt && whole {
+        folder
+            .journal
+            .write(vec![journal::Op::SetMeta {
+                key: ADOPT_META.into(),
+                value: None,
+            }])
+            .await
+            .context("clearing the adoption mark")?;
+    }
+    if whole {
+        // Placeholders of the official client's virtual files, now that
+        // the files are here.
+        match engine::adopt::finish_placeholders(&folder.root, folder.journal).await {
+            Ok(0) => {}
+            Ok(n) => writeln!(out, "Removed {n} virtual-file placeholder(s) (.nextcloud).")?,
+            Err(e) => tracing::warn!("removing virtual-file placeholders: {e}"),
         }
     }
     print_report(&report, args.dry_run, out)?;
@@ -278,9 +454,9 @@ pub(crate) fn absolute(p: &Path) -> anyhow::Result<PathBuf> {
     }
 }
 
-async fn run_once(
+async fn run_once<R: Remote>(
     folder: &Folder<'_>,
-    remote: &DavRemote,
+    remote: &R,
     opts: &SyncOptions,
     cancel: &CancellationToken,
 ) -> anyhow::Result<Report> {
@@ -556,7 +732,219 @@ fn print_report(r: &Report, dry_run: bool, out: &mut impl Write) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
-    use super::absolute;
+    use std::path::{Path, PathBuf};
+
+    use engine::config::{Account, Config, FolderConfig};
+    use engine::ignore::IgnoreRules;
+    use engine::runner::ADOPT_META;
+    use engine::sync::Folder;
+    use journal::Journal;
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{
+        Missing, SyncArgs, absolute, check_folder, local_folder, run_folder_until, server_folder,
+    };
+
+    fn config_with(folder: &Path) -> Config {
+        Config {
+            accounts: vec![Account {
+                id: "a".into(),
+                server: "https://cloud.example.com/".into(),
+                login_name: "alice".into(),
+                user_id: "alice".into(),
+                display_name: "Alice".into(),
+                trusted_certificate: None,
+                folders: vec![FolderConfig {
+                    id: "f".into(),
+                    local_path: folder.to_owned(),
+                    remote_path: "/".into(),
+                    paused: false,
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn folders_the_app_refuses_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = dunce::canonicalize(tmp.path()).unwrap();
+        let dirs = platform::AppDirs::under_root(t.join("bettersync"));
+        let app_folder = t.join("Nextcloud");
+        std::fs::create_dir(&app_folder).unwrap();
+        let cfg = config_with(&app_folder);
+        let refused = |p: PathBuf| check_folder(&dirs, &cfg, &p).unwrap_err().to_string();
+
+        if let Some(home) = std::env::home_dir() {
+            assert!(refused(home).contains("home folder"));
+        }
+        // BetterSync's own data (journals, logs), and a folder around it.
+        assert!(refused(dirs.data.join("journals")).contains("own files"));
+        assert!(refused(dirs.logs.clone()).contains("own files"));
+        assert!(refused(t.clone()).contains("own files"));
+        // A folder the app syncs, and one inside it.
+        assert!(refused(app_folder.clone()).contains("synced already"));
+        assert!(refused(app_folder.join("Photos")).contains("synced already"));
+
+        check_folder(&dirs, &cfg, &t.join("Other")).unwrap();
+        check_folder(&dirs, &Config::default(), &app_folder).unwrap();
+    }
+
+    #[test]
+    fn a_missing_local_folder_is_created_only_when_asked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("new");
+
+        assert!(local_folder(&dir, false, Missing::Note).unwrap());
+        assert!(!dir.exists(), "a dry run creates nothing");
+        assert!(local_folder(&dir, false, Missing::Refuse).is_err());
+        assert!(!dir.exists());
+        let err = local_folder(&dir, true, Missing::Create).unwrap_err();
+        assert!(err.to_string().contains("synced before"), "{err}");
+        assert!(!dir.exists());
+
+        assert!(!local_folder(&dir, false, Missing::Create).unwrap());
+        assert!(dir.is_dir());
+        assert!(!local_folder(&dir, true, Missing::Refuse).unwrap());
+    }
+
+    async fn server() -> (MockServer, nc_api::Client) {
+        let server = MockServer::start().await;
+        let url = nc_api::Url::parse(&server.uri()).unwrap();
+        let creds = nc_api::Credentials {
+            login_name: "alice".into(),
+            app_password: "secret".into(),
+        };
+        let client = nc_api::Client::new(&url, creds, "alice").unwrap();
+        // Anything else (the PROPFIND of the folder) is a 404.
+        Mock::given(method("MKCOL"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        (server, client)
+    }
+
+    async fn mkcols(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "MKCOL")
+            .map(|r| r.url.path().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_missing_server_folder_is_created_only_when_asked() {
+        let (server, client) = server().await;
+
+        // Adopting: refused, nothing created (a typo in the path must not
+        // make an empty folder that the adopted files then look deleted
+        // from).
+        let err = server_folder(&client, "/Wrok/2026", false, Missing::Refuse)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("isn't on the server"), "{err}");
+        // A dry run: noted, nothing created.
+        assert!(
+            server_folder(&client, "/Wrok/2026", false, Missing::Note)
+                .await
+                .unwrap()
+        );
+        // Synced before: an error whatever was asked.
+        let err = server_folder(&client, "/Wrok/2026", true, Missing::Create)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("synced before"), "{err}");
+        assert!(mkcols(&server).await.is_empty());
+
+        // A first sync creates it.
+        assert!(
+            !server_folder(&client, "/Work/2026", false, Missing::Create)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            mkcols(&server).await,
+            [
+                "/remote.php/dav/files/alice/Work",
+                "/remote.php/dav/files/alice/Work/2026"
+            ]
+        );
+    }
+
+    struct Adopted {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        journal: Journal,
+        rules: IgnoreRules,
+        remote: testkit::MemRemote,
+    }
+
+    impl Adopted {
+        async fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("local");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("a.txt"), "a").unwrap();
+            let journal = Journal::open(&tmp.path().join("data/journals/j.db")).unwrap();
+            journal
+                .write(vec![journal::Op::SetMeta {
+                    key: ADOPT_META.into(),
+                    value: Some("size and modification time".into()),
+                }])
+                .await
+                .unwrap();
+            Self {
+                _tmp: tmp,
+                root,
+                journal,
+                rules: IgnoreRules::new("").unwrap(),
+                remote: testkit::MemRemote::default(),
+            }
+        }
+
+        async fn run(&self, dry_run: bool, cancel: &CancellationToken) -> anyhow::Result<()> {
+            let folder = Folder {
+                root: self.root.clone(),
+                journal: &self.journal,
+                ignore: &self.rules,
+            };
+            let args = SyncArgs {
+                local: self.root.clone(),
+                remote: "/".into(),
+                exclude: None,
+                yes: false,
+                dry_run,
+                retry_now: false,
+                new_folder_limit: None,
+            };
+            let mut out = Vec::new();
+            run_folder_until(&folder, &self.remote, &args, true, cancel, &mut out).await
+        }
+
+        fn adopting(&self) -> bool {
+            super::adopting(&self.journal).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_adoption_mark_stays_until_a_run_gets_through() {
+        let site = Adopted::new().await;
+        site.run(true, &CancellationToken::new()).await.unwrap();
+        assert!(site.adopting(), "a dry run keeps it");
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(site.run(false, &cancelled).await.is_err());
+        assert!(site.adopting(), "an interrupted run keeps it");
+
+        site.run(false, &CancellationToken::new()).await.unwrap();
+        assert!(!site.adopting(), "a whole run clears it");
+        assert!(site.journal.count().unwrap() > 0);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

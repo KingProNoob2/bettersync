@@ -25,6 +25,7 @@ enum TrayCommand {
         h: f64,
     },
     PauseResume,
+    PauseHour,
     SyncNow,
     Settings,
     Conflicts,
@@ -37,6 +38,7 @@ struct Tray {
     icon: TrayIcon,
     status: MenuItem,
     pause: MenuItem,
+    pause_hour: MenuItem,
     sync_now: MenuItem,
     conflicts: MenuItem,
     /// Checking for and installing updates; none when they're off.
@@ -95,6 +97,7 @@ fn icon(o: Overall) -> Result<Icon, TrayError> {
 pub(crate) fn install(cx: &mut App) -> Result<(), TrayError> {
     let status = MenuItem::new("Starting…", false, None);
     let pause = MenuItem::new("Pause syncing", true, None);
+    let pause_hour = MenuItem::new("Pause for 1 hour", true, None);
     let sync_now = MenuItem::new("Sync now", true, None);
     let settings = MenuItem::new("Settings…", true, None);
     let conflicts = MenuItem::new("Resolve conflicts…", false, None);
@@ -106,6 +109,7 @@ pub(crate) fn install(cx: &mut App) -> Result<(), TrayError> {
         &status,
         &PredefinedMenuItem::separator(),
         &pause,
+        &pause_hour,
         &sync_now,
         &PredefinedMenuItem::separator(),
         &conflicts,
@@ -121,6 +125,7 @@ pub(crate) fn install(cx: &mut App) -> Result<(), TrayError> {
 
     let mut ids: Vec<(MenuId, TrayCommand)> = vec![
         (pause.id().clone(), TrayCommand::PauseResume),
+        (pause_hour.id().clone(), TrayCommand::PauseHour),
         (sync_now.id().clone(), TrayCommand::SyncNow),
         (settings.id().clone(), TrayCommand::Settings),
         (conflicts.id().clone(), TrayCommand::Conflicts),
@@ -179,6 +184,7 @@ pub(crate) fn install(cx: &mut App) -> Result<(), TrayError> {
         icon: tray,
         status,
         pause,
+        pause_hour,
         sync_now: sync_now.clone(),
         conflicts,
         update: updates,
@@ -201,6 +207,7 @@ fn run(cmd: TrayCommand, cx: &mut App) {
                 .all(|f| f.state == engine::supervisor::SyncState::Paused);
             app::set_all_paused(!paused, cx);
         }
+        TrayCommand::PauseHour => app::pause_for(std::time::Duration::from_secs(3600), cx),
         TrayCommand::SyncNow => app::sync_now(None, cx),
         TrayCommand::Settings => crate::settings::open(cx),
         TrayCommand::Conflicts => crate::issues::open_conflicts(cx),
@@ -260,6 +267,8 @@ fn update(cx: &mut App) {
             "Pause syncing"
         });
         tray.pause.set_enabled(menu.folders);
+        tray.pause_hour
+            .set_enabled(menu.folders && !menu.all_paused);
         // Paused folders don't sync: the item would do nothing.
         tray.sync_now.set_enabled(!menu.all_paused && menu.folders);
         tray.conflicts.set_enabled(menu.conflicts);

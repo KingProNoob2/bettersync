@@ -16,6 +16,7 @@
 //! Whether a name is *allowed on a given OS* (Windows reserved names, …) is a
 //! separate question: see [`portable_name_problem`].
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -188,10 +189,22 @@ impl SyncPath {
     /// The local path under `root`, using these exact (NFC) names. When the
     /// name on disk differs (an NFD name on Linux, where file systems don't
     /// normalize), use the name recorded by the scanner instead.
+    ///
+    /// Always inside `root`, one component per segment: each segment goes
+    /// through [`local_name`], so on Windows a server name such as
+    /// `..\..\x` or `C:x` can't climb out of `root` or name a device.
     pub fn to_local(&self, root: &Path) -> PathBuf {
         let mut p = root.to_path_buf();
-        p.extend(self.segments());
+        for seg in self.local_segments() {
+            p.push(&*seg);
+        }
         p
+    }
+
+    /// The segments, root first, each as [`local_name`] makes it: the
+    /// components of [`to_local`](Self::to_local) below the root.
+    pub fn local_segments(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        self.segments().map(local_name)
     }
 
     /// Build a path from parts that are already known to be valid NFC
@@ -404,9 +417,69 @@ impl ServerNames {
     }
 }
 
+/// `name` (one segment of a [`SyncPath`]) as one component of a local path
+/// on this OS.
+///
+/// A `SyncPath` name may hold anything but `/` and control characters, as
+/// names on the server and on macOS and Linux may: `\` and `:` are
+/// ordinary characters there. On Windows they are not: `\` separates
+/// components, `C:` starts a drive path, `a:b` names a stream of `a`, a
+/// trailing dot or space is dropped (`a.` is `a`), and `CON` or `COM1` is
+/// a device. Such a name can't be on a Windows disk at all (the reconciler
+/// reports it, see [`portable_name_problem`]); where one is turned into a
+/// path anyway, it's [`windows_local_name`]d so the path stays where it
+/// should be. Elsewhere names are used as they are.
+pub fn local_name(name: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        windows_local_name(name)
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// `name` made safe as one component of a Windows path: unchanged if
+/// Windows takes it ([`portable_name_problem`] finds nothing), else with
+/// the characters Windows reserves, a trailing run of dots and spaces, and
+/// the first character of a device name moved to the private-use area
+/// (U+F000 plus the character), as Cygwin and WSL store such names on
+/// NTFS. The result is one plain file name: no separator, drive, stream or
+/// device, and it never ends in a dot or space.
+pub fn windows_local_name(name: &str) -> Cow<'_, str> {
+    if portable_name_problem(name).is_none() {
+        return Cow::Borrowed(name);
+    }
+    // Every character moved is ASCII, so the result is a valid char.
+    let private = |c: char| char::from_u32(0xF000 + c as u32).unwrap_or('_');
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if WINDOWS_RESERVED.contains(c) || c == '/' || (c as u32) < 0x20 {
+                private(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+    let kept = out.trim_end_matches(['.', ' ']).len();
+    if kept < out.len() {
+        let tail: String = out[kept..].chars().map(private).collect();
+        out.truncate(kept);
+        out.push_str(&tail);
+    }
+    if portable_name_problem(&out) == Some(NameProblem::ReservedName) {
+        // Device names start with an ASCII letter.
+        let first = out.chars().next().map_or('_', private);
+        out = std::iter::once(first).chain(out.chars().skip(1)).collect();
+    }
+    Cow::Owned(out)
+}
+
+/// The characters Windows doesn't allow in a name.
+const WINDOWS_RESERVED: &str = r#"<>:"\|?*"#;
+
 /// Check one name against Windows' rules.
 pub fn portable_name_problem(name: &str) -> Option<NameProblem> {
-    if let Some(c) = name.chars().find(|c| r#"<>:"\|?*"#.contains(*c)) {
+    if let Some(c) = name.chars().find(|c| WINDOWS_RESERVED.contains(*c)) {
         return Some(NameProblem::ReservedChar(c));
     }
     if name.ends_with('.') || name.ends_with(' ') {
@@ -528,6 +601,88 @@ mod tests {
         assert_eq!(SyncPath::from_local(root, &local).unwrap(), sp);
         assert_eq!(SyncPath::from_local(root, root).unwrap(), SyncPath::root());
         assert!(SyncPath::from_local(root, Path::new("/elsewhere/x")).is_err());
+    }
+
+    /// Server names that would leave their folder, or name something else,
+    /// if joined to a Windows path as they are.
+    const ESCAPING: [&str; 14] = [
+        r"..\..\..\Documents\thesis.docx",
+        r"C:\Windows\win.ini",
+        "C:x",
+        r"\\?\C:\x",
+        r"\\server\share\x",
+        r"\x",
+        "file.txt:stream",
+        "a:",
+        "..  ",
+        ". .",
+        "a.",
+        "CON",
+        "com1.txt",
+        "a<b>c\"d|e?f*",
+    ];
+
+    #[test]
+    fn windows_local_names_are_one_plain_component() {
+        for name in ESCAPING {
+            let local = windows_local_name(name);
+            assert!(matches!(local, Cow::Owned(_)), "{name:?}");
+            assert_eq!(portable_name_problem(&local), None, "{name:?} -> {local:?}");
+            assert!(!local.contains(['\\', '/', ':']), "{name:?} -> {local:?}");
+            assert!(!local.ends_with(['.', ' ']), "{name:?} -> {local:?}");
+            assert!(!local.is_empty() && local != "." && local != "..");
+            // Still a valid SyncPath name, and distinct per input.
+            assert!(SyncPath::root().join(&local).is_ok(), "{local:?}");
+        }
+        assert_eq!(
+            windows_local_name(r"..\x"),
+            "..\u{F05C}x",
+            "the Cygwin/WSL mapping"
+        );
+        assert_eq!(windows_local_name("a."), "a\u{F02E}");
+        assert_eq!(windows_local_name("CON"), "\u{F043}ON");
+        // Names Windows takes are used as they are.
+        for name in ["normal.txt", "...hidden", "Ünï cödé", "console.log", "a b"] {
+            assert!(matches!(windows_local_name(name), Cow::Borrowed(n) if n == name));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn local_names_elsewhere_are_kept() {
+        // `\` and `:` are ordinary characters on macOS and Linux.
+        let root = Path::new("/sync/root");
+        for name in ESCAPING {
+            assert_eq!(local_name(name), name);
+            let sp = p("dir").join(name).unwrap();
+            let local = sp.to_local(root);
+            assert_eq!(local, root.join("dir").join(name));
+            assert_eq!(local.parent(), Some(root.join("dir").as_path()));
+            assert_eq!(SyncPath::from_local(root, &local).unwrap(), sp);
+        }
+    }
+
+    /// On Windows a server name never takes a local path out of its
+    /// folder (bug: `..\..\x` from the server was joined as it was).
+    #[cfg(windows)]
+    #[test]
+    fn local_paths_stay_inside_the_root_on_windows() {
+        let root = Path::new(r"C:\Users\me\Sync");
+        for name in ESCAPING {
+            let sp = p("dir").join(name).unwrap();
+            let local = sp.to_local(root);
+            let below: Vec<_> = local.strip_prefix(root).unwrap().components().collect();
+            assert_eq!(below.len(), 2, "{name:?} -> {}", local.display());
+            assert!(
+                below.iter().all(|c| matches!(c, Component::Normal(_))),
+                "{name:?} -> {}",
+                local.display()
+            );
+            assert_eq!(local.parent(), Some(root.join("dir").as_path()));
+            let abs = std::path::absolute(&local).unwrap();
+            assert!(abs.starts_with(root), "{name:?} -> {}", abs.display());
+        }
+        assert_eq!(p("ok/name.txt").to_local(root), root.join(r"ok\name.txt"));
     }
 
     #[cfg(unix)]

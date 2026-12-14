@@ -93,6 +93,10 @@ struct Decider<'g, 'a> {
     /// For a type-changed conflict: the node holding the new item, whose
     /// side the conflict reports along with its own.
     partner: Vec<Option<NodeId>>,
+    /// Folders kept on a side because they hold hidden items there
+    /// ([`ProblemKind::HoldsIgnored`]). Reported, but not frozen: the
+    /// rest of their contents syncs as usual.
+    kept_on: Vec<Option<Side>>,
 }
 
 fn side_index(s: Side) -> usize {
@@ -130,6 +134,7 @@ pub(super) fn decide(g: &Graph<'_>, input: &Input<'_>, opts: &Options<'_>) -> De
         problem: vec![None; n],
         silent: g.nodes.iter().map(|node| node.unknown).collect(),
         partner: vec![None; n],
+        kept_on: vec![None; n],
     };
 
     let mut fate = d.fates();
@@ -239,8 +244,21 @@ impl Decider<'_, '_> {
                 }
             }
         }
+        // A folder holding hidden items that must survive (ignored ones
+        // not marked deletable, kept copies of excluded folders): they have
+        // no node, so nothing else stops a recursive delete. The folder
+        // stays with them; its other contents are judged one by one below,
+        // and deleted if they can be.
         let other = gone_on.other();
         let node = &self.g.nodes[n];
+        let holds_hidden = match other {
+            Side::Local => node.local.map(|l| &l.path),
+            Side::Remote => node.remote.map(|r| &r.path),
+        }
+        .is_some_and(|p| self.g.holds_hidden(other, p));
+        if holds_hidden {
+            self.kept_on[n] = Some(other);
+        }
         if node.present(other) {
             let changed = node.moved(other) || (!node.is_dir() && node.changed(other));
             if changed {
@@ -293,7 +311,7 @@ impl Decider<'_, '_> {
                 ok = false;
             }
         }
-        ok
+        ok && !holds_hidden
     }
 
     /// An unknown path may have no node (a server item with a name that
@@ -650,10 +668,25 @@ impl Decider<'_, '_> {
             }
         }
 
-        // Clean: live, not blocked, and so is everything inside.
+        // Clean: live, not blocked, and so is everything inside. Inside by
+        // the journal's and the server's placement too, as a folder's ETag
+        // sums up what the server has in it: a node held where the journal
+        // or the server has it inside a folder (a move out or in that
+        // doesn't happen in this plan) leaves the journal disagreeing with
+        // that ETag, so the folder isn't clean either.
         let mut clean = vec![false; n];
         let mut deleted_local = 0;
         let mut deleted_remote = 0;
+        let mut held_in = vec![false; n];
+        for c in 1..n {
+            if !blocked[c] || !matches!(fate[c], Fate::Live | Fate::Kept) {
+                continue;
+            }
+            let node = &g.nodes[c];
+            for place in [&node.base_place, &node.remote_place].into_iter().flatten() {
+                held_in[place.parent] = true;
+            }
+        }
         for &id in order.iter().rev() {
             clean[id] = match fate[id] {
                 Fate::Live => {
@@ -662,6 +695,7 @@ impl Decider<'_, '_> {
                             clean[c]
                                 || matches!(fate[c], Fate::Delete { .. } | Fate::Gone | Fate::Dead)
                         })
+                        && !held_in[id]
                 }
                 Fate::Delete { on } => {
                     match on {
@@ -676,7 +710,8 @@ impl Decider<'_, '_> {
         }
         clean[ROOT] = self.final_children[ROOT]
             .iter()
-            .all(|&c| clean[c] || matches!(fate[c], Fate::Delete { .. } | Fate::Gone | Fate::Dead));
+            .all(|&c| clean[c] || matches!(fate[c], Fate::Delete { .. } | Fate::Gone | Fate::Dead))
+            && !held_in[ROOT];
         self.unclean_above_unknown(&mut clean);
 
         let mut conflicts = Vec::new();
@@ -700,6 +735,20 @@ impl Decider<'_, '_> {
                     local: node.local.map(|l| l.path.clone()),
                     remote: node.remote.map(|r| r.path.clone()),
                 });
+            } else if let Some(kept_on) = self.kept_on[id]
+                && fate[id] == Fate::Kept
+                && !blocked[id]
+            {
+                // Only the top-most of nested kept folders.
+                let parent = node.base_place.as_ref().map_or(ROOT, |p| p.parent);
+                if self.kept_on[parent] != Some(kept_on) || fate[parent] != Fate::Kept {
+                    problems.push(Problem {
+                        kind: ProblemKind::HoldsIgnored { kept_on },
+                        path: self.path_of(id),
+                        local: node.local.map(|l| l.path.clone()),
+                        remote: node.remote.map(|r| r.path.clone()),
+                    });
+                }
             }
         }
         conflicts.sort_by(|a, b| a.path.cmp(&b.path));

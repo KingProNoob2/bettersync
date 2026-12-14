@@ -134,6 +134,8 @@ struct Setup {
     abort: Option<AbortHandle>,
     /// The login link was copied: the button says so.
     copied: bool,
+    /// Start at login, as the last step shows it (once a folder is added).
+    autostart: Option<bool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -191,6 +193,7 @@ impl Setup {
             trusted: None,
             abort: None,
             copied: false,
+            autostart: None,
             _subscriptions: subscriptions,
         }
     }
@@ -294,13 +297,7 @@ impl Setup {
             cx.notify();
             return;
         }
-        self.official = official_folders()
-            .into_iter()
-            .find(|(url, user)| {
-                same_server(url, &account.server)
-                    && user.as_deref().is_none_or(|u| u == account.user_id)
-            })
-            .and_then(|_| official_folder_for(&account));
+        self.official = official_folder_for(&account);
         self.account = Some((account.id.clone(), account.server.clone()));
         self.step = Step::Folder;
         cx.notify();
@@ -408,6 +405,7 @@ impl Setup {
             let result = added.await;
             let _ = this.update(cx, |s, cx| match result {
                 Ok(_) => {
+                    s.autostart = Some(start_at_login_after_setup(cx));
                     s.step = Step::Done {
                         folder: Some(local_path),
                     };
@@ -418,6 +416,29 @@ impl Setup {
         })
         .detach();
     }
+}
+
+/// After a folder is added: turn on start at login for the first folder of
+/// a release build (a sync client that doesn't run doesn't sync), and say
+/// whether it is on. Development builds leave it as it is: they'd register
+/// themselves.
+fn start_at_login_after_setup(cx: &App) -> bool {
+    let first = app::engine(cx)
+        .config()
+        .accounts
+        .iter()
+        .map(|a| a.folders.len())
+        .sum::<usize>()
+        == 1;
+    if first && !cfg!(debug_assertions) && !platform::autostart::is_enabled() {
+        match platform::autostart::this_app()
+            .and_then(|exe| platform::autostart::set_enabled(true, &exe))
+        {
+            Ok(()) => tracing::info!("start at login turned on"),
+            Err(e) => tracing::warn!("turning on start at login: {e}"),
+        }
+    }
+    platform::autostart::is_enabled()
 }
 
 // ---- Network steps, on the engine's runtime ----------------------------------
@@ -564,18 +585,33 @@ fn official_folders() -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// The official client's first folder for `account`.
+/// The official client's first folder for `account`: from its account
+/// for the same server and user. One that doesn't say its user counts only
+/// when it's the only one for that server: else it may be someone else's.
 fn official_folder_for(account: &Account) -> Option<Official> {
-    platform::official_config_candidates()
+    let on_server: Vec<_> = platform::official_config_candidates()
         .into_iter()
         .filter_map(|p| engine::official_config::load(&p).ok())
         .flat_map(|c| c.accounts)
         .filter(|a| same_server(&a.url, &account.server))
-        .flat_map(|a| a.folders)
+        .collect();
+    let is_me = |u: &str| u == account.user_id || u == account.login_name;
+    let mine = match on_server
+        .iter()
+        .find(|a| a.user.as_deref().is_some_and(is_me))
+    {
+        Some(a) => a,
+        None => match on_server.as_slice() {
+            [only] if only.user.is_none() => only,
+            _ => return None,
+        },
+    };
+    mine.folders
+        .iter()
         .find(|f| !f.virtual_files)
         .map(|f| Official {
-            local_path: f.local_path,
-            remote_path: f.remote_path,
+            local_path: f.local_path.clone(),
+            remote_path: f.remote_path.clone(),
         })
 }
 
@@ -933,6 +969,22 @@ impl Setup {
                     .child(div().text_lg().font_semibold().child("All set")),
             )
             .child(div().text_sm().child(text))
+            .when_some(self.autostart, |el, on| {
+                el.child(
+                    Checkbox::new("autostart")
+                        .checked(on)
+                        .label("Start BetterSync when I log in")
+                        .on_click(cx.listener(|s, on: &bool, _, cx| {
+                            let result = platform::autostart::this_app()
+                                .and_then(|exe| platform::autostart::set_enabled(*on, &exe));
+                            match result {
+                                Ok(()) => s.autostart = Some(*on),
+                                Err(e) => s.error = Some(format!("Start at login: {e}")),
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -965,12 +1017,22 @@ impl Render for Setup {
                 .update(cx, |i, cx| i.set_value(remote, window, cx));
             self.adopt = adoptable(&o.local_path).is_some();
         }
+        // The folder choice fills the window (its tree scrolls); the other
+        // steps scroll when they don't fit.
+        let scrolling = |el: gpui::AnyElement| {
+            div()
+                .id("setup-step")
+                .size_full()
+                .overflow_y_scroll()
+                .child(el)
+                .into_any_element()
+        };
         let body = match self.step.clone() {
-            Step::Server | Step::Connecting => self.server_step(cx),
-            Step::Login { url } => self.login_step(&url, cx),
-            Step::Folder => self.folder_step(cx),
+            Step::Server | Step::Connecting => scrolling(self.server_step(cx)),
+            Step::Login { url } => scrolling(self.login_step(&url, cx)),
+            Step::Folder => scrolling(self.folder_step(cx)),
             Step::Choose | Step::Adding => self.choose_step(cx),
-            Step::Done { folder } => self.done_step(folder, cx),
+            Step::Done { folder } => scrolling(self.done_step(folder, cx)),
         };
         let error: Option<SharedString> = self.error.clone().map(Into::into);
         div()
@@ -997,7 +1059,16 @@ impl Render for Setup {
                                 .text_color(cx.theme().danger)
                                 .size_4(),
                         )
-                        .child(div().flex_1().text_sm().child(e)),
+                        .child(
+                            div()
+                                .id("setup-error")
+                                .flex_1()
+                                .min_w_0()
+                                .max_h(px(120.))
+                                .overflow_y_scroll()
+                                .text_sm()
+                                .child(e),
+                        ),
                 )
             })
     }

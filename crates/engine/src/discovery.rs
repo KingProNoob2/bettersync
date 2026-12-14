@@ -9,6 +9,11 @@
 //! the journal what the reconciler needs of it. Everything else is listed,
 //! up to [`MAX_CONCURRENT_LISTINGS`] at a time.
 //!
+//! The journal has no rows for what the ignore rules hide, though, so the
+//! engine lists an unchanged folder in full before the reconciler may
+//! delete it on the server ([`list_unchanged`]), and lists everything when
+//! the ignore rules changed.
+//!
 //! A listing that fails makes that directory *unknown*: the reconciler
 //! leaves everything in it alone. It is never treated as empty.
 
@@ -82,8 +87,52 @@ pub async fn discover<R: Remote>(
         moved_excluded: Vec::new(),
     };
     let mut pending = Vec::new();
-    take_listing(journal, first, &mut excluded, &mut snap, &mut pending)?;
+    take_listing(journal, first, &mut excluded, &[], &mut snap, &mut pending)?;
+    list_all(remote, journal, pending, &mut excluded, &[], &mut snap).await?;
+    Ok(snap)
+}
 
+/// List, in full, folders whose contents [`discover`] took from the journal
+/// because their ETag didn't change: each of `dirs` with everything in it,
+/// and the folders on the way to it, where they are unchanged ones. Their
+/// ETag says nothing changed that the journal knows of, but the journal
+/// has no rows for what this sync doesn't see (ignored items, items that
+/// can't be synced). The engine asks before a folder may be deleted on the
+/// server, so that a delete doesn't take those along.
+pub async fn list_unchanged<R: Remote>(
+    remote: &R,
+    journal: &Journal,
+    snap: &mut RemoteSnapshot,
+    dirs: &[SyncPath],
+    excluded: &[SyncPath],
+) -> Result<(), journal::Error> {
+    let tops: Vec<SyncPath> = snap
+        .unchanged
+        .iter()
+        .filter(|u| {
+            dirs.iter()
+                .any(|d| d == *u || u.is_ancestor_of(d) || d.is_ancestor_of(u))
+        })
+        .cloned()
+        .collect();
+    if tops.is_empty() {
+        return Ok(());
+    }
+    snap.unchanged.retain(|u| !tops.contains(u));
+    let mut excluded = excluded.to_vec();
+    list_all(remote, journal, tops, &mut excluded, dirs, snap).await
+}
+
+/// List `pending` and every changed folder below them (and those at, above
+/// or inside `force`), up to [`MAX_CONCURRENT_LISTINGS`] at a time.
+async fn list_all<R: Remote>(
+    remote: &R,
+    journal: &Journal,
+    mut pending: Vec<SyncPath>,
+    excluded: &mut Vec<SyncPath>,
+    force: &[SyncPath],
+    snap: &mut RemoteSnapshot,
+) -> Result<(), journal::Error> {
     let mut running = FuturesUnordered::new();
     loop {
         while running.len() < MAX_CONCURRENT_LISTINGS {
@@ -98,7 +147,7 @@ pub async fn discover<R: Remote>(
         };
         snap.listed += 1;
         match result {
-            Ok(listing) => take_listing(journal, listing, &mut excluded, &mut snap, &mut pending)?,
+            Ok(listing) => take_listing(journal, listing, excluded, force, snap, &mut pending)?,
             Err(e) => {
                 tracing::warn!(dir = %dir, error = %e, "listing failed; leaving it alone this run");
                 snap.unknown.push(dir);
@@ -108,15 +157,16 @@ pub async fn discover<R: Remote>(
     snap.items.sort_by(|a, b| a.path.cmp(&b.path));
     snap.unchanged.sort();
     snap.unknown.sort();
-    Ok(snap)
+    Ok(())
 }
 
-/// Add a listing's children; queue the changed directories, note the
-/// unchanged ones.
+/// Add a listing's children; queue the changed directories (and those at,
+/// above or inside `force`), note the unchanged ones.
 fn take_listing(
     journal: &Journal,
     listing: crate::remote::Listing,
     excluded: &mut Vec<SyncPath>,
+    force: &[SyncPath],
     snap: &mut RemoteSnapshot,
     pending: &mut Vec<SyncPath>,
 ) -> Result<(), journal::Error> {
@@ -135,7 +185,10 @@ fn take_listing(
             follow_exclusions(journal, &child, excluded, snap)?;
         }
         if child.kind == Kind::Dir && !excluded.iter().any(|e| e == &child.path) {
-            if unchanged(journal, &child)? {
+            let forced = force.iter().any(|f| {
+                *f == child.path || child.path.is_ancestor_of(f) || f.is_ancestor_of(&child.path)
+            });
+            if !forced && unchanged(journal, &child)? {
                 snap.unchanged.push(child.path.clone());
             } else {
                 pending.push(child.path.clone());

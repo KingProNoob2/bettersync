@@ -213,12 +213,48 @@ pub(crate) async fn record(
     Ok(current)
 }
 
-/// A staged copy lives alone in its own folder; remove both.
+/// A staged copy lives alone in its own folder; remove both. Only a path
+/// shaped as [`stage`] makes them is touched: a file directly inside a
+/// folder named by [`stage_id`].
 fn remove_staged(staged: &Path) {
+    let ours = staged.file_name().is_some()
+        && staged
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(is_stage_id)
+        && !staged
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    if !ours {
+        tracing::warn!(path = %staged.display(), "not removing a staged copy outside the staging area");
+        return;
+    }
     let _ = std::fs::remove_file(staged);
     if let Some(dir) = staged.parent() {
         let _ = std::fs::remove_dir(dir);
     }
+}
+
+/// Whether `name` is one [`stage_id`] makes.
+fn is_stage_id(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Where the server's version of a file named `name` is staged in
+/// `folder`: directly inside it, under its [local name](sync_path::local_name).
+/// `None` if that would be anywhere else. A server name holds what this
+/// OS may not take as one name (on Windows `..\..\x` or `C:\x`), and the
+/// staged copy is written, and later deleted, at this path.
+fn staged_target(folder: &Path, name: &str) -> Option<PathBuf> {
+    let name = sync_path::local_name(name);
+    let mut parts = Path::new(&*name).components();
+    match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(n)), None) if n == std::ffi::OsStr::new(&*name) => {}
+        _ => return None,
+    }
+    let target = folder.join(&*name);
+    (target.parent() == Some(folder)).then_some(target)
 }
 
 /// The folder in the staging area for the conflict at `path`.
@@ -253,9 +289,12 @@ pub(crate) async fn stage<R: Remote>(
             continue;
         }
         let folder = dir.join(stage_id(&c.path));
+        let Some(target) = staged_target(&folder, r.path.name()) else {
+            tracing::warn!(path = %r.path, "server version not staged: its name can't be a file name here");
+            continue;
+        };
         // Whatever an earlier, interrupted attempt left (it wasn't recorded).
         let _ = std::fs::remove_dir_all(&folder);
-        let target = folder.join(r.path.name());
         match download(remote, &r.path, &folder, &target, cancel).await {
             Ok(()) => {
                 c.staged = Some(target);
@@ -278,7 +317,7 @@ fn remove_stale_stages(dir: &Path, current: &std::collections::HashSet<String>) 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         // Only folders named as `stage_id` names them.
-        let ours = name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        let ours = is_stage_id(&name);
         if ours && !current.contains(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
@@ -787,6 +826,48 @@ mod tests {
             copy_name("v1.0", "Mac", s, 1, true),
             "v1.0 (conflict Mac 2026-12-07 101530)"
         );
+    }
+
+    #[test]
+    fn staged_copies_stay_in_their_folder() {
+        let folder = Path::new("stage").join("0123456789abcdef");
+        assert_eq!(
+            staged_target(&folder, "report.docx"),
+            Some(folder.join("report.docx"))
+        );
+        // Never outside the folder, however the name got here.
+        for bad in ["", ".", "..", "../x", "a/b", "/etc/passwd"] {
+            assert_eq!(staged_target(&folder, bad), None, "{bad:?}");
+        }
+        let evil = r"..\..\..\..\Documents\thesis.docx";
+        let target = staged_target(&folder, evil).expect("staged");
+        assert_eq!(target.parent(), Some(folder.as_path()));
+        if cfg!(windows) {
+            // Bug: joined as it was, this climbed out of the staging area.
+            assert_eq!(target.components().count(), folder.components().count() + 1);
+            assert_eq!(
+                staged_target(&folder, r"C:\x"),
+                Some(folder.join("C\u{F03A}\u{F05C}x"))
+            );
+        } else {
+            // An ordinary name on macOS and Linux.
+            assert_eq!(target, folder.join(evil));
+        }
+    }
+
+    #[test]
+    fn only_staged_copies_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("precious.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        remove_staged(&outside);
+        assert!(outside.exists());
+        let folder = tmp.path().join("0123456789abcdef");
+        std::fs::create_dir(&folder).unwrap();
+        let staged = folder.join("copy.txt");
+        std::fs::write(&staged, "staged").unwrap();
+        remove_staged(&staged);
+        assert!(!staged.exists() && !folder.exists());
     }
 
     #[test]

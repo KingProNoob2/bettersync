@@ -233,6 +233,26 @@ impl Pending {
     }
 }
 
+/// What the user asked of a run, beyond what to look at: kept for its retry
+/// when it fails or stops.
+#[derive(Debug)]
+struct Asked {
+    approved: Option<Guard>,
+    retry_now: bool,
+    forced: bool,
+}
+
+impl Asked {
+    /// Add this to `to`, unless `to` has a newer confirmation already.
+    fn keep(&self, to: &mut Pending) {
+        if to.approved.is_none() {
+            to.approved.clone_from(&self.approved);
+        }
+        to.retry_now |= self.retry_now;
+        to.forced |= self.forced;
+    }
+}
+
 /// Keeps one folder in sync.
 #[derive(Debug)]
 pub struct FolderRunner<'a, R> {
@@ -316,6 +336,12 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
         // They wait on their own, so new triggers still run as usual.
         let mut later = Pending::default();
         let mut later_at: Option<Instant> = None;
+        // The work of runs a safety guard stopped (the folders they were to
+        // scan): it rides along with the next run there's a new reason for,
+        // so it isn't lost when the guard goes away without a confirmation.
+        // Not a reason to run by itself, or the runs would just stop at the
+        // guard again.
+        let mut stalled = Pending::default();
         let mut failures = 0u32;
         // Runs in a row that stopped (a fatal error): their retry backs off.
         let mut stops = 0u32;
@@ -394,7 +420,16 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                 }
                 () = sleep_until(run_at.unwrap_or(now).into()), if run_at.is_some() => {
                     immediate = false;
-                    let job = std::mem::take(&mut pending);
+                    let mut job = std::mem::take(&mut stalled);
+                    job.merge(std::mem::take(&mut pending), Instant::now());
+                    // What the user asked for, kept for a retry of this run.
+                    let asked = Asked {
+                        approved: job.approved.clone(),
+                        retry_now: job.retry_now,
+                        forced: job.forced,
+                    };
+                    let kept_dirs = job.dirs.clone();
+                    let kept_remote = job.remote;
                     let full = job.full.is_some();
                     let why = job.full.map_or_else(
                         || {
@@ -452,6 +487,13 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                                     tracing::warn!("clearing the adoption mark: {e}");
                                 }
                             }
+                            if whole {
+                                match crate::adopt::finish_placeholders(&self.folder.root, self.folder.journal).await {
+                                    Ok(0) => {}
+                                    Ok(n) => tracing::info!("removed {n} virtual-file placeholder(s)"),
+                                    Err(e) => tracing::warn!("removing virtual-file placeholders: {e}"),
+                                }
+                            }
                             case_sensitive = Some(report.case_sensitive);
                             server_etag = Some(report.remote_etag.clone());
                             let stop = report.outcome.as_ref().and_then(|o| o.stopped.clone());
@@ -461,7 +503,18 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                                 if let Some(g) = &report.plan.guard {
                                     emit(RunnerEvent::Guard(g.clone()));
                                 }
+                                // Nothing ran: what this run was to look at
+                                // still needs a look.
+                                stalled.full = stalled.full.or(job.full);
+                                stalled.dirs.extend(kept_dirs);
+                                stalled.remote |= kept_remote;
+                                stalled.retry_now |= asked.retry_now;
+                                stalled.touch(Instant::now());
                             } else {
+                                if stop.is_some() {
+                                    // Retried: what the user asked for still holds.
+                                    asked.keep(&mut later);
+                                }
                                 self.follow_up(&report, wait, &mut later, &mut later_at, &mut retry_at);
                             }
                             emit(RunnerEvent::Finished(Box::new(report)));
@@ -482,6 +535,10 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                             let delay = retry_delay(o, failures);
                             emit(RunnerEvent::Failed { error: error_text(&e), retry_in: delay });
                             pending.full.get_or_insert("retrying after an error");
+                            // The retry is what the user asked for, too: a
+                            // confirmed guard, retrying failed paths now,
+                            // running while held for power.
+                            asked.keep(&mut pending);
                             pending.touch(Instant::now());
                             retry_at = Some(Instant::now() + delay);
                         }
@@ -583,6 +640,9 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
         let Some(outcome) = &report.outcome else {
             return;
         };
+        // Paths whose op this run didn't try: held (too new, say), skipped
+        // after another op failed, or not run.
+        let mut untried: BTreeSet<&SyncPath> = BTreeSet::new();
         for (planned, status) in report.plan.ops.iter().zip(&outcome.status) {
             match status {
                 // Something changed under the op: look again soon.
@@ -590,6 +650,9 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
                     later.dirs.insert(parent(op_path(&planned.op)));
                     later.remote = true;
                     soonest(now + self.opts.debounce);
+                }
+                OpStatus::Held | OpStatus::Skipped { .. } | OpStatus::NotRun => {
+                    untried.insert(op_path(&planned.op));
                 }
                 _ => {}
             }
@@ -600,10 +663,20 @@ impl<'a, R: Remote> FolderRunner<'a, R> {
             soonest(now + self.opts.min_age + Duration::from_millis(100));
         }
         // Paths waiting for an error backoff: when the first one is due.
+        // One due already was left out of this run (its folder wasn't
+        // scanned), so the next run looks at once. Unless this run had an
+        // op for it and didn't try it: what held it back brings it back
+        // (the file settling, the op it waits for), or else the retry delay
+        // does. Running at once would only hold it back again, run after
+        // run.
         if let Ok(errors) = self.folder.journal.errors() {
             let wall = unix_now();
-            if let Some(due) = errors.iter().map(|e| e.retry_at).min() {
-                let wait = Duration::from_secs(u64::try_from(due - wall).unwrap_or(0));
+            let wait = |e: &journal::PathError| match u64::try_from(e.retry_at - wall) {
+                Ok(secs) if secs > 0 => Duration::from_secs(secs),
+                _ if untried.contains(&e.path) => self.opts.retry,
+                _ => Duration::ZERO,
+            };
+            if let Some(wait) = errors.iter().map(wait).min() {
                 for e in &errors {
                     later.dirs.insert(parent(&e.path));
                 }

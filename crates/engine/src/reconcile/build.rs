@@ -164,17 +164,25 @@ pub(super) struct Graph<'a> {
     local_count: usize,
     remote_count: usize,
     any_unknown: bool,
+    /// Local folders holding, at any depth, items the plan has no node for
+    /// that a recursive delete would take along (see `visible`).
+    local_holders: HashSet<SyncPath>,
+    /// The same on the server.
+    remote_holders: HashSet<SyncPath>,
 }
 
 /// The items of one side inside `scope` that aren't ignored or excluded,
-/// sorted by path, without duplicates.
+/// sorted by path, without duplicates. Also the folders that hold hidden
+/// items a recursive delete must not take along: excluded ones, and ignored
+/// ones not marked deletable (`]`). Each such folder is listed with all
+/// its ancestors inside the scope.
 fn visible<'a, T>(
     items: &'a [T],
     path: impl Fn(&T) -> &SyncPath,
     kind: impl Fn(&T) -> Kind,
     scope: &SyncPath,
     opts: &Options<'_>,
-) -> Vec<&'a T> {
+) -> (Vec<&'a T>, HashSet<SyncPath>) {
     let mut v: Vec<&T> = items
         .iter()
         .filter(|i| scope.is_ancestor_of(path(i)))
@@ -182,18 +190,47 @@ fn visible<'a, T>(
     v.sort_by(|a, b| path(a).cmp(path(b)));
     v.dedup_by(|a, b| path(a) == path(b));
     let mut hidden: HashSet<SyncPath> = HashSet::new();
+    let mut holders: HashSet<SyncPath> = HashSet::new();
     v.retain(|i| {
         let p = path(i);
         let parent = p.parent().unwrap_or_default();
-        let hide = hidden.contains(&parent)
-            || opts.excluded.iter().any(|e| e == p || e.is_ancestor_of(p))
-            || opts.ignore.check(&parent, p.name(), kind(i) == Kind::Dir) != Verdict::Keep;
-        if hide && kind(i) == Kind::Dir {
+        if hidden.contains(&parent) {
+            if kind(i) == Kind::Dir {
+                hidden.insert(p.clone());
+            }
+            return false;
+        }
+        let keeps_parent = if opts.excluded.iter().any(|e| e == p || e.is_ancestor_of(p)) {
+            Some(true)
+        } else {
+            match opts.ignore.check(&parent, p.name(), kind(i) == Kind::Dir) {
+                Verdict::Keep => None,
+                Verdict::Ignore { deletable } => Some(!deletable),
+            }
+        };
+        let Some(keeps_parent) = keeps_parent else {
+            return true;
+        };
+        if kind(i) == Kind::Dir {
             hidden.insert(p.clone());
         }
-        !hide
+        if keeps_parent {
+            add_holder(&mut holders, &parent, scope);
+        }
+        false
     });
-    v
+    (v, holders)
+}
+
+/// Add `dir` and its ancestors inside `scope` to `holders`.
+pub(super) fn add_holder(holders: &mut HashSet<SyncPath>, dir: &SyncPath, scope: &SyncPath) {
+    let mut cur = Some(dir.clone());
+    while let Some(d) = cur {
+        if !scope.is_ancestor_of(&d) || !holders.insert(d.clone()) {
+            break;
+        }
+        cur = d.parent();
+    }
 }
 
 fn under_any(p: &SyncPath, roots: &[SyncPath]) -> bool {
@@ -201,11 +238,24 @@ fn under_any(p: &SyncPath, roots: &[SyncPath]) -> bool {
 }
 
 impl<'a> Graph<'a> {
+    /// The folder at `path` on `side` holds something hidden there that a
+    /// recursive delete would take along.
+    pub(super) fn holds_hidden(&self, side: Side, path: &SyncPath) -> bool {
+        match side {
+            Side::Local => self.local_holders.contains(path),
+            Side::Remote => self.remote_holders.contains(path),
+        }
+    }
+
     pub(super) fn build(input: &Input<'a>, opts: &Options<'_>) -> Self {
         let scope = input.scope.clone();
-        let base = visible(input.base, |i| &i.path, |i| i.kind, &scope, opts);
-        let local = visible(input.local, |i| &i.path, |i| i.kind, &scope, opts);
-        let remote = visible(input.remote, |i| &i.path, |i| i.kind, &scope, opts);
+        let (base, _) = visible(input.base, |i| &i.path, |i| i.kind, &scope, opts);
+        let (local, mut local_holders) =
+            visible(input.local, |i| &i.path, |i| i.kind, &scope, opts);
+        let (remote, remote_holders) = visible(input.remote, |i| &i.path, |i| i.kind, &scope, opts);
+        for dir in input.local_ignored {
+            add_holder(&mut local_holders, dir, &scope);
+        }
 
         let mut g = Graph {
             scope: scope.clone(),
@@ -220,6 +270,8 @@ impl<'a> Graph<'a> {
             local_count: local.len(),
             remote_count: remote.len(),
             any_unknown: !input.local_unknown.is_empty() || !input.remote_unknown.is_empty(),
+            local_holders,
+            remote_holders,
         };
 
         // Base nodes. The journal is a tree; an item whose parent is missing
@@ -407,6 +459,35 @@ impl<'a> Graph<'a> {
                 && !self.nodes[n].present(side)
             {
                 taken(&mut self.nodes, n, item, &mut owner[i]);
+            }
+        }
+        // 3b. A folder the server deleted and created again under a name
+        // that differs only in case, on a disk that ignores case, while
+        // the local copy holds hidden items (so it can't be deleted here,
+        // and both can't exist): the same folder, renamed. (Under the same
+        // name, pass 3 already makes it the same.)
+        if side == Side::Remote && self.case_insensitive {
+            let by_key: HashMap<String, NodeId> = base_at
+                .iter()
+                .filter(|&(_, &n)| {
+                    let node = &self.nodes[n];
+                    node.is_dir()
+                        && !node.present(side)
+                        && node
+                            .local
+                            .is_some_and(|l| self.holds_hidden(Side::Local, &l.path))
+                })
+                .map(|(p, &n)| (p.case_key(), n))
+                .collect();
+            for (i, item) in items.iter().enumerate() {
+                if owner[i].is_some() || item.kind() != Kind::Dir {
+                    continue;
+                }
+                if let Some(&n) = by_key.get(&item.path().case_key())
+                    && !self.nodes[n].present(side)
+                {
+                    taken(&mut self.nodes, n, item, &mut owner[i]);
+                }
             }
         }
         // 4. Everything else is new.

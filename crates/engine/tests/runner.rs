@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use engine::exec::{ExecOptions, Trash};
 use engine::ignore::IgnoreRules;
+use engine::reconcile::Guard;
 use engine::runner::{ADOPT_META, FolderRunner, PowerCheck, RunEnd, RunnerEvent, RunnerOptions};
 use engine::sync::{Folder, Report, SyncOptions};
 use engine::watch::{LocalWatcher, Trigger};
@@ -36,6 +37,15 @@ struct Log {
     failed: Vec<String>,
     /// Held back for power (why), or resumed (None).
     held: Vec<Option<String>>,
+    /// Safety guards that stopped runs (also in `failed`).
+    guards: Vec<Guard>,
+}
+
+impl Log {
+    /// Runs that failed as a whole or stopped, not counting safety guards.
+    fn errors(&self) -> usize {
+        self.failed.len() - self.guards.len()
+    }
 }
 
 impl Site {
@@ -170,7 +180,10 @@ impl Site {
                         RunnerEvent::Started { full, .. } => l.started.push(full),
                         RunnerEvent::Finished(r) => l.finished.push(*r),
                         RunnerEvent::Failed { error, .. } => l.failed.push(error),
-                        RunnerEvent::Guard(g) => l.failed.push(format!("guard: {g:?}")),
+                        RunnerEvent::Guard(g) => {
+                            l.failed.push(format!("guard: {g:?}"));
+                            l.guards.push(g);
+                        }
                         RunnerEvent::Held { why } => l.held.push(Some(why)),
                         RunnerEvent::Resumed => l.held.push(None),
                         RunnerEvent::Exec(_) => {}
@@ -687,4 +700,158 @@ async fn the_adoption_mark_stays_until_a_run_gets_through() {
         .await;
     })
     .await;
+}
+
+/// A path whose error backoff is over, but whose file keeps changing (so
+/// each run holds its upload back): runs don't follow each other at once
+/// for it, and it's uploaded once it settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_due_error_on_a_changing_file_does_not_run_back_to_back() {
+    let mut site = Site::new();
+    site.opts.retry = Duration::from_secs(1);
+    let s = &site;
+    let log = s
+        .with_runner(move |_tx, log| async move {
+            settled(&log, Duration::from_millis(400)).await;
+            // An upload failed a while ago; its retry is due.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .cast_signed();
+            s.journal
+                .write_blocking(vec![journal::Op::PutError(journal::PathError {
+                    path: p("growing.log"),
+                    class: "transient".into(),
+                    message: "the server is busy".into(),
+                    attempts: 1,
+                    last_at: now - 70,
+                    retry_at: now - 60,
+                })])
+                .unwrap();
+            let before = log.lock().unwrap().started.len();
+            for i in 0..20 {
+                s.write("growing.log", &"line\n".repeat(i + 1));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let runs = log.lock().unwrap().started.len() - before;
+            // About one per settling check (min_age) and one per
+            // max_delay of changes: some 6 in these 2 s. Back to back,
+            // it's hundreds.
+            assert!(runs <= 15, "{runs} runs in 2 s");
+            until("the final version on the server", || {
+                s.server_read("growing.log").as_deref() == Some("line\n".repeat(20).as_str())
+            })
+            .await;
+            until("the error cleared", || {
+                s.journal.errors().unwrap().is_empty()
+            })
+            .await;
+        })
+        .await;
+    assert!(log.failed.is_empty(), "{:?}", log.failed);
+}
+
+/// Server files deleted for a folder the user keeps here: the safety guard
+/// stops each run. Local changes meanwhile aren't forgotten: once the guard
+/// goes away without a confirmation, a targeted run uploads them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_changes_stopped_by_a_guard_sync_once_it_goes() {
+    let mut site = Site::new();
+    site.opts.sync.confirmed = false;
+    let s = &site;
+    s.server_write("keep.txt", "k");
+    for i in 0..12 {
+        s.server_write(&format!("sub/gone/f{i}"), "x");
+    }
+    let log = s
+        .with_runner(move |_tx, log| async move {
+            until("the first sync", || s.read("sub/gone/f11").is_some()).await;
+            settled(&log, Duration::from_millis(400)).await;
+            s.remote.with(|srv| srv.remove(&p("sub/gone")).unwrap());
+            until("the guard", || log.lock().unwrap().guards.len() == 1).await;
+
+            // Stopped at the guard too: the server deletions still apply.
+            s.write("mine/edit.txt", "edited");
+            until("the guard again", || log.lock().unwrap().guards.len() == 2).await;
+            assert_eq!(s.server_read("mine/edit.txt"), None);
+
+            // The user deletes the folder here too: no more guard, and the
+            // run for that also uploads the edit.
+            std::fs::remove_dir_all(s.root.join("sub/gone")).unwrap();
+            until("the edit uploaded", || {
+                s.server_read("mine/edit.txt").as_deref() == Some("edited")
+            })
+            .await;
+            settled(&log, Duration::from_millis(400)).await;
+        })
+        .await;
+    assert_eq!(log.guards.len(), 2, "{:?}", log.guards);
+    assert!(
+        log.started.iter().skip(1).all(|full| !full),
+        "a full run synced it, not the targeted one"
+    );
+    assert_eq!(s.local_tree(), s.remote_tree());
+}
+
+/// The user confirms past a safety guard, and that run fails as a whole
+/// (the server is unreachable for a moment): its retry still has the
+/// confirmation, instead of stopping at the guard again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_outlasts_a_failed_run() {
+    let mut site = Site::new();
+    site.opts.sync.confirmed = false;
+    let s = &site;
+    s.server_write("keep.txt", "k");
+    for i in 0..12 {
+        s.server_write(&format!("f{i}"), "x");
+    }
+    let log = s
+        .with_runner(move |tx, log| async move {
+            until("the first sync", || s.read("f11").is_some()).await;
+            settled(&log, Duration::from_millis(400)).await;
+            s.remote.with(|srv| {
+                for i in 0..12 {
+                    srv.remove(&p(&format!("f{i}"))).unwrap();
+                }
+            });
+            until("the guard", || !log.lock().unwrap().guards.is_empty()).await;
+            let guard = log.lock().unwrap().guards[0].clone();
+
+            s.remote.fail_all(Some(503));
+            tx.send(Trigger::Confirm(guard)).unwrap();
+            until("the confirmed run failed", || {
+                log.lock().unwrap().errors() > 0
+            })
+            .await;
+            s.remote.fail_all(None);
+            until("the deletions carried out", || s.read("f0").is_none()).await;
+            settled(&log, Duration::from_millis(400)).await;
+        })
+        .await;
+    assert_eq!(log.guards.len(), 1, "stopped at the guard again");
+    assert_eq!(s.local_tree(), s.remote_tree());
+}
+
+/// "Sync now" while held for power, and that run fails as a whole: its
+/// retry runs too, without waiting for power.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_asked_for_while_held_is_retried_while_held() {
+    let mut site = Site::new();
+    site.opts.power = PowerCheck::new(|| Some("the battery is low".to_owned()));
+    let s = &site;
+    s.server_write("a.txt", "a");
+    s.remote.fail_all(Some(503));
+    let log = s
+        .with_runner(move |tx, log| async move {
+            tx.send(Trigger::Full).unwrap();
+            until("the asked-for run failed", || {
+                log.lock().unwrap().errors() > 0
+            })
+            .await;
+            s.remote.fail_all(None);
+            until("the retry synced", || s.read("a.txt").is_some()).await;
+        })
+        .await;
+    assert!(!log.held.is_empty());
 }

@@ -16,6 +16,7 @@
 //! - On macOS and Windows matching ignores case, like their file systems.
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use sha1::{Digest, Sha1};
 use sync_path::SyncPath;
 
 /// What the rules say about an item.
@@ -101,6 +102,9 @@ System Volume Information
 .owncloudsync.log*
 .nextcloudsync.log*
 .sync-exclude.lst
+# The official client's virtual file placeholders (suffix mode): no
+# content, never uploaded. Deletable: they don't keep a folder alive.
+]*.nextcloud
 .synkron.*
 .sync.ffs_db
 .symform
@@ -121,6 +125,7 @@ pub struct IgnoreRules {
     name_meta: Vec<Meta>,
     paths: GlobSet,
     path_meta: Vec<Meta>,
+    fingerprint: String,
 }
 
 impl IgnoreRules {
@@ -132,13 +137,23 @@ impl IgnoreRules {
 
     /// Like [`new`](Self::new) with explicit case handling.
     pub fn with_case(user: &str, case_insensitive: bool) -> Result<Self, PatternError> {
+        // Editors on Windows may start a UTF-8 file with a byte order mark,
+        // which would otherwise be part of the first pattern.
+        let user = user.strip_prefix('\u{feff}').unwrap_or(user);
         let mut names = GlobSetBuilder::new();
         let mut name_meta = Vec::new();
         let mut paths = GlobSetBuilder::new();
         let mut path_meta = Vec::new();
+        let mut print = Sha1::new();
+        print.update(if case_insensitive { b"i\n" } else { b"s\n" });
         for (text, is_builtin) in [(BUILTIN, true), (user, false)] {
             for (i, raw) in text.lines().enumerate() {
                 let Some(p) = parse_line(raw) else { continue };
+                for flag in [p.deletable, p.dir_only, p.is_path] {
+                    print.update(if flag { b"1" } else { b"0" });
+                }
+                print.update(p.glob.as_bytes());
+                print.update(b"\0");
                 let glob = GlobBuilder::new(&p.glob)
                     .literal_separator(true)
                     .backslash_escape(true)
@@ -178,7 +193,16 @@ impl IgnoreRules {
             name_meta,
             paths: build(paths)?,
             path_meta,
+            fingerprint: hex::encode(print.finalize()),
         })
+    }
+
+    /// A short text that changes whenever the rules mean something else
+    /// (the patterns, their flags, case handling). The engine keeps it in
+    /// the journal to notice a change: what the old rules hid has no rows
+    /// there, so folder ETags recorded under them can't be trusted.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
     }
 
     /// The built-in rules only.
@@ -279,6 +303,22 @@ mod tests {
     }
 
     #[test]
+    fn the_fingerprint_changes_with_the_rules() {
+        let a = IgnoreRules::with_case("*.pdf", false).unwrap();
+        let b = IgnoreRules::with_case("*.pdf", false).unwrap();
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        for other in ["", "]*.pdf", "*.pdf/", "/*.pdf", "*.PDF"] {
+            let o = IgnoreRules::with_case(other, false).unwrap();
+            assert_ne!(a.fingerprint(), o.fingerprint(), "{other:?}");
+        }
+        let ci = IgnoreRules::with_case("*.pdf", true).unwrap();
+        assert_ne!(a.fingerprint(), ci.fingerprint());
+        // Comments and blank lines don't change what the rules mean.
+        let c = IgnoreRules::with_case("# taxes\n\n  *.pdf  ", false).unwrap();
+        assert_eq!(a.fingerprint(), c.fingerprint());
+    }
+
+    #[test]
     fn builtin_rules() {
         let r = IgnoreRules::with_case("", false);
         let r = r.unwrap();
@@ -369,6 +409,13 @@ mod tests {
         assert!(ignored(&r, "a.tmp", false));
         assert!(ignored(&r, "x/build", true));
         assert!(!ignored(&r, "note", false));
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_first_pattern() {
+        let r = IgnoreRules::with_case("\u{feff}node_modules/\r\n*.log\r\n", false).unwrap();
+        assert!(ignored(&r, "a/node_modules", true));
+        assert!(ignored(&r, "x.log", false));
     }
 
     #[test]

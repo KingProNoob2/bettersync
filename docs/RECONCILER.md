@@ -9,12 +9,14 @@ For the policy behind the decisions (always ask when in doubt), see §3 and §7 
 ## Inputs and outputs
 
 ```rust
-let plan = reconcile(&Input { scope, base, local, local_unknown, remote, remote_unknown,
-                              remote_scope_permissions, journal_total }, &Options { … });
+let plan = reconcile(&Input { scope, base, local, local_unknown, local_kept, local_ignored,
+                              remote, remote_unknown, remote_scope_permissions, journal_total },
+                     &Options { … });
 ```
 
 - **`scope`**: the directory being reconciled (the root for a full run). All three sides cover it completely, so an item missing from `remote` really is gone from the server. One exception: the contents of a folder that is *settled* all the way down may be left out of all three sides together (see Trimming).
 - **`local_unknown` / `remote_unknown`**: subtrees that couldn't be read (unreadable folders, failed listings, symlinks and other scanner problems). Nothing at or below them changes on either side, and the plan is not `complete`.
+- **`local_kept`**: local folders holding names the scanner can't use. **`local_ignored`**: local folders directly holding items the ignore rules skip and that aren't marked deletable (`]`); the scanner doesn't return those as entries. Both keep a folder from being deleted here with them (see Fates).
 - **`Options`**: ignore rules, selective-sync exclusions, whether the local disk is case-insensitive, whether to refuse names Windows can't store, `trust_size_and_mtime` (for adopting folders in Phase 6), and the mass-delete thresholds.
 
 The plan:
@@ -23,7 +25,7 @@ The plan:
 |---|---|
 | `ops` | `Op`s in an order where each comes after its `deps` (indexes of earlier ops). Paths are where things are when the op runs. |
 | `conflicts` | Items paused until the user decides (§7). Nothing in them is touched. |
-| `problems` | Items that can't be synced and need a fix, not a decision: `CaseClash`, `InvalidName`, `ReadOnly`, and folders kept because deleting them would take unsynced items along (`HoldsUnsyncable`, `HoldsUnsyncedOnServer`). |
+| `problems` | Items that can't be synced and need a fix, not a decision: `CaseClash`, `InvalidName`, `ReadOnly`, and folders kept because deleting them would take unsynced items along (`HoldsUnsyncable`, `HoldsUnsyncedOnServer`, `HoldsIgnored`). |
 | `held` | Items left alone because they'd end up inside a conflict or problem, or because their path is still taken by one. Listed so the UI can say what they wait for. |
 | `guard` | `LostRoot` or `MassDelete`: don't run without the user's go-ahead. The full plan is still returned so the UI can show it. |
 | `complete` | Nothing was left out. Only then may the scope's ETag be recorded. |
@@ -58,7 +60,7 @@ Every base item, local item and remote item is matched to a **node**, which is o
 
 1. Same identity, same path.
 2. Same identity, different path: a **move**. A local file is believed to have moved only if its size and mtime are unchanged. Otherwise an editor's "write new file, rename over old" could look like a move from somewhere else. Directories always count. So does a file that kept its own place, the same name in the same parent node, when only a folder above it moved: that's an edit inside a moved folder, not a move (tests `edit_inside_a_folder_renamed_here_*`).
-3. Same path, same kind, different identity: the same item (an editor's save-by-replace, a restore from a backup).
+3. Same path, same kind, different identity: the same item (an editor's save-by-replace, a restore from a backup, a folder deleted and created again on the server). On a case-insensitive disk, a server folder created again under a name differing only in case also takes the place of the old one when the local copy holds hidden items (see Fates), since that copy can't be deleted and both can't exist here (tests `a_folder_recreated_on_the_server_*`).
 4. Anything else is new. Two new items, one per side, at the same final parent and name are merged into one node, top-down, so new folders on both sides merge.
 
 Before matching, **visibility** drops items that are ignored, excluded by selective sync, or outside the scope, together with everything inside them. Dropped items are invisible on every side, so ignoring a synced file later never deletes it anywhere.
@@ -81,6 +83,8 @@ Each node gets a final parent and name. A node moved on one side takes that side
 "Nothing changed on the other side" is checked recursively. For the node itself, it means not moved and (for files) same content. For a folder, every child of the base and every child the folder ends up with must be deletable too. A file created in the folder on the other side, or moved into it there, makes it not deletable. A child moved *out* on the side where the folder is gone is fine: it moves out on the other side before the folder is deleted.
 
 **Things the sync can't see.** A folder is also not deletable on a side where it holds something the plan has no node for, since a recursive delete would take that along. Deleted on the server, the local folder is kept if it holds local items that can't be synced (`local_kept`) or anything in `local_unknown` (symlinks, unreadable folders): problem `HoldsUnsyncable`. Deleted here, the server folder is kept if it holds anything in `remote_unknown` (items with unusable names, failed listings) or a folder left out by selective sync (`excluded`, which includes undecided large folders): problem `HoldsUnsyncedOnServer`. The folder then stays as it is, contents included, until the user deletes it on that side (tests `a_folder_deleted_here_keeps_*`, `a_folder_deleted_on_the_server_keeps_*`).
+
+Items hidden by the ignore rules or by selective sync are dropped before matching (see Visibility), so they have no node either. A folder that holds, on the side where it would be deleted, an ignored item not marked deletable with `]` (local: `local_ignored`, or ignored items in `local`; server: ignored items in the listing), or the kept local copy of an excluded folder, is not deletable there: its other contents are judged one by one as usual and deleted if they can be, and the folder stays with what it hides, with the problem `HoldsIgnored { kept_on }`. Only the top-most such folder is reported. Items marked deletable (`.DS_Store`, `Thumbs.db`, …) don't keep a folder. A server folder whose ETag didn't change isn't listed (see Discovery in [ARCHITECTURE.md](ARCHITECTURE.md#discovery)), and the journal has no rows for what it hides, so the engine lists a folder in full before it may be deleted on the server: a synced folder missing from the local scan, at or inside an unlisted one, is listed with everything in it (`discovery::list_unchanged`). (Tests `a_folder_deleted_*_keeps_ignored_*`, `a_folder_deleted_on_the_server_keeps_the_local_copy_of_an_excluded_folder`, `a_folder_deleted_on_the_server_takes_deletable_ignored_files_along`, and `tests/ignored.rs` through `sync_once`.)
 
 **Partial base rows.** A base row may have only one side's state (conflict resolutions write them, see [ARCHITECTURE.md](ARCHITECTURE.md#conflicts)). It means the item isn't on the other side yet. Missing there is not a deletion: the node is `Live`, its content step creates it on that side (upload or mkdir, download or mkdir), and a folder with such a child is not deletable on that side. Only a side the base knows can be "gone".
 
@@ -129,7 +133,7 @@ If a round emits nothing while actions remain, a **swap** is broken: one item in
 
 **Dependencies** come from the paths ops touch, in three namespaces (local, remote, journal). An op depends on every earlier op touching the same path, an ancestor, or (for moves and deletes, which act on whole subtrees) anything inside its path. The executor can run independent ops in parallel and stay correct.
 
-**ETags.** `DeleteRemote` carries the folder's listed ETag, unless an earlier op of this plan changed something inside it (tracked per node, so it also works when the folder itself moved): then `if_match` is `None`. Folder ETags are recorded at the end, deepest first, and only for folders whose whole subtree is clean. A folder with a conflict inside keeps its old ETag, so the next run lists it again. So does a folder with an unknown path at or below it, even one that has no node (an unusable server name, a local symlink): otherwise the next run would skip the folder and stop reporting it (tests `a_*_item_that_cant_be_synced_keeps_its_folder_unrecorded`).
+**ETags.** `DeleteRemote` carries the folder's listed ETag, unless an earlier op of this plan changed something inside it (tracked per node, so it also works when the folder itself moved): then `if_match` is `None`. Folder ETags are recorded at the end, deepest first, and only for folders whose whole subtree is clean. A folder with a conflict inside keeps its old ETag, so the next run lists it again. "Inside" counts the journal's and the server's placement as well as the final one: a node held (blocked or left unordered) where the journal or the server has it in a folder, for example moved out of it on the server into a clash, keeps that folder unrecorded. Its ETag already says the node moved, the journal doesn't yet, and a recorded ETag would let the next run skip the folder and rebuild the node at its old place from the journal (tests `a_held_move_*_keeps_the_folder_unrecorded`). So does a folder with an unknown path at or below it, even one that has no node (an unusable server name, a local symlink): otherwise the next run would skip the folder and stop reporting it (tests `a_*_item_that_cant_be_synced_keeps_its_folder_unrecorded`).
 
 ### 8. Guards
 
@@ -228,6 +232,11 @@ Every cell has a named test in `crates/engine/tests/decision_table.rs`. "Here" i
 | item that can't be synced (no node) | its folders' ETags not recorded, plan not complete | `a_server_item_that_cant_be_synced_keeps_its_folder_unrecorded`, `a_local_item_that_cant_be_synced_keeps_its_folder_unrecorded` |
 | ignored files, and files ignored after syncing | never synced or deleted | `ignored_files_are_never_synced_or_deleted` |
 | selective-sync excluded folder | invisible | `excluded_folders_are_invisible` |
+| folder deleted on the server, ignored files in it here | the rest deleted; the folder stays with them, `HoldsIgnored` | `a_folder_deleted_on_the_server_keeps_ignored_local_files` |
+| the same, only deletable (`]`) ignored files | folder deleted with them | `a_folder_deleted_on_the_server_takes_deletable_ignored_files_along` |
+| folder deleted on the server, kept local copy of an excluded folder in it | the rest deleted; the folder stays with it, `HoldsIgnored` | `a_folder_deleted_on_the_server_keeps_the_local_copy_of_an_excluded_folder` |
+| folder deleted here, server files ignored here in it | the rest deleted on the server; the folder stays there with them, `HoldsIgnored` | `a_folder_deleted_here_keeps_ignored_server_files` |
+| move out of or into a folder held by a conflict or problem | the folder's ETag not recorded | `a_held_move_out_of_a_folder_keeps_the_folder_unrecorded`, `a_move_out_held_by_a_problem_keeps_the_folder_unrecorded`, `a_held_move_into_a_folder_keeps_the_folder_unrecorded` |
 | local root emptied | `LostRoot` | `empty_local_root_trips_the_lost_root_guard` |
 | half the files deleted | `MassDelete` | `many_deletions_trip_the_mass_delete_guard` |
 | second run after a sync | no ops | `a_second_run_after_sync_does_nothing` |
@@ -243,7 +252,7 @@ Unit tests in `crates/engine/src/reconcile/tests.rs` cover hash candidates, subt
 3. **Convergence.** Both sides and the journal agree on everything outside conflicts, problems and held items.
 4. **Completeness.** `complete` is true whenever nothing was left out.
 5. **No loss.** Every file content that existed after the edits still exists on some side or in a trash.
-6. **Trimming changes nothing.** The plan with settled folders left out (`World::plan`, as the engine plans) equals the plan from the whole input. About half the generated cases have something to leave out.
+6. **Trimming and ETags change nothing.** The plan with settled folders left out and unchanged server folders not listed (`World::plan` with `skip_unchanged`, as the engine plans: their contents come from the journal) equals the plan from the whole input. About half the generated cases have something to leave out. Every run plans this way, so a folder ETag recorded while the journal disagrees with the server shows up as a difference in a later run.
 
 A second property, `edits_during_a_run_lose_nothing`, makes more edits between planning and executing, the way a user would while a sync runs. The guards must catch them, and nothing may be lost.
 
@@ -251,4 +260,4 @@ The default is 512 cases per property (`PROPTEST_CASES` to change it). 100,000 c
 
 ## The `testkit` model
 
-`crates/testkit` holds in-memory fakes: `MemFs` (inodes, case-insensitive mode, a trash), `MemServer` (file ids kept across moves, ETags that bubble up to the root, permissions, a trash bin) and `MemJournal`. `World` ties them together. It scans, plans in two passes (`hash_candidates`, then with checksums) and applies plans with strict precondition checks. It is a model of the executor, not the executor. The real executor (`engine::exec`) runs against the `Remote` trait, which `testkit::MemRemote` implements over the same `MemServer`, and `crates/engine/tests/executor.rs` checks it on a real disk, with faults at every server call.
+`crates/testkit` holds in-memory fakes: `MemFs` (inodes, case-insensitive mode, a trash), `MemServer` (file ids kept across moves, ETags that bubble up to the root, permissions, a trash bin) and `MemJournal`. `World` ties them together. It scans, plans in two passes (`hash_candidates`, then with checksums) and applies plans with strict precondition checks. With `skip_unchanged` it lists the server as discovery does: a folder whose ETag and file id match the journal isn't listed (except folders missing locally, as the engine lists those), and `trim` fills in its contents from the journal. It is a model of the executor, not the executor. The real executor (`engine::exec`) runs against the `Remote` trait, which `testkit::MemRemote` implements over the same `MemServer`, and `crates/engine/tests/executor.rs` checks it on a real disk, with faults at every server call.

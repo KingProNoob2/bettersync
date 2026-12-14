@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use engine::adopt::{self, Imported};
 use engine::official_config;
+use engine::runner::ADOPT_META;
 use engine::sync::Folder;
 use journal::Journal;
 
 use crate::Ctx;
-use crate::sync::{SyncArgs, prepare, run_folder};
+use crate::sync::{Missing, SyncArgs, adopting, prepare, run_folder};
 
 pub(crate) struct AdoptArgs {
     pub(crate) local: PathBuf,
@@ -33,14 +34,27 @@ pub(crate) async fn adopt(ctx: &Ctx, args: AdoptArgs, out: &mut impl Write) -> a
     if !args.local.is_dir() {
         bail!("{} isn't a folder", args.local.display());
     }
-    let setup = prepare(ctx, &args.local, &args.remote, args.exclude.as_deref()).await?;
-    if setup.journal.count()? > 0 {
+    // Both folders must be there: adopting takes over files that are on
+    // both sides already. A server folder created now would be empty, and
+    // the journal imported against it would trash every file here.
+    let setup = prepare(
+        ctx,
+        &args.local,
+        &args.remote,
+        args.exclude.as_deref(),
+        Missing::Refuse,
+    )
+    .await?;
+    // An adoption by size and modification time that was interrupted goes
+    // on where it stopped.
+    let resuming = setup.journal.count()? > 0;
+    if resuming && !adopting(&setup.journal)? {
         bail!(
             "{} is synced by BetterSync already; use `bsync sync`",
             args.local.display()
         );
     }
-    let official = if args.no_journal {
+    let official = if args.no_journal || resuming {
         None
     } else {
         args.journal
@@ -50,7 +64,7 @@ pub(crate) async fn adopt(ctx: &Ctx, args: AdoptArgs, out: &mut impl Write) -> a
 
     // A dry run imports into a scratch journal, so nothing is kept.
     let scratch;
-    let journal: &Journal = if args.dry_run {
+    let journal: &Journal = if args.dry_run && !resuming {
         let dir = ctx.dirs.cache.join("adopt-dry-run");
         let _ = std::fs::remove_dir_all(&dir);
         scratch = Journal::open(&dir.join("journal.db")).context("opening a scratch journal")?;
@@ -87,7 +101,7 @@ pub(crate) async fn adopt(ctx: &Ctx, args: AdoptArgs, out: &mut impl Write) -> a
             )?;
         }
         let m = adopt::match_server(&setup.remote, journal).await?;
-        if m.wrong() {
+        if let Some(why) = m.mismatch() {
             let mut undo: Vec<journal::Op> =
                 vec![journal::Op::RemoveTree(sync_path::SyncPath::root())];
             undo.extend(
@@ -96,15 +110,39 @@ pub(crate) async fn adopt(ctx: &Ctx, args: AdoptArgs, out: &mut impl Write) -> a
                     .into_iter()
                     .map(|e| journal::Op::RemoveSelective(e.path)),
             );
+            undo.extend(
+                [adopt::PLACEHOLDERS_META, engine::sync::IGNORE_META].map(|key| {
+                    journal::Op::SetMeta {
+                        key: key.into(),
+                        value: None,
+                    }
+                }),
+            );
             journal.write(undo).await?;
             bail!(
-                "that journal doesn't belong to {} on this server: none of the {} item(s) at \
-                 the top match what it recorded. Nothing was changed",
+                "that journal doesn't belong to {} on this server: {why}. Nothing was changed",
                 nc_api::client::normalize_path(&args.remote),
-                m.server
             );
         }
+    } else if resuming {
+        writeln!(
+            out,
+            "Going on with the adoption that was interrupted: files on both sides count as \
+             the same when their checksums agree or, without a checksum on the server, their \
+             size and modification time."
+        )?;
     } else {
+        if !args.dry_run {
+            // Until a run gets through the whole folder, however many
+            // starts (`adopt`, `sync`, `daemon`) that takes.
+            setup
+                .journal
+                .write(vec![journal::Op::SetMeta {
+                    key: ADOPT_META.into(),
+                    value: Some("size and modification time".into()),
+                }])
+                .await?;
+        }
         writeln!(
             out,
             "No official client journal: files on both sides count as the same when their \
@@ -212,12 +250,37 @@ pub(crate) fn official(config: Option<&Path>, out: &mut impl Write) -> anyhow::R
     Ok(())
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     if s.chars()
         .all(|c| c.is_ascii_alphanumeric() || "/._-~".contains(c))
     {
         s.to_owned()
     } else {
         format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use engine::adopt::ServerMatch;
+
+    #[test]
+    fn an_empty_server_folder_doesnt_match_a_journal_with_files() {
+        let m = |known, same, server, base| ServerMatch {
+            known,
+            same,
+            server,
+            base,
+        };
+        // An empty server folder (a mistyped path, say): every file here
+        // would look deleted on the server.
+        let why = m(0, 0, 0, 12).mismatch().unwrap();
+        assert!(why.contains("empty"), "{why}");
+        // Another folder, or another server.
+        assert!(m(3, 0, 5, 5).mismatch().is_some());
+        assert!(m(0, 0, 5, 5).mismatch().is_some());
+        // The right one, and an empty folder with an empty journal.
+        assert!(m(5, 5, 5, 5).mismatch().is_none());
+        assert!(m(0, 0, 0, 0).mismatch().is_none());
     }
 }

@@ -168,7 +168,9 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         exclude: Option<PathBuf>,
         /// Don't stop when a safety check trips (many deletions, an emptied
-        /// folder).
+        /// folder), for as long as the daemon runs: a drive that is
+        /// unmounted then empties the server folder. Better: when one trips,
+        /// stop the daemon and confirm that once with `bsync sync`.
         #[arg(long)]
         yes: bool,
         /// New server folders larger than this (MB) aren't downloaded until
@@ -252,11 +254,12 @@ enum Command {
     /// is read), or a copy.
     ///
     /// Quit the official client first. Afterwards, remove the folder from
-    /// it, or the two clients will fight over it.
+    /// it, or the two clients will fight over it. If it is interrupted, run
+    /// it again to go on.
     Adopt {
         /// The local folder.
         local: PathBuf,
-        /// The server folder it syncs with.
+        /// The server folder it syncs with. It must be there already.
         remote: String,
         /// The official client's journal (default: the `.sync_*.db` in the
         /// folder).

@@ -28,7 +28,10 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
+testkit.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

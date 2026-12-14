@@ -13,6 +13,10 @@ use rusqlite::{Connection, OpenFlags, params};
 
 use crate::{Result, Selection};
 
+/// What the official client appends to a virtual file's name in its suffix
+/// mode (`report.pdf` → `report.pdf.nextcloud`).
+pub const VIRTUAL_FILE_SUFFIX: &str = ".nextcloud";
+
 /// The official client's item types (`ItemType` in its source).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficialType {
@@ -20,8 +24,15 @@ pub enum OfficialType {
     File,
     /// A directory.
     Dir,
-    /// A placeholder of the virtual files feature: the content isn't local.
+    /// A placeholder of the virtual files feature: the content isn't local
+    /// (types 4 and 5: dehydrated, or dehydrated and to be downloaded). In
+    /// the suffix mode the placeholder is a file of at most one byte named
+    /// like the file plus [`VIRTUAL_FILE_SUFFIX`].
     VirtualFile,
+    /// A file of the virtual files feature that is local but marked to be
+    /// made virtual again (type 6): the content is still here, under the
+    /// file's own name.
+    Dehydrating,
     /// Anything else (symbolic links, skipped items).
     Other(i64),
 }
@@ -87,7 +98,8 @@ impl OfficialJournal {
             let kind = match r.get::<_, Option<i64>>(1)?.unwrap_or(-1) {
                 0 => OfficialType::File,
                 2 => OfficialType::Dir,
-                4..=6 => OfficialType::VirtualFile,
+                4 | 5 => OfficialType::VirtualFile,
+                6 => OfficialType::Dehydrating,
                 t => OfficialType::Other(t),
             };
             let etag: Option<String> = r.get(5)?;
@@ -178,6 +190,7 @@ pub fn write_for_tests(
             OfficialType::File => 0,
             OfficialType::Dir => 2,
             OfficialType::VirtualFile => 4,
+            OfficialType::Dehydrating => 6,
             OfficialType::Other(t) => t,
         };
         let sum = item

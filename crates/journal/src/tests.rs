@@ -498,6 +498,61 @@ fn selective_entries_move_with_their_folder() {
     assert_eq!(paths, ["/Projectsfoo", "/Work/Video"]);
 }
 
+/// Rows of `selective` and `uploads` left at the destination (of a folder
+/// deleted since: removing its items leaves them) give way to the moved
+/// folder's own (bug: the move failed on their primary key, every run).
+#[test]
+fn a_move_replaces_stale_rows_at_its_destination() {
+    use crate::{Selection, SelectiveEntry};
+    let (_d, j) = open();
+    let entry = |path: &str, selection| SelectiveEntry {
+        path: p(path),
+        selection,
+        size: None,
+    };
+    let upload = |path: &str, id: &str| Upload {
+        path: p(path),
+        upload_id: id.into(),
+        total_len: 100,
+        chunk_size: 10,
+        local_mtime_ns: 1,
+        checksum: None,
+        started_at: 1_700_000_000,
+    };
+    j.write_blocking(vec![
+        Op::Put(dir("A")),
+        Op::Put(dir("B")),
+        Op::PutSelective(entry("A/Raw", Selection::Approved)),
+        Op::PutSelective(entry("A/Old", Selection::Excluded)),
+        Op::PutSelective(entry("B/Raw", Selection::Excluded)),
+        Op::PutUpload(upload("A/big.iso", "stale")),
+        Op::PutUpload(upload("B/big.iso", "live")),
+    ])
+    .unwrap();
+    // The server deletes A; the user then renames B to A.
+    j.write_blocking(vec![Op::RemoveTree(p("A"))]).unwrap();
+    j.write_blocking(vec![Op::MoveTree {
+        from: p("B"),
+        to: p("A"),
+    }])
+    .unwrap();
+    let selective: Vec<_> = j
+        .selective()
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.path.to_string(), e.selection))
+        .collect();
+    assert_eq!(selective, [("/A/Raw".to_owned(), Selection::Excluded)]);
+    let uploads: Vec<_> = j
+        .uploads()
+        .unwrap()
+        .into_iter()
+        .map(|u| (u.path.to_string(), u.upload_id))
+        .collect();
+    assert_eq!(uploads, [("/A/big.iso".to_owned(), "live".to_owned())]);
+    assert_eq!(paths(&j.descendants(&p("A")).unwrap()), Vec::<&str>::new());
+}
+
 /// Another process (`bsync`) writing at the same time makes a write wait
 /// for it, not fail: a move reads before it writes, and a deferred
 /// transaction would fail at once with SQLITE_BUSY_SNAPSHOT.

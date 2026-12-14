@@ -110,8 +110,38 @@ fn note_asked(what: Ask, folder: Option<&str>, cx: &mut App) {
     });
 }
 
+/// A pause that ends by itself ([`pause_for`]). Any other pause or resume
+/// cancels it.
+#[derive(Default)]
+struct TimedPause {
+    /// Bumped by every pause and resume: a timer whose number is no longer
+    /// this one was overtaken.
+    generation: u64,
+}
+
+impl Global for TimedPause {}
+
+/// Pause every folder for `how_long`, then resume them (unless the user
+/// paused or resumed meanwhile).
+pub(crate) fn pause_for(how_long: std::time::Duration, cx: &mut App) {
+    set_all_paused(true, cx);
+    let generation = cx.default_global::<TimedPause>().generation;
+    let timer = cx.background_executor().timer(how_long);
+    cx.spawn(async move |cx| {
+        timer.await;
+        cx.update(|cx| {
+            if cx.default_global::<TimedPause>().generation == generation {
+                tracing::info!("the timed pause is over: resuming");
+                set_all_paused(false, cx);
+            }
+        });
+    })
+    .detach();
+}
+
 /// Pause or resume every folder; a failure is shown.
 pub(crate) fn set_all_paused(paused: bool, cx: &mut App) {
+    cx.default_global::<TimedPause>().generation += 1;
     let done = engine(cx).set_paused(None, paused);
     cx.spawn(async move |cx| {
         if let Err(e) = done.await {
@@ -146,6 +176,34 @@ pub(crate) fn retry_now(folder: &str, cx: &mut App) {
 pub(crate) fn sync_anyway(folder: &str, cx: &mut App) {
     engine(cx).confirm(folder);
     note_asked(Ask::SyncAnyway, Some(folder), cx);
+}
+
+/// Download every new large folder waiting in `folder` (every folder for
+/// `None`); a failure is shown.
+pub(crate) fn download_waiting(folder: Option<&str>, cx: &mut App) {
+    let engine = engine(cx);
+    let folders: Vec<String> = status(cx)
+        .folders
+        .iter()
+        .filter(|f| f.waiting > 0 && folder.is_none_or(|id| id == f.id))
+        .map(|f| f.id.clone())
+        .collect();
+    cx.spawn(async move |cx| {
+        for id in folders {
+            if let Err(e) = engine.include_waiting(id).await {
+                tracing::error!("downloading waiting folders: {e}");
+                cx.update(|cx| {
+                    crate::notify::tell(
+                        "waiting",
+                        "Couldn't download the waiting folders".into(),
+                        e.to_string(),
+                        cx,
+                    );
+                });
+            }
+        }
+    })
+    .detach();
 }
 
 /// The status entity.
@@ -301,15 +359,31 @@ impl Global for Windows {}
 /// The open window of `kind`, if any.
 pub(crate) fn window_of(kind: Kind, cx: &mut App) -> Option<AnyWindowHandle> {
     let handle = *cx.try_global::<Windows>()?.open.get(&kind)?;
-    // A closed window's handle fails to update.
-    handle.update(cx, |_, _, _| ()).ok().map(|()| handle)
+    // Listed until it is removed, also while it is being updated (when a
+    // click in it calls this), unlike a handle's `update`, which fails then.
+    cx.windows()
+        .iter()
+        .any(|w| w.window_id() == handle.window_id())
+        .then_some(handle)
 }
 
-/// Close the window of `kind`, if open.
+/// Close the window of `kind`, if open. Also from inside that window (its
+/// own buttons): GPUI can't update a window while it is handling an event,
+/// so the closing waits until that's over.
 pub(crate) fn close(kind: Kind, cx: &mut App) {
     if let Some(h) = window_of(kind, cx) {
-        let _ = h.update(cx, |_, window, _| window.remove_window());
+        // Forgotten at once: a window of this kind opened right after is a
+        // new one, not this one on its way out.
+        cx.default_global::<Windows>().open.remove(&kind);
+        close_window(h, cx);
     }
+}
+
+/// Close `window` once the event being handled, if any, is over.
+pub(crate) fn close_window(window: AnyWindowHandle, cx: &mut App) {
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 /// Bring the window of `kind` to the front, or open it with `build`.
@@ -321,8 +395,10 @@ pub(crate) fn show<V: Render + 'static>(
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) -> bool {
     if let Some(h) = window_of(kind, cx) {
-        let _ = h.update(cx, |_, window, _| window.activate_window());
-        cx.activate(true);
+        cx.defer(move |cx| {
+            let _ = h.update(cx, |_, window, _| window.activate_window());
+            cx.activate(true);
+        });
         return true;
     }
     if !cx.default_global::<Windows>().opening.insert(kind) {

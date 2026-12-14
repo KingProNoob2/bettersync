@@ -141,7 +141,8 @@ fn main() -> ExitCode {
         cx.on_action(|_: &Quit, cx| quit(cx));
         cx.on_action(|_: &CloseWindow, cx| {
             if let Some(w) = cx.active_window() {
-                let _ = w.update(cx, |_, window, _| window.remove_window());
+                // The window is busy with the key press until this returns.
+                app::close_window(w, cx);
             }
         });
 

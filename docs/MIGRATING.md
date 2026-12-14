@@ -15,7 +15,9 @@ then are transferred.
   only downloaded when opened) yet. If the official client uses them for
   this folder, either make the folder "Always available locally" there first
   and let it download, or expect BetterSync to download the files that were
-  only placeholders.
+  only placeholders. The official client's placeholder files
+  (`report.pdf.nextcloud`) are never synced; once the real file is
+  downloaded, the placeholder can be deleted.
 
 ## Taking over
 

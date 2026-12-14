@@ -4,8 +4,11 @@
 //! `X-File-Path` (relative to the user's root), `X-OC-Mtime`, `OC-Checksum`
 //! and `Content-Length` headers. The server answers with a JSON object
 //! keyed by path, reporting success (ETag, file id) or an error per file.
-//! Bulk upload creates or replaces files without ETag checks, so the
-//! engine uses it only for files that are new on the server.
+//! Bulk upload creates or replaces files without checks: the server takes
+//! no `If-Match`, `If-None-Match` or `Overwrite` per file, and replaces a
+//! file that exists. A listing that said a file was new can be out of date
+//! by the time it's sent, so the engine uses it only in folders it has just
+//! created.
 
 use std::collections::HashMap;
 
@@ -15,7 +18,7 @@ use serde::Deserialize;
 use sha1::{Digest, Sha1};
 
 use crate::client::{Client, normalize_path};
-use crate::dav::{Checksum, PutResult, file_id_from_header, unquote_etag};
+use crate::dav::{Checksum, PutResult, file_id_from_header, server_mtime, unquote_etag};
 use crate::error::{self, Error, Result};
 
 /// Largest file worth sending through bulk upload.
@@ -29,7 +32,8 @@ pub struct BulkFile {
     /// Destination path relative to the user's root. The parent directory
     /// must exist.
     pub path: String,
-    /// Modification time to store, Unix seconds.
+    /// Modification time to store, Unix seconds. Sent as
+    /// [`server_mtime`] makes it.
     pub mtime: Option<i64>,
     /// File content.
     pub data: Bytes,
@@ -81,6 +85,7 @@ impl Client {
             body.put_slice(format!("--{boundary}\r\n").as_bytes());
             body.put_slice(format!("X-File-Path: {key}\r\n").as_bytes());
             if let Some(m) = f.mtime {
+                let m = server_mtime(m);
                 body.put_slice(format!("X-OC-Mtime: {m}\r\n").as_bytes());
             }
             body.put_slice(format!("OC-Checksum: {checksum}\r\n").as_bytes());
@@ -180,5 +185,44 @@ mod tests {
         assert!(!m["/a.txt"].error);
         assert_eq!(m["/b.txt"].message.as_deref(), Some("Parent not found"));
         assert!(parse_response(b"[]").unwrap().is_empty());
+    }
+
+    /// Nextcloud refuses a file whose `X-OC-Mtime` is a day after 1970 or
+    /// less (bug: sent as it was, such a file never uploaded).
+    #[tokio::test]
+    async fn early_mtimes_are_raised() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"/a":{"error":false,"etag":"\"e1\"","fileid":"00000001oc"},
+                    "/b":{"error":false,"etag":"\"e2\"","fileid":"00000002oc"}}"#,
+            ))
+            .mount(&server)
+            .await;
+        let url = crate::Url::parse(&server.uri()).unwrap();
+        let creds = crate::Credentials {
+            login_name: "alice".into(),
+            app_password: "secret".into(),
+        };
+        let client = Client::new(&url, creds, "alice").unwrap();
+        let file = |path: &str, mtime| BulkFile {
+            path: path.into(),
+            mtime: Some(mtime),
+            data: Bytes::from_static(b"x"),
+        };
+        let out = client
+            .bulk_upload(&[file("a", 0), file("b", 1_700_000_000)])
+            .await
+            .unwrap();
+        assert!(out.iter().all(|o| o.result.is_ok()), "{out:?}");
+        let sent = &server.received_requests().await.unwrap()[0].body;
+        let sent = String::from_utf8_lossy(sent);
+        let times: Vec<_> = sent
+            .lines()
+            .filter_map(|l| l.strip_prefix("X-OC-Mtime: "))
+            .collect();
+        assert_eq!(times, ["86401", "1700000000"]);
     }
 }

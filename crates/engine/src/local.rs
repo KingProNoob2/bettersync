@@ -61,7 +61,7 @@ impl LocalEntry {
 pub fn find_on_disk(root: &Path, path: &SyncPath) -> PathBuf {
     let mut out = root.to_path_buf();
     for seg in path.segments() {
-        let direct = out.join(seg);
+        let direct = out.join(&*sync_path::local_name(seg));
         if std::fs::symlink_metadata(&direct).is_ok() {
             out = direct;
             continue;
@@ -272,6 +272,20 @@ pub fn scan(
     opts: &ScanOptions,
 ) -> Result<Snapshot, ScanError> {
     let began = Instant::now();
+    // The walker never follows a symbolic link below the start folder; the
+    // start folder and the folders on the way to it mustn't be one either,
+    // or a targeted scan would list the link's target as the synced
+    // folder's contents. Report the link as a full scan would, so the
+    // folder is held, and list nothing.
+    if let Some(link) = symlink_on_the_way(root, start)
+        .map_err(|(path, source)| ScanError::Root { path, source })?
+    {
+        return Ok(Snapshot {
+            problems: vec![Problem::Symlink { path: link }],
+            elapsed: began.elapsed(),
+            ..Snapshot::default()
+        });
+    }
     let start_local = start.to_local(root);
     let meta = std::fs::metadata(&start_local).map_err(|source| ScanError::Root {
         path: start_local.clone(),
@@ -337,6 +351,27 @@ pub fn scan(
         ignored,
         elapsed: began.elapsed(),
     })
+}
+
+/// The first folder from the sync root down to `start` (both ends
+/// included, the root itself not) that is a symbolic link, by `lstat`. A
+/// folder on the way that is missing or can't be examined is an error.
+fn symlink_on_the_way(
+    root: &Path,
+    start: &SyncPath,
+) -> Result<Option<SyncPath>, (PathBuf, io::Error)> {
+    let mut path = SyncPath::root();
+    let mut local = root.to_path_buf();
+    for seg in start.segments() {
+        // Joining a segment of a valid path can't fail.
+        path = path.join(seg).unwrap_or_else(|_| start.clone());
+        local.push(seg);
+        let meta = std::fs::symlink_metadata(&local).map_err(|e| (local.clone(), e))?;
+        if meta.file_type().is_symlink() {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 /// The on-disk relative path of `start`. The engine only starts scans at

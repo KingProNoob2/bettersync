@@ -661,12 +661,16 @@ impl Settings {
                         }),
                 )
             })
+            .when(!f.waiting_folders.is_empty(), |el| {
+                el.child(self.waiting_box(f, cx))
+            })
             .when(
                 f.conflicts > 0 || f.errors > 0 || f.not_synced_total > 0,
                 |el| {
                     el.child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .when(f.conflicts > 0, |el| {
                                 el.child(
@@ -701,6 +705,7 @@ impl Settings {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .child({
@@ -806,6 +811,107 @@ impl Settings {
                         .child(div().h(px(260.)).child(tree)),
                 )
             })
+    }
+
+    /// New large server folders waiting in `f`: download or skip each, or
+    /// download them all.
+    fn waiting_box(&self, f: &FolderStatus, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = f.id.clone();
+        let several = f.waiting_folders.len() > 1;
+        let mut list = div().flex().flex_col().gap_1();
+        for w in &f.waiting_folders {
+            let key = |what: &str| SharedString::from(format!("{what}-{id}-{}", w.path));
+            let size = w.size.map(format::size);
+            let (get_id, get_path) = (id.clone(), w.path.clone());
+            let (skip_id, skip_path) = (id.clone(), w.path.clone());
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(IconName::Folder).size_4())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(w.path.as_str().to_owned()),
+                    )
+                    .children(size.map(|s| muted(s, cx)))
+                    .child(
+                        Button::new(key("skip"))
+                            .small()
+                            .ghost()
+                            .label("Don't sync")
+                            .tooltip(
+                                "Leave it on the server only; Choose what syncs brings it back",
+                            )
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let done = app::engine(cx).exclude(
+                                    skip_id.clone(),
+                                    skip_path.clone(),
+                                    false,
+                                );
+                                let name = skip_path.to_string();
+                                s.run(
+                                    async move { done.await.map(drop) },
+                                    Some(format!("{name} stays on the server only.")),
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new(key("get"))
+                            .small()
+                            .label("Download")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let done =
+                                    app::engine(cx).include(get_id.clone(), get_path.clone());
+                                let name = get_path.to_string();
+                                s.run(done, Some(format!("{name} will be downloaded.")), cx);
+                            })),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().warning.opacity(0.15))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().text_sm().child(
+                        "New large folders on the server wait for you before they're \
+                         downloaded:",
+                    ))
+                    .when(several, |el| {
+                        let id = id.clone();
+                        el.child(
+                            Button::new(SharedString::from(format!("get-all-{id}")))
+                                .small()
+                                .primary()
+                                .label("Download all")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    let done = app::engine(cx).include_waiting(id.clone());
+                                    s.run(
+                                        async move { done.await.map(drop) },
+                                        Some("They will be downloaded.".into()),
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            )
+            .child(list)
     }
 
     fn general_tab(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1080,6 +1186,10 @@ impl Render for Settings {
             .when_some(self.message.clone(), |el, (ok, text)| {
                 el.child(
                     div()
+                        .id("settings-message")
+                        .flex_shrink_0()
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
                         .mx_4()
                         .mt_3()
                         .px_3()

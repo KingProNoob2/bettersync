@@ -226,10 +226,11 @@ async fn first_sync_uploads_a_tree() {
     assert!(r.clean(), "{r:#?}");
     s.assert_in_sync();
     let log = s.remote.log();
-    // Small new files in one bulk request, the big one in chunks.
-    // One bulk request per folder whose files are ready together.
-    assert_eq!(count(&log, "bulk"), 2, "{log:?}");
-    assert_eq!(count(&log, "put"), 0, "{log:?}");
+    // Small new files in a folder the run made in one bulk request, the
+    // one in the root (which may have got a.txt since the listing) with a
+    // create-only PUT, the big one in chunks.
+    assert_eq!(count(&log, "bulk"), 1, "{log:?}");
+    assert_eq!(count(&log, "put"), 1, "{log:?}");
     assert_eq!(count(&log, "chunk_start"), 1);
     assert_eq!(count(&log, "chunk_put"), 13);
     assert_eq!(count(&log, "chunk_finish"), 1);
@@ -339,6 +340,93 @@ async fn edits_are_uploaded_with_if_match() {
     assert_eq!(kinds, [ConflictKind::BothModified]);
 }
 
+/// Bulk upload replaces what it finds, so a new file in a folder that
+/// existed already goes by create-only PUT: one created on the server since
+/// the listing is kept, and the next run sees both (bug: it was replaced,
+/// and recorded as ours).
+#[tokio::test]
+async fn new_files_never_replace_one_created_on_the_server_since_the_listing() {
+    let s = Site::new();
+    s.server_write("d/old.txt", "old");
+    s.settle().await;
+    s.write("notes.txt", "mine");
+    s.write("d/notes.txt", "mine");
+    let dry = s
+        .run(&SyncOptions {
+            dry_run: true,
+            ..s.opts()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    s.server_write("notes.txt", "theirs");
+    s.server_write("d/notes.txt", "theirs");
+    let ex = Executor::new(&s.remote, &s.journal, &s.root, s.exec.clone());
+    let log = s.remote.log().len();
+    let out = ex
+        .run(&dry.plan, &BTreeSet::new(), &CancellationToken::new())
+        .await;
+    for (o, st) in dry.plan.ops.iter().zip(&out.status) {
+        if matches!(o.op, Op::Upload { .. }) {
+            assert!(
+                matches!(st, OpStatus::Failed(e) if e.class == FailClass::Changed),
+                "{out:#?}"
+            );
+        }
+    }
+    assert_eq!(count(&s.remote.log()[log..], "bulk"), 0);
+    assert_eq!(s.server_read("notes.txt").as_deref(), Some("theirs"));
+    assert_eq!(s.server_read("d/notes.txt").as_deref(), Some("theirs"));
+    let r = s.sync().await;
+    let kinds: Vec<_> = r.plan.conflicts.iter().map(|c| c.kind.clone()).collect();
+    assert_eq!(
+        kinds,
+        [ConflictKind::BothCreated, ConflictKind::BothCreated]
+    );
+}
+
+/// Nextcloud refuses an `X-OC-Mtime` of a day after 1970 or less, so
+/// such a file is sent (and recorded) with the earliest time it takes.
+#[tokio::test]
+async fn files_from_1970_or_before_are_uploaded_with_a_time_the_server_takes() {
+    use std::time::UNIX_EPOCH;
+    let s = Site::new();
+    let times = [
+        ("epoch", UNIX_EPOCH),
+        ("one", UNIX_EPOCH + Duration::from_secs(1)),
+        ("day", UNIX_EPOCH + Duration::from_secs(86_400)),
+        ("before", UNIX_EPOCH - Duration::from_secs(3_600)),
+        ("dir/epoch", UNIX_EPOCH),
+        ("big", UNIX_EPOCH),
+        ("fine", UNIX_EPOCH + Duration::from_secs(86_401)),
+    ];
+    for (name, t) in times {
+        let content = if name == "big" {
+            big("x")
+        } else {
+            name.to_owned()
+        };
+        s.write(name, &content);
+        std::fs::File::options()
+            .write(true)
+            .open(s.path(name))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+    let r = s.sync().await;
+    assert!(r.clean(), "{r:#?}");
+    let server = s.remote.server();
+    for (name, _) in times {
+        assert_eq!(server.get(&p(name)).unwrap().mtime, 86_401, "{name}");
+        let item = s.journal.get(&p(name)).unwrap().unwrap();
+        assert_eq!(item.remote.unwrap().mtime, 86_401, "{name}");
+    }
+    s.assert_in_sync();
+    // Nothing to do after: the local times are as they were.
+    s.settle().await;
+}
+
 #[tokio::test]
 async fn downloads_never_overwrite_a_local_edit() {
     let s = Site::new();
@@ -403,15 +491,17 @@ async fn transient_errors_are_retried_within_the_run() {
 #[tokio::test]
 async fn files_of_a_lost_bulk_answer_are_compared_not_conflicted() {
     let s = Site::new();
-    s.write("a", "a");
-    s.write("b", "b");
+    s.write("d/a", "a");
+    s.write("d/b", "b");
     let base = s.remote.calls();
-    // Call 1 lists the root, call 2 is the bulk upload: it lands, and the
-    // process dies before it hears back.
-    s.remote.inject(base + 2, Fault::CrashAfter);
-    // (Killed, or stopped as if by Ctrl-C: either way nothing is recorded.)
+    // Call 1 lists the root, call 2 makes d, call 3 is the bulk upload: it
+    // lands, and the process dies before it hears back.
+    s.remote.inject(base + 3, Fault::CrashAfter);
+    // (Killed, or stopped as if by Ctrl-C: either way the files aren't
+    // recorded.)
     let _ = s.run(&s.opts()).await;
-    assert_eq!(s.journal.count().unwrap(), 0);
+    assert_eq!(s.remote.log()[usize::try_from(base).unwrap() + 2], "bulk");
+    assert_eq!(s.journal.count().unwrap(), 1);
     let r = s.sync().await;
     assert!(r.plan.conflicts.is_empty(), "{:#?}", r.plan.conflicts);
     assert_eq!(r.compared, 2);
@@ -890,6 +980,57 @@ async fn a_targeted_run_scans_the_dirty_folders_only() {
     s.assert_in_sync();
 }
 
+/// A synced folder replaced by a symbolic link is held by a targeted run
+/// too, as by a full one: the link's target is never synced as the
+/// folder's contents, and the folder's files aren't deleted on the server.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_targeted_run_does_not_follow_a_synced_folder_replaced_by_a_link() {
+    let s = Site::new();
+    s.write("Work/report.docx", "report");
+    s.write("Work/sub/budget.xlsx", "budget");
+    s.settle().await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("private.txt"), "private").unwrap();
+    std::fs::create_dir(elsewhere.path().join("sub")).unwrap();
+    std::fs::remove_dir_all(s.path("Work")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), s.path("Work")).unwrap();
+    // Another device edits a file inside, so the run scans Work (and,
+    // reported by the watcher, Work/sub).
+    s.server_write("Work/report.docx", "edited elsewhere");
+    for scope in [dirs(&["Work"]), dirs(&["Work/sub"]), dirs(&[])] {
+        let r = s.targeted(scope).await;
+        assert!(
+            r.local_problems.iter().any(
+                |p| matches!(p, engine::local::Problem::Symlink { path } if path.as_str() == "Work")
+            ),
+            "{:?}",
+            r.local_problems
+        );
+    }
+    assert_eq!(
+        s.server_read("Work/sub/budget.xlsx").as_deref(),
+        Some("budget")
+    );
+    assert_eq!(
+        s.server_read("Work/report.docx").as_deref(),
+        Some("edited elsewhere")
+    );
+    assert_eq!(s.server_read("Work/private.txt"), None);
+    assert!(s.remote.server().get(&p("Work/sub")).is_some());
+    // Nothing was written into the link's target.
+    let mut there: Vec<_> = std::fs::read_dir(elsewhere.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    there.sort();
+    assert_eq!(there, ["private.txt", "sub"]);
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.path().join("private.txt")).unwrap(),
+        "private"
+    );
+}
+
 /// Folders whose contents changed on the server are scanned too, so an
 /// unreported local edit of the same file is seen (a conflict), never
 /// overwritten.
@@ -1333,7 +1474,7 @@ async fn bulk_batches_the_server_refuses_as_too_large_are_split() {
     let s = Site::new();
     s.remote.inner().set_body_limit(Some(50));
     for i in 0..10 {
-        s.write(&format!("f{i}"), "0123456789");
+        s.write(&format!("d/f{i}"), "0123456789");
     }
     let r = s.sync().await;
     assert!(r.clean(), "{r:#?}");
@@ -1344,7 +1485,7 @@ async fn bulk_batches_the_server_refuses_as_too_large_are_split() {
     s.assert_in_sync();
     // Later batches are made small enough from the start.
     for i in 0..10 {
-        s.write(&format!("g{i}"), "0123456789");
+        s.write(&format!("e/g{i}"), "0123456789");
     }
     let r = s.sync().await;
     assert!(r.clean(), "{r:#?}");
@@ -1371,13 +1512,13 @@ async fn a_file_too_large_for_one_request_goes_in_chunks() {
 #[tokio::test]
 async fn an_unreadable_bulk_answer_does_not_stop_the_run() {
     let s = Site::new();
-    s.write("a", "a");
-    s.write("b", "b");
+    s.write("d/a", "a");
+    s.write("d/b", "b");
     let base = s.remote.calls();
-    // Call 1 lists the root, call 2 is the bulk upload.
-    s.remote.inject(base + 2, Fault::BadAnswer);
+    // Call 1 lists the root, call 2 makes d, call 3 is the bulk upload.
+    s.remote.inject(base + 3, Fault::BadAnswer);
     let r = s.sync().await;
-    assert_eq!(s.remote.log()[usize::try_from(base).unwrap() + 1], "bulk");
+    assert_eq!(s.remote.log()[usize::try_from(base).unwrap() + 2], "bulk");
     let out = r.outcome.unwrap();
     assert!(out.stopped.is_none(), "{out:#?}");
     assert!(

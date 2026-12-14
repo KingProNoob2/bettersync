@@ -13,7 +13,8 @@ use engine::watch::{LocalWatcher, PushWatcher};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::sync::{describe_guard, kind_name, prepare};
+use crate::adopt::shell_quote;
+use crate::sync::{Missing, adopting, describe_guard, kind_name, prepare};
 use crate::{Ctx, format};
 
 pub(crate) struct DaemonArgs {
@@ -25,7 +26,14 @@ pub(crate) struct DaemonArgs {
 }
 
 pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> anyhow::Result<()> {
-    let setup = prepare(ctx, &args.local, &args.remote, args.exclude.as_deref()).await?;
+    let setup = prepare(
+        ctx,
+        &args.local,
+        &args.remote,
+        args.exclude.as_deref(),
+        Missing::Create,
+    )
+    .await?;
     let (tx, rx) = mpsc::unbounded_channel();
     let _watcher = LocalWatcher::start(&setup.root, setup.rules.clone(), tx.clone())?;
     let push = setup.caps.notify_push.as_ref().map(|np| {
@@ -62,12 +70,16 @@ pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> an
             exec: ExecOptions::default(),
             confirmed: args.yes,
             new_folder_limit: args.new_folder_limit,
+            // An adoption `bsync adopt` started goes on until a run gets
+            // through the whole folder; the runner clears the mark then.
+            adopt: adopting(&setup.journal)?,
             conflict_stage: crate::conflicts::stage_dir(&setup.journal),
             ..SyncOptions::default()
         },
         ..RunnerOptions::default()
     };
     let runner = FolderRunner::new(setup.folder(), &setup.remote, opts);
+    let advice = guard_advice(&setup.root, &args.remote);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let show = async {
         while let Some(event) = ev_rx.recv().await {
@@ -84,10 +96,7 @@ pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> an
                     ..Default::default()
                 };
                 let _ = describe_guard(&plan, out);
-                let _ = writeln!(
-                    out,
-                    "Nothing was changed. Run `bsync sync` to see the plan and confirm, or restart with --yes."
-                );
+                let _ = writeln!(out, "{advice}");
             }
             let _ = out.flush();
         }
@@ -103,6 +112,20 @@ pub(crate) async fn run(ctx: &Ctx, args: DaemonArgs, out: &mut impl Write) -> an
     }
     writeln!(out, "Stopped.")?;
     Ok(())
+}
+
+/// What to do when a safety check stops the daemon. The daemon holds the
+/// folder's lock, so `bsync sync` works only once it is stopped; and
+/// `--yes` would turn the checks off for as long as it runs.
+fn guard_advice(root: &std::path::Path, remote: &str) -> String {
+    format!(
+        "Nothing was changed, and the daemon changes nothing while this lasts. If it isn't \
+         what you expect (an unmounted drive, say), fix the cause and leave the daemon running. If it \
+         is, stop the daemon (Ctrl-C), run `bsync sync {} {}` to see the plan and confirm it \
+         once, then start the daemon again.",
+        shell_quote(&root.display().to_string()),
+        shell_quote(remote)
+    )
 }
 
 /// A line for the log, or `None` for runs that changed nothing.

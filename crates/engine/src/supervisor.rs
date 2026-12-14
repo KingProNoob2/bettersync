@@ -199,6 +199,8 @@ pub struct FolderStatus {
     pub disk_full: usize,
     /// New large server folders waiting for the user to include them.
     pub waiting: usize,
+    /// Those folders, by path.
+    pub waiting_folders: Vec<WaitingFolder>,
     /// A safety check stopped the last run; nothing was changed. The user
     /// confirms with [`EngineHandle::confirm`].
     pub guard: Option<Guard>,
@@ -221,6 +223,18 @@ pub struct FolderStatus {
     /// changes: the file system watcher couldn't start, notify_push
     /// refused the login.
     pub warning: Option<String>,
+}
+
+/// A new large server folder waiting for the user: download it with
+/// [`EngineHandle::include`] (all of a folder's with
+/// [`EngineHandle::include_waiting`]), or leave it out with
+/// [`EngineHandle::exclude`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingFolder {
+    /// The folder, in the synced folder.
+    pub path: SyncPath,
+    /// Its size when it was found, if known.
+    pub size: Option<u64>,
 }
 
 /// How many [`FolderStatus::not_synced`] entries are published.
@@ -530,6 +544,14 @@ pub enum EngineEvent {
     NeedsLogin {
         /// The account's id.
         account: String,
+    },
+    /// A run found new large server folders; they wait for the user
+    /// ([`FolderStatus::waiting_folders`]).
+    NewLargeFolders {
+        /// The folder's id.
+        folder: String,
+        /// The new ones, with their sizes.
+        folders: Vec<WaitingFolder>,
     },
 }
 
@@ -879,29 +901,48 @@ impl<B: Backend> EngineHandle<B> {
         })
     }
 
-    /// Stop syncing `path` of `folder`; its local copy goes to the trash
-    /// (`trash_local`) or stays.
+    /// Stop syncing `path` of `folder`. With `trash_local`, its local copy
+    /// goes to the trash unless something in it isn't synced; otherwise it
+    /// stays. The local copy is checked ([`check_exclude`](Self::check_exclude))
+    /// once no sync runs, right before it is left out, so a change made
+    /// while waiting for a sync keeps it. Returns that check (the default
+    /// without `trash_local`); the copy was trashed when it has
+    /// `local_exists` and no `unsynced`.
     pub fn exclude(
         &self,
         folder: String,
         path: SyncPath,
         trash_local: bool,
-    ) -> impl Future<Output = Result<(), EngineError>> + use<B> {
+    ) -> impl Future<Output = Result<ExcludeCheck, EngineError>> + use<B> {
         self.call(move |s| async move {
             let local = s.local(&folder)?;
-            let copy = if trash_local {
-                LocalCopy::Trash(s.opts.runner.sync.exec.trash.clone())
-            } else {
-                LocalCopy::Keep
-            };
-            {
+            let check = {
                 let _run = local.lock.lock().await;
+                let check = if trash_local {
+                    let l = local.clone();
+                    let p = path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        selective::check_exclude(&l.root, &l.journal, &l.rules, &p)
+                    })
+                    .await
+                    .map_err(failed)?
+                    .map_err(failed)?
+                } else {
+                    ExcludeCheck::default()
+                };
+                let copy = if check.local_exists && check.unsynced.is_empty() {
+                    LocalCopy::Trash(s.opts.runner.sync.exec.trash.clone())
+                } else {
+                    LocalCopy::Keep
+                };
                 selective::exclude(&local.root, &local.journal, &path, copy)
                     .await
                     .map_err(failed)?;
-            }
+                check
+            };
+            s.recount(&folder, &local.journal);
             s.trigger(Some(&folder), Trigger::Full);
-            Ok(())
+            Ok(check)
         })
     }
 
@@ -919,8 +960,42 @@ impl<B: Backend> EngineHandle<B> {
                     .await
                     .map_err(failed)?;
             }
+            s.recount(&folder, &local.journal);
             s.trigger(Some(&folder), Trigger::Full);
             Ok(())
+        })
+    }
+
+    /// Download every new large server folder waiting in `folder`
+    /// ([`FolderStatus::waiting_folders`]). Returns how many there were.
+    pub fn include_waiting(
+        &self,
+        folder: String,
+    ) -> impl Future<Output = Result<usize, EngineError>> + use<B> {
+        self.call(move |s| async move {
+            let local = s.local(&folder)?;
+            let count = {
+                let _run = local.lock.lock().await;
+                let waiting: Vec<SyncPath> = local
+                    .journal
+                    .selective()
+                    .map_err(failed)?
+                    .into_iter()
+                    .filter(|e| e.selection == Selection::Undecided)
+                    .map(|e| e.path)
+                    .collect();
+                for path in &waiting {
+                    selective::include(&local.journal, path)
+                        .await
+                        .map_err(failed)?;
+                }
+                waiting.len()
+            };
+            if count > 0 {
+                s.recount(&folder, &local.journal);
+                s.trigger(Some(&folder), Trigger::Full);
+            }
+            Ok(count)
         })
     }
 
@@ -1059,6 +1134,7 @@ fn folder_status(account: &Account, f: &FolderConfig) -> FolderStatus {
         conflicts: 0,
         errors: 0,
         waiting: 0,
+        waiting_folders: Vec::new(),
         guard: None,
         transfers: Vec::new(),
         transfers_total: 0,
@@ -1261,6 +1337,18 @@ impl<B: Backend> Shared<B> {
             .filter(|s| s.generation == generation)
         {
             f(slot);
+            self.publish_locked(&mut state);
+        }
+    }
+
+    /// Read `folder`'s counts from `journal` again and publish them, after
+    /// a change the next run would otherwise be the first to show.
+    fn recount(&self, folder: &str, journal: &Journal) {
+        let counts = Counts::read(journal);
+        let mut state = self.lock();
+        if let Some(slot) = state.folders.get_mut(folder) {
+            counts.apply(&mut slot.status);
+            slot.conflict_paths = counts.conflict_paths;
             self.publish_locked(&mut state);
         }
     }
@@ -1528,12 +1616,21 @@ impl<B: Backend> Shared<B> {
                 adopt_by_size = true;
             }
         }
-        if !new.exclude.is_empty() || adopt_by_size {
+        {
             let file = self.opts.journal_file(&folder.id);
             let written = async {
                 let journal = tokio::task::spawn_blocking(move || Journal::open(&file))
                     .await
                     .map_err(failed)?
+                    .map_err(failed)?;
+                // The user chose what to sync: no new-folder limit until
+                // the folder has been synced through once.
+                journal
+                    .write(vec![journal::Op::SetMeta {
+                        key: crate::sync::FIRST_SYNC_META.into(),
+                        value: Some("added".into()),
+                    }])
+                    .await
                     .map_err(failed)?;
                 if adopt_by_size {
                     // Until a run gets through the whole folder, however
@@ -1604,17 +1701,18 @@ impl<B: Backend> Shared<B> {
         };
         drop(journal);
         match checked {
-            Ok(m) if m.wrong() => {
-                self.forget_files(&folder.id);
-                Err(failed(format!(
-                    "the official client's journal in {} doesn't belong to {} on this server: \
-                     none of the {} item(s) at the top match what it recorded",
-                    folder.local_path.display(),
-                    folder.remote_path,
-                    m.server
-                )))
-            }
-            Ok(_) => Ok(()),
+            Ok(m) => match m.mismatch() {
+                Some(why) => {
+                    self.forget_files(&folder.id);
+                    Err(failed(format!(
+                        "the official client's journal in {} doesn't belong to {} on this \
+                         server: {why}",
+                        folder.local_path.display(),
+                        folder.remote_path,
+                    )))
+                }
+                None => Ok(()),
+            },
             Err(e) => {
                 self.forget_files(&folder.id);
                 Err(e)
@@ -1708,14 +1806,37 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// The user asked for a sync ("Sync now", a confirmation, "Retry now").
+fn is_asked(t: &Trigger) -> bool {
+    matches!(t, Trigger::Full | Trigger::Confirm(_) | Trigger::RetryNow)
+}
+
 /// Wait for the user to ask for a sync. False when the triggers are gone.
 async fn asked_to_sync(triggers: &mut UnboundedReceiver<Trigger>) -> bool {
     while let Some(t) = triggers.recv().await {
-        if matches!(t, Trigger::Full | Trigger::Confirm(_) | Trigger::RetryNow) {
+        if is_asked(&t) {
             return true;
         }
     }
     false
+}
+
+/// The user's ignore patterns from `file`: none if there's no such file.
+/// An error, for the folder's state, if it can't be read or isn't UTF-8.
+fn read_ignore_file(file: &Path) -> Result<String, String> {
+    match std::fs::read(file) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
+            format!(
+                "the ignore patterns in {} aren't UTF-8 text; save the file as UTF-8",
+                file.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!(
+            "reading the ignore patterns in {}: {e}",
+            file.display()
+        )),
+    }
 }
 
 impl<B: Backend> FolderTask<B> {
@@ -1812,11 +1933,14 @@ impl<B: Backend> FolderTask<B> {
             std::fs::create_dir_all(&root)
                 .map_err(|e| SyncState::Error(format!("creating {}: {e}", root.display())))?;
         }
-        let patterns = opts
-            .ignore_file
-            .as_ref()
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .unwrap_or_default();
+        // No file: no patterns of the user's. One that can't be read stops
+        // the folder, as one with a bad pattern does: syncing without the
+        // patterns would upload and download what they leave out, and
+        // carry out deletions they kept back.
+        let patterns = match &opts.ignore_file {
+            Some(f) => read_ignore_file(f).map_err(SyncState::Error)?,
+            None => String::new(),
+        };
         let rules = IgnoreRules::new(&patterns)
             .map_err(|e| SyncState::Error(format!("the ignore patterns: {e}")))?;
         let local = Arc::new(LocalSide {
@@ -1862,8 +1986,14 @@ impl<B: Backend> FolderTask<B> {
             }))
         };
 
-        // Connect, retrying while the server can't be reached.
+        // Connect, retrying while the server can't be reached: after a
+        // growing delay, or at once when the user asks for a sync, the
+        // network changes or the computer wakes. What the user asked for
+        // is passed on to the runner once connected.
         let mut delay = opts.runner.retry;
+        let mut system = platform::SystemWatch::new();
+        let mut next_system = tokio::time::Instant::now() + opts.runner.system_every;
+        let mut asked: Vec<Trigger> = Vec::new();
         let connected = loop {
             let attempt = self.shared.backend.connect(
                 &self.account,
@@ -1883,14 +2013,45 @@ impl<B: Backend> FolderTask<B> {
                 }
                 Err(ConnectError::Unreachable(m)) => {
                     self.set(SyncState::Retrying(m));
-                    tokio::select! {
-                        () = self.cancel.cancelled() => return Ok(()),
-                        () = tokio::time::sleep(delay) => {}
-                    }
-                    delay = (delay * 2).min(opts.runner.max_retry);
+                    let retry_at = tokio::time::Instant::now() + delay;
+                    let mut triggers_open = true;
+                    let woken = loop {
+                        tokio::select! {
+                            () = self.cancel.cancelled() => return Ok(()),
+                            () = tokio::time::sleep_until(retry_at) => break false,
+                            t = triggers.recv(), if triggers_open => match t {
+                                None => triggers_open = false,
+                                Some(t) => {
+                                    let user = is_asked(&t);
+                                    if !asked.contains(&t) {
+                                        asked.push(t);
+                                    }
+                                    if user {
+                                        break true;
+                                    }
+                                }
+                            },
+                            () = tokio::time::sleep_until(next_system) => {
+                                next_system = tokio::time::Instant::now() + opts.runner.system_every;
+                                let events = system.check();
+                                if !events.is_empty() {
+                                    tracing::info!(?events, "trying to connect again");
+                                    break true;
+                                }
+                            }
+                        }
+                    };
+                    delay = if woken {
+                        opts.runner.retry
+                    } else {
+                        (delay * 2).min(opts.runner.max_retry)
+                    };
                 }
             }
         };
+        for t in asked {
+            let _ = self.triggers.send(t);
+        }
         self.shared.update(&id, self.generation, |slot| {
             slot.remote = Some(connected.remote.clone());
             slot.status.state = SyncState::Syncing;
@@ -2115,6 +2276,19 @@ impl<B: Backend> FolderTask<B> {
                 paths: new_conflicts,
             });
         }
+        if !report.new_large_folders.is_empty() {
+            let _ = self.shared.events.send(EngineEvent::NewLargeFolders {
+                folder: id.to_owned(),
+                folders: report
+                    .new_large_folders
+                    .iter()
+                    .map(|(path, size)| WaitingFolder {
+                        path: path.clone(),
+                        size: Some(*size),
+                    })
+                    .collect(),
+            });
+        }
     }
 }
 
@@ -2149,7 +2323,7 @@ struct Counts {
     errors: usize,
     server_full: usize,
     disk_full: usize,
-    waiting: usize,
+    waiting: Vec<WaitingFolder>,
 }
 
 impl Counts {
@@ -2164,11 +2338,18 @@ impl Counts {
             errors: errors.len(),
             server_full: of_class(FailClass::QuotaFull),
             disk_full: of_class(FailClass::DiskFull),
-            waiting: journal.selective().map_or(0, |s| {
-                s.iter()
-                    .filter(|e| e.selection == Selection::Undecided)
-                    .count()
-            }),
+            waiting: journal.selective().map_or_else(
+                |_| Vec::new(),
+                |s| {
+                    s.into_iter()
+                        .filter(|e| e.selection == Selection::Undecided)
+                        .map(|e| WaitingFolder {
+                            path: e.path,
+                            size: e.size,
+                        })
+                        .collect()
+                },
+            ),
         }
     }
 
@@ -2177,7 +2358,8 @@ impl Counts {
         status.errors = self.errors;
         status.server_full = self.server_full;
         status.disk_full = self.disk_full;
-        status.waiting = self.waiting;
+        status.waiting = self.waiting.len();
+        status.waiting_folders = self.waiting.clone();
     }
 }
 

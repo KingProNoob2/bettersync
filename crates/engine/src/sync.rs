@@ -35,6 +35,16 @@ pub struct Folder<'a> {
     pub ignore: &'a IgnoreRules,
 }
 
+/// Journal `meta` key: [`IgnoreRules::fingerprint`] of the rules the
+/// journal's folder ETags were recorded under.
+pub const IGNORE_META: &str = "ignore_rules";
+
+/// Journal `meta` key: the folder hasn't been synced through yet. Set when
+/// it is added, cleared after the first run that gets through the whole
+/// folder. Until then [`SyncOptions::new_folder_limit`] doesn't apply: the
+/// user chose this folder (and its subfolders) to sync.
+pub const FIRST_SYNC_META: &str = "first_sync";
+
 /// New server folders larger than this wait for the user (500 MB).
 pub const DEFAULT_NEW_FOLDER_LIMIT: u64 = 500_000_000;
 
@@ -207,6 +217,33 @@ pub async fn sync_once<R: Remote>(
 
     let scope = SyncPath::root();
 
+    // Ignore rules changed since the folder ETags in the journal were
+    // recorded: what the old rules hid has no rows in the journal, so a
+    // folder whose ETag didn't change may still hold server items the
+    // journal doesn't know. Forget those ETags (every folder is listed
+    // again, and recorded again once in sync under these rules), and scan
+    // everything. (A journal without a fingerprint, from before it was
+    // kept or just adopted, gets one: the rules it was recorded under
+    // aren't known.)
+    let rules_print = folder.ignore.fingerprint();
+    let stored_print = journal.meta(IGNORE_META)?;
+    let rules_changed = stored_print.as_deref().is_some_and(|p| p != rules_print);
+    if rules_changed {
+        tracing::info!("the ignore rules changed: listing and scanning everything");
+        if !opts.dry_run {
+            let ops = forget_folder_etags(&journal.all()?);
+            if !ops.is_empty() {
+                journal.write(ops).await?;
+            }
+        }
+    }
+    let full = LocalScope::Full;
+    let local_scope = if rules_changed {
+        &full
+    } else {
+        &opts.local_scope
+    };
+
     // Selective sync: excluded and undecided folders are left out.
     // Approvals are needed only until the folder has been synced once.
     let selective = journal.selective()?;
@@ -233,7 +270,7 @@ pub async fn sync_once<R: Remote>(
     // Full: scan and list at the same time. Targeted: list first (cheap,
     // thanks to ETags), then scan the dirty folders plus those whose
     // contents changed on the server.
-    let (base, mut scan, mut remote_snap) = match &opts.local_scope {
+    let (base, mut scan, mut remote_snap) = match local_scope {
         LocalScope::Full => {
             let base = journal.all()?;
             let (scan, remote) = tokio::join!(
@@ -275,6 +312,21 @@ pub async fn sync_once<R: Remote>(
     };
     // Exclusions inside folders the server moved apply at the new place.
     excluded.extend(remote_snap.moved_excluded.iter().cloned());
+    // Folders that may have been deleted here, whose server contents were
+    // taken from the journal: list them, so the reconciler sees what the
+    // journal doesn't have (ignored items) before deleting them there.
+    // Everything, when the ignore rules changed (a dry run couldn't forget
+    // the ETags).
+    let gone_here = if rules_changed {
+        vec![SyncPath::root()]
+    } else {
+        unlisted_gone_here(&base, &scan, &remote_snap.unchanged)
+    };
+    if !gone_here.is_empty() {
+        let moved = remote_snap.moved_excluded.len();
+        discovery::list_unchanged(remote, journal, &mut remote_snap, &gone_here, &excluded).await?;
+        excluded.extend(remote_snap.moved_excluded[moved..].iter().cloned());
+    }
     let case_insensitive = !scan.case_sensitive;
     let scanned = scan.dirs.clone();
     let scanned_items = scan.entries.len();
@@ -303,9 +355,12 @@ pub async fn sync_once<R: Remote>(
     let local_unknown: Vec<SyncPath> = unknown.iter().map(|p| p.path().clone()).collect();
     let local_kept: Vec<SyncPath> = kept.iter().map(|p| p.path().clone()).collect();
 
-    // New large server folders wait for the user.
+    // New large server folders wait for the user, except in the folder's
+    // first sync: the user just chose what to sync.
+    let first_sync =
+        journal.meta(FIRST_SYNC_META)?.is_some() || journal.children(&SyncPath::root())?.is_empty();
     let new_large_folders = match opts.new_folder_limit {
-        Some(limit) => new_large_folders(
+        Some(limit) if !first_sync => new_large_folders(
             &base,
             &local_items,
             &remote_snap.items,
@@ -313,7 +368,7 @@ pub async fn sync_once<R: Remote>(
             &approved,
             limit,
         ),
-        None => Vec::new(),
+        _ => Vec::new(),
     };
     if !new_large_folders.is_empty() {
         for (path, size) in &new_large_folders {
@@ -342,7 +397,7 @@ pub async fn sync_once<R: Remote>(
     ropts.mass_delete = opts.mass_delete;
     ropts.windows_names = cfg!(windows);
     ropts.server_names = remote.name_rules();
-    let journal_total = match opts.local_scope {
+    let journal_total = match local_scope {
         LocalScope::Full => base.len(),
         LocalScope::Dirs(_) => usize::try_from(journal.count()?).unwrap_or(usize::MAX),
     };
@@ -379,6 +434,7 @@ pub async fn sync_once<R: Remote>(
             base: &base,
             local: &local_items,
             local_unknown: &local_unknown,
+            local_ignored: &scan.ignored_in,
             remote: &remote_items,
             remote_unknown: &remote_snap.unknown,
             local_kept: &local_kept,
@@ -395,6 +451,7 @@ pub async fn sync_once<R: Remote>(
             base: &base,
             local: &local_items,
             local_unknown: &local_unknown,
+            local_ignored: &scan.ignored_in,
             remote,
             remote_unknown: &remote_snap.unknown,
             local_kept: &local_kept,
@@ -529,6 +586,26 @@ pub async fn sync_once<R: Remote>(
     }
     let outcome = executor.run(&report.plan, &held, cancel).await;
     record_errors(journal, &report.plan, &outcome, &errors, &scanned, now)?;
+    if stored_print.as_deref() != Some(rules_print) {
+        // From now on, folder ETags are recorded under these rules.
+        journal
+            .write(vec![journal::Op::SetMeta {
+                key: IGNORE_META.into(),
+                value: Some(rules_print.to_owned()),
+            }])
+            .await?;
+    }
+    let whole = matches!(local_scope, LocalScope::Full)
+        && outcome.stopped.is_none()
+        && !cancel.is_cancelled();
+    if whole && journal.meta(FIRST_SYNC_META)?.is_some() {
+        journal
+            .write(vec![journal::Op::SetMeta {
+                key: FIRST_SYNC_META.into(),
+                value: None,
+            }])
+            .await?;
+    }
     if let Some(dir) = &opts.conflict_stage {
         crate::conflicts::stage(journal, remote, dir, conflicts, cancel).await;
     }
@@ -547,6 +624,9 @@ struct LocalScan {
     case_sensitive: bool,
     /// The executor's temporary download files found: (folder, name).
     temps: Vec<(SyncPath, String)>,
+    /// Folders directly holding ignored items not marked deletable (`]`),
+    /// sorted, without duplicates.
+    ignored_in: Vec<SyncPath>,
 }
 
 /// A temporary download file this old is left over from a run that
@@ -579,6 +659,16 @@ fn temps_in(ignored: &[crate::local::Ignored]) -> impl Iterator<Item = (SyncPath
         .iter()
         .filter(|i| !i.is_dir && exec::is_temp_name(&i.name))
         .map(|i| (i.parent.clone(), i.name.clone()))
+}
+
+/// The folders holding ignored items that keep a folder from being deleted
+/// with them: those not marked deletable (`]`). BetterSync's own temporary
+/// files don't count.
+fn ignored_in(ignored: &[crate::local::Ignored]) -> impl Iterator<Item = SyncPath> + '_ {
+    ignored
+        .iter()
+        .filter(|i| !i.deletable && !exec::is_temp_name(&i.name))
+        .map(|i| i.parent.clone())
 }
 
 /// Scan `dirs` (topmost folders, none inside another). If a folder can't be
@@ -620,6 +710,7 @@ async fn scan_local(
             problems: Vec::new(),
             case_sensitive: false,
             temps: Vec::new(),
+            ignored_in: Vec::new(),
         };
         for (dir, expected) in dirs.iter().zip(expected) {
             // A few more than last time, so some new files fit too.
@@ -635,6 +726,7 @@ async fn scan_local(
                     }
                     scan.problems.extend(snap.problems);
                     scan.temps.extend(temps_in(&snap.ignored));
+                    scan.ignored_in.extend(ignored_in(&snap.ignored));
                 }
                 Err(e) if dir.is_root() => return Err(e.into()),
                 Err(e) => {
@@ -644,12 +736,15 @@ async fn scan_local(
                     scan.entries = snap.entries;
                     scan.problems = snap.problems;
                     scan.temps = temps_in(&snap.ignored).collect();
+                    scan.ignored_in = ignored_in(&snap.ignored).collect();
                     scan.dirs = vec![SyncPath::root()];
                     break;
                 }
             }
             scan.dirs.push(dir.clone());
         }
+        scan.ignored_in.sort();
+        scan.ignored_in.dedup();
         // A single scan is sorted already; sorting would only take memory.
         if !scan.entries.is_sorted_by(|a, b| a.path <= b.path) {
             scan.entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -711,6 +806,63 @@ fn remote_changed_dirs(
         }
     }
     Ok(out)
+}
+
+/// Journal ops that clear every folder's recorded server ETag, so that
+/// discovery lists it again.
+fn forget_folder_etags(base: &[Item]) -> Vec<journal::Op> {
+    base.iter()
+        .filter(|i| i.kind == Kind::Dir && i.remote.as_ref().is_some_and(|r| !r.etag.is_empty()))
+        .map(|i| {
+            let mut item = i.clone();
+            if let Some(r) = &mut item.remote {
+                r.etag.clear();
+            }
+            journal::Op::Put(item)
+        })
+        .collect()
+}
+
+/// Synced folders inside the scanned local folders that aren't there as
+/// folders any more (deleted here, or moved), whose server contents weren't
+/// listed: at or inside a folder whose ETag didn't change. Top-most only.
+fn unlisted_gone_here(base: &[Item], scan: &LocalScan, unchanged: &[SyncPath]) -> Vec<SyncPath> {
+    if unchanged.is_empty() {
+        return Vec::new();
+    }
+    let unchanged: HashSet<&str> = unchanged.iter().map(SyncPath::as_str).collect();
+    let not_listed = |p: &SyncPath| {
+        let mut cur = Some(p.clone());
+        while let Some(c) = cur {
+            if c.is_root() {
+                return false;
+            }
+            if unchanged.contains(c.as_str()) {
+                return true;
+            }
+            cur = c.parent();
+        }
+        false
+    };
+    let scanned = |p: &SyncPath| scan.dirs.iter().any(|d| d.is_ancestor_of(p));
+    let here = |p: &SyncPath| {
+        scan.entries
+            .binary_search_by(|e| e.path.cmp(p))
+            .is_ok_and(|i| scan.entries[i].kind == Kind::Dir)
+    };
+    let mut out: Vec<SyncPath> = Vec::new();
+    for item in base {
+        if item.kind != Kind::Dir || item.remote.is_none() || item.local.is_none() {
+            continue;
+        }
+        if out.last().is_some_and(|o| o.is_ancestor_of(&item.path)) {
+            continue;
+        }
+        if scanned(&item.path) && !here(&item.path) && not_listed(&item.path) {
+            out.push(item.path.clone());
+        }
+    }
+    out
 }
 
 /// The item at `path` in `items` (sorted by path).

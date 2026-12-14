@@ -170,6 +170,12 @@ pub struct Input<'a> {
     /// scanner can't use). They sync as usual, but aren't deleted locally
     /// when the server deletes them: the unsynced items would go with them.
     pub local_kept: &'a [SyncPath],
+    /// Local folders that directly hold items the ignore rules skip and
+    /// that aren't marked deletable (`]`). The scanner doesn't report such
+    /// items as entries; a folder holding them isn't deleted here when the
+    /// server deletes it, so they aren't deleted with it. (Ignored items
+    /// that are in `local` or `remote` count too.)
+    pub local_ignored: &'a [SyncPath],
     /// The remote listing of `scope`.
     pub remote: &'a [RemoteItem],
     /// Remote paths whose listing failed.
@@ -444,6 +450,15 @@ pub enum ProblemKind {
     /// alone: folders left out of syncing, or items that can't be synced.
     /// It stays on the server, so they aren't lost.
     HoldsUnsyncedOnServer,
+    /// A folder deleted on one side that holds, on `kept_on`, items the
+    /// ignore rules skip (not those marked deletable with `]`), or the
+    /// kept local copy of a folder left out of syncing. Everything else in
+    /// it is deleted as usual; the folder stays on `kept_on` with those
+    /// items, until the user deletes it there.
+    HoldsIgnored {
+        /// The side where it stays.
+        kept_on: Side,
+    },
 }
 
 impl std::fmt::Display for ProblemKind {
@@ -467,6 +482,19 @@ impl std::fmt::Display for ProblemKind {
                 "deleted here, but kept on the server: it holds folders left out of \
                  syncing or items that can't be synced. Delete it on the server if you \
                  don't need them",
+            ),
+            Self::HoldsIgnored {
+                kept_on: Side::Local,
+            } => f.write_str(
+                "deleted on the server, but kept here with the items in it that aren't \
+                 synced (ignored, or in a folder left out of syncing). Delete it here if \
+                 you don't need them",
+            ),
+            Self::HoldsIgnored {
+                kept_on: Side::Remote,
+            } => f.write_str(
+                "deleted here, but kept on the server with the items in it that this \
+                 computer ignores. Delete it on the server if you don't need them",
             ),
         }
     }

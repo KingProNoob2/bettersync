@@ -17,9 +17,14 @@
 //!   backoff inside the op, item errors fail that op and the ops that depend
 //!   on it, and auth or fatal errors stop the run.
 //! - **Uploads** of new files up to [`ExecOptions::bulk_max_size`] go
-//!   through bulk upload where the server supports it, files above
-//!   [`ExecOptions::chunk_threshold`] through resumable chunked upload,
-//!   and everything else through a single `PUT`.
+//!   through bulk upload where the server supports it, if their folder is
+//!   one this run created; files above [`ExecOptions::chunk_threshold`]
+//!   through resumable chunked upload, and everything else through a
+//!   single `PUT`. Bulk upload replaces what it finds, unlike every other
+//!   write of a new file, so it's used only where nothing can be found:
+//!   in a folder that didn't exist when this run made it. A new file in
+//!   any other folder may have been created on the server since it was
+//!   listed, and its create-only `PUT` then fails as `Changed`.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read, Seek};
@@ -64,7 +69,8 @@ pub struct ExecOptions {
     pub metadata: usize,
     /// Retries of transient errors inside one op.
     pub retry: RetryPolicy,
-    /// New files up to this size go through bulk upload.
+    /// New files up to this size go through bulk upload (in folders the
+    /// run created).
     pub bulk_max_size: u64,
     /// Files per bulk request.
     pub bulk_max_files: usize,
@@ -379,6 +385,9 @@ pub struct Executor<'a, R: Remote> {
     /// On-disk names that differ from the NFC path (see
     /// [`crate::local::LocalEntry::local_rel`]).
     local_names: HashMap<SyncPath, PathBuf>,
+    /// Folders this run created on the server (a create-only `MKCOL` that
+    /// succeeded): the only places bulk upload may write.
+    made: std::sync::Mutex<std::collections::HashSet<SyncPath>>,
 }
 
 impl<R: Remote> std::fmt::Debug for Executor<'_, R> {
@@ -400,6 +409,7 @@ impl<'a, R: Remote> Executor<'a, R> {
             opts,
             events: None,
             local_names: HashMap::new(),
+            made: std::sync::Mutex::default(),
         }
     }
 
@@ -608,10 +618,23 @@ impl<'a, R: Remote> Executor<'a, R> {
         out
     }
 
+    /// Whether `op` may go through bulk upload. It creates or replaces
+    /// without checks, so only for a new file in a folder this run created:
+    /// anywhere else, someone may have created the file since the listing,
+    /// and only a create-only `PUT` notices.
     fn bulk_eligible(&self, op: &Op) -> bool {
-        matches!(op, Op::Upload { local, if_match: None, .. }
+        matches!(op, Op::Upload { path, local, if_match: None }
             if local.size <= self.opts.bulk_max_size.min(self.opts.chunk_threshold)
-                && self.remote.bulk_supported())
+                && self.remote.bulk_supported()
+                && path.parent().is_some_and(|dir| self.made_here(&dir)))
+    }
+
+    /// Whether this run created the folder `dir` on the server.
+    fn made_here(&self, dir: &SyncPath) -> bool {
+        self.made
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(dir)
     }
 
     fn single<'b>(&'b self, i: usize, op: &'b Op, lane: Lane) -> BoxFuture<'b, (Lane, Batch)> {
@@ -818,7 +841,13 @@ impl<'a, R: Remote> Executor<'a, R> {
         })
         .await?;
         let stored = match self.retry("mkcol", || self.remote.mkdir(path)).await {
-            Ok(s) => s,
+            Ok(s) => {
+                self.made
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(path.clone());
+                s
+            }
             // Already a folder: made by an attempt whose answer was lost,
             // or by someone else. Either way, it's the folder wanted.
             Err(e) if e.status() == Some(405) => match self.remote.stat(path).await {
@@ -871,7 +900,7 @@ impl<'a, R: Remote> Executor<'a, R> {
         let guard = (local.size, local.mtime_ns);
         let (data, state) = blocking(move || read_stable(&file, guard)).await?;
         let checksum = sha1_hex(&data);
-        let mtime = local.mtime_ns.div_euclid(1_000_000_000);
+        let mtime = upload_mtime(local.mtime_ns);
         self.put_file(path, data, state, checksum, mtime, if_match)
             .await
     }
@@ -960,7 +989,7 @@ impl<'a, R: Remote> Executor<'a, R> {
             match blocking(move || read_stable(&file, guard)).await {
                 Ok((data, state)) => {
                     let checksum = sha1_hex(&data);
-                    let mtime = local.mtime_ns.div_euclid(1_000_000_000);
+                    let mtime = upload_mtime(local.mtime_ns);
                     files.push(BulkFile {
                         path: path.clone(),
                         mtime,
@@ -1151,7 +1180,7 @@ impl<'a, R: Remote> Executor<'a, R> {
             )));
         }
         let args = PutArgs {
-            mtime: local.mtime_ns.div_euclid(1_000_000_000),
+            mtime: upload_mtime(local.mtime_ns),
             checksum: checksum.clone(),
             if_match: if_match.map(str::to_owned),
         };
@@ -1684,12 +1713,21 @@ pub(crate) fn local_path(
     while let Some(p) = cur.filter(|p| !p.is_root() && !names.is_empty()) {
         if let Some(rel) = names.get(&p) {
             let mut out = root.join(rel);
-            out.extend(path.segments().skip(p.depth()));
+            for seg in path.local_segments().skip(p.depth()) {
+                out.push(&*seg);
+            }
             return out;
         }
         cur = p.parent();
     }
     path.to_local(root)
+}
+
+/// The modification time to upload a file with, from its local time:
+/// whole seconds, and no earlier than the server takes
+/// ([`nc_api::dav::MIN_MTIME`]), so what's recorded is what it stores.
+fn upload_mtime(mtime_ns: i64) -> i64 {
+    nc_api::dav::server_mtime(mtime_ns.div_euclid(1_000_000_000))
 }
 
 /// Chunks of `chunk_size` sent at a time within `memory`, at most `most`.

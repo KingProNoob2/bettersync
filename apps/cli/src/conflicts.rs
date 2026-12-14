@@ -10,7 +10,7 @@ use engine::reconcile::Kind;
 use journal::{ConflictSide, Journal};
 use sync_path::SyncPath;
 
-use crate::sync::{SyncArgs, prepare, run_folder};
+use crate::sync::{Missing, SyncArgs, adopting, prepare, run_folder};
 use crate::{Ctx, format};
 
 /// Where a folder's sync runs keep the server's versions of its conflicts:
@@ -97,7 +97,8 @@ pub(crate) async fn resolve(
 ) -> anyhow::Result<()> {
     let path = SyncPath::new(path.trim_matches('/'))
         .with_context(|| format!("{path:?} is not a path inside the sync folder"))?;
-    let setup = prepare(ctx, local, remote, exclude).await?;
+    // A conflict is in a folder that was synced: nothing to create.
+    let setup = prepare(ctx, local, remote, exclude, Missing::Refuse).await?;
     let folder = setup.folder();
     let opts = engine::sync::SyncOptions {
         conflict_stage: stage_dir(&setup.journal),
@@ -126,5 +127,12 @@ pub(crate) async fn resolve(
         retry_now: false,
         new_folder_limit: Some(engine::sync::DEFAULT_NEW_FOLDER_LIMIT),
     };
-    run_folder(&folder, &setup.remote, &args, false, out).await
+    run_folder(
+        &folder,
+        &setup.remote,
+        &args,
+        adopting(&setup.journal)?,
+        out,
+    )
+    .await
 }

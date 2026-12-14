@@ -859,10 +859,21 @@ impl Scheduler<'_, '_> {
         let g = self.g;
         let mut unclean = vec![false; g.nodes.len()];
         for &n in &self.skipped {
+            // Above where it would go, and above where the journal and
+            // the server have it (a move that didn't happen leaves the
+            // journal disagreeing with those folders' ETags).
             let mut cur = n;
             while cur != ROOT {
                 unclean[cur] = true;
                 cur = g.nodes[cur].place.as_ref().map_or(ROOT, |p| p.parent);
+            }
+            let node = &g.nodes[n];
+            for place in [&node.base_place, &node.remote_place].into_iter().flatten() {
+                let mut cur = place.parent;
+                while cur != ROOT && !unclean[cur] {
+                    unclean[cur] = true;
+                    cur = g.nodes[cur].place.as_ref().map_or(ROOT, |p| p.parent);
+                }
             }
         }
         let mut dirs: Vec<NodeId> = (1..g.nodes.len())

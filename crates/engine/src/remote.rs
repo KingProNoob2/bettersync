@@ -157,8 +157,9 @@ pub trait Remote: Send + Sync + 'static {
     }
 
     /// Upload new small files in one request. They are created or replaced
-    /// without checks, so this is only for files the server doesn't have.
-    /// Returns one result per file, in order.
+    /// without checks, so this is only for files the server can't have:
+    /// the executor uses it only in folders its run created. Returns one
+    /// result per file, in order.
     fn bulk(
         &self,
         files: &[BulkFile],

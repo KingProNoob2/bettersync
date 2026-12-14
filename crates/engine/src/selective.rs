@@ -181,8 +181,10 @@ pub struct ExcludeCheck {
     /// Their total size.
     pub bytes: u64,
     /// Files (and unreadable items) that aren't synced as they are now:
-    /// new, or changed since the last sync. Removing the local copy would
-    /// lose them, unless they are somewhere else too.
+    /// new, or changed since the last sync, and items the ignore rules
+    /// skip (except those marked deletable with `]`, like `.DS_Store`),
+    /// which are never on the server. Removing the local copy would lose
+    /// them, unless they are somewhere else too.
     pub unsynced: Vec<SyncPath>,
 }
 
@@ -220,6 +222,15 @@ pub fn check_exclude(
     check
         .unsynced
         .extend(snap.problems.iter().map(|p| p.path().clone()));
+    // Ignored items are never on the server: removing the local copy
+    // takes the only one. (A name that isn't a valid path is shown by
+    // its folder.)
+    check.unsynced.extend(
+        snap.ignored
+            .iter()
+            .filter(|i| !i.deletable && !crate::exec::is_temp_name(&i.name))
+            .map(|i| i.parent.join(&i.name).unwrap_or_else(|_| i.parent.clone())),
+    );
     check.unsynced.sort();
     check.unsynced.dedup();
     Ok(check)

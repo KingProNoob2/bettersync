@@ -79,6 +79,7 @@ impl Fixture {
             base: &self.base,
             local: &self.local,
             local_unknown: &[],
+            local_ignored: &[],
             remote: &self.remote,
             remote_unknown: &[],
             local_kept: &[],

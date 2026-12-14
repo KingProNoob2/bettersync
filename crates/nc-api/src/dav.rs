@@ -282,7 +282,8 @@ pub enum LockOwnerType {
 /// Options for [`Client::put`].
 #[derive(Debug, Clone, Default)]
 pub struct PutOptions {
-    /// Modification time to store, Unix seconds (`X-OC-Mtime`).
+    /// Modification time to store, Unix seconds (`X-OC-Mtime`). Sent as
+    /// [`server_mtime`] makes it.
     pub mtime: Option<i64>,
     /// Checksum of the content (`OC-Checksum`); the server stores it.
     pub checksum: Option<Checksum>,
@@ -540,13 +541,29 @@ pub(crate) async fn parse_body(resp: reqwest::Response) -> Result<Vec<RawRespons
     xml::parse_multistatus(reader).await
 }
 
+/// The earliest modification time Nextcloud stores from `X-OC-Mtime`, Unix
+/// seconds. Its `MtimeSanitizer` refuses a day after 1970 or anything
+/// earlier ("must be a valid positive integer"), as a time zone shift could
+/// make such a time negative: a `PUT` then fails after its content is
+/// written, and so do a chunked upload's final `MOVE` and that file of a
+/// bulk upload. Files from 1970 (`SOURCE_DATE_EPOCH=0` builds, the Nix
+/// store) or before (some cameras, FAT images) have such times.
+pub const MIN_MTIME: i64 = 24 * 60 * 60 + 1;
+
+/// `mtime` as the server takes it: [`MIN_MTIME`] for anything earlier, so
+/// such a file is still stored, as the oldest it can be. Every upload sends
+/// its time through this.
+pub fn server_mtime(mtime: i64) -> i64 {
+    mtime.max(MIN_MTIME)
+}
+
 pub(crate) fn apply_write_headers(
     mut req: reqwest::RequestBuilder,
     mtime: Option<i64>,
     checksum: Option<&Checksum>,
 ) -> reqwest::RequestBuilder {
     if let Some(m) = mtime {
-        req = req.header("X-OC-Mtime", m.to_string());
+        req = req.header("X-OC-Mtime", server_mtime(m).to_string());
     }
     if let Some(c) = checksum {
         req = req.header("OC-Checksum", c.to_string());
@@ -620,6 +637,35 @@ fn unix_seconds(t: SystemTime) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mtimes_the_server_refuses_are_raised() {
+        let url = crate::Url::parse("http://localhost/").unwrap();
+        let creds = crate::Credentials {
+            login_name: "alice".into(),
+            app_password: "secret".into(),
+        };
+        let client = Client::new(&url, creds, "alice").unwrap();
+        let put = || client.request(Method::PUT, client.files_url("f"));
+        let sent = |mtime| {
+            apply_write_headers(put(), Some(mtime), None)
+                .build()
+                .unwrap()
+                .headers()["X-OC-Mtime"]
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(sent(0), "86401");
+        assert_eq!(sent(1), "86401");
+        assert_eq!(sent(86_400), "86401");
+        assert_eq!(sent(-1_000_000), "86401");
+        assert_eq!(sent(i64::MIN), "86401");
+        assert_eq!(sent(86_401), "86401");
+        assert_eq!(sent(1_700_000_000), "1700000000");
+        let none = apply_write_headers(put(), None, None).build().unwrap();
+        assert!(none.headers().get("X-OC-Mtime").is_none());
+    }
 
     #[test]
     fn lock_holders() {

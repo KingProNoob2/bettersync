@@ -1165,3 +1165,293 @@ fn swapped_long_names_go_through_a_short_enough_temporary_name() {
     assert_eq!(remote_content(&w, &a), Some(format!("content of {b}")));
     assert_eq!(remote_content(&w, &b), Some(format!("content of {a}")));
 }
+
+// ---------------------------------------------------------------------
+// Folder ETags: a folder is recorded only when the journal will agree with
+// everything the server has in it, including what moved out of it.
+
+/// The server moved `d/c` to `x/c`, where a different file was created
+/// here: a clash, so `c` stays where the journal has it. `d`'s new ETag
+/// (from after the move) must not be recorded, or the next run would skip
+/// listing `d`, rebuild `d/c` from the journal and lose the server's move.
+#[test]
+fn a_held_move_out_of_a_folder_keeps_the_folder_unrecorded() {
+    let mut w = synced(&["keep", "d/", "d/c", "x/"]);
+    w.skip_unchanged = true;
+    w.remote.rename(&p("d/c"), &p("x/c")).unwrap();
+    w.local.write(&p("x/c"), "a different file").unwrap();
+    let first = w.plan();
+    assert_eq!(
+        conflict_kinds(&first),
+        [
+            ("/d/c".to_owned(), ConflictKind::NameClash),
+            ("/x/c".to_owned(), ConflictKind::NameClash)
+        ]
+    );
+    assert!(
+        !ops(&first).contains(&"record /d".to_owned()),
+        "{:?}",
+        ops(&first)
+    );
+    assert!(w.apply(&first).is_empty());
+    // The next run lists `d` again and still sees the move.
+    let second = w.plan();
+    assert_eq!(conflict_kinds(&second), conflict_kinds(&first));
+    assert!(transfers(&second).is_empty(), "{:?}", ops(&second));
+}
+
+/// The same with the move held by a problem at its target (a name Windows
+/// can't store).
+#[test]
+fn a_move_out_held_by_a_problem_keeps_the_folder_unrecorded() {
+    let mut w = synced(&["keep", "d/", "d/c"]);
+    w.skip_unchanged = true;
+    w.windows_names = true;
+    w.remote.rename(&p("d/c"), &p("bad:name")).unwrap();
+    let first = w.plan();
+    assert!(
+        matches!(&first.problems[..], [pr] if matches!(pr.kind, ProblemKind::InvalidName(_))),
+        "{:?}",
+        first.problems
+    );
+    assert!(
+        !ops(&first).contains(&"record /d".to_owned()),
+        "{:?}",
+        ops(&first)
+    );
+    assert!(w.apply(&first).is_empty());
+    let second = w.plan();
+    assert_eq!(second.problems, first.problems);
+    assert!(transfers(&second).is_empty(), "{:?}", ops(&second));
+}
+
+// ---------------------------------------------------------------------
+// Ignored items keep their folder: a folder deleted on one side that holds,
+// on the other side, items the ignore rules skip (not those marked
+// deletable with `]`) stays there with them. The rest of it is deleted.
+
+#[test]
+fn a_folder_deleted_on_the_server_keeps_ignored_local_files() {
+    let mut w = synced(&["keep", "d/", "d/f", "d/sub/", "d/sub/g"]);
+    w.ignore = engine::ignore::IgnoreRules::with_case("*.key\nbuild/", false).unwrap();
+    w.local.write(&p("d/secret.key"), "only here").unwrap();
+    w.local.mkdir(&p("d/build")).unwrap();
+    w.local.write(&p("d/build/out"), "built here").unwrap();
+    w.remote.remove(&p("d")).unwrap();
+    let plan = w.plan();
+    assert_eq!(
+        transfers(&plan),
+        ["delete-local /d/f", "delete-local /d/sub"],
+        "{:?}",
+        ops(&plan)
+    );
+    assert_eq!(
+        problem_at(&plan, "d"),
+        Some(ProblemKind::HoldsIgnored {
+            kept_on: Side::Local
+        })
+    );
+    assert!(!plan.complete);
+    let last = settle(&mut w, &["d"]);
+    assert_eq!(
+        local_content(&w, "d/secret.key").as_deref(),
+        Some("only here")
+    );
+    assert_eq!(
+        local_content(&w, "d/build/out").as_deref(),
+        Some("built here")
+    );
+    assert_eq!(local_content(&w, "d/f"), None);
+    assert_eq!(
+        problem_at(&last, "d"),
+        Some(ProblemKind::HoldsIgnored {
+            kept_on: Side::Local
+        })
+    );
+    // Once they're gone, so is the folder.
+    w.local.remove(&p("d/secret.key")).unwrap();
+    w.local.remove(&p("d/build")).unwrap();
+    assert_eq!(transfers(&w.plan()), ["delete-local /d"]);
+}
+
+#[test]
+fn a_folder_deleted_on_the_server_takes_deletable_ignored_files_along() {
+    let mut w = synced(&["keep", "d/", "d/f"]);
+    w.local.write(&p("d/.DS_Store"), "junk").unwrap();
+    w.remote.remove(&p("d")).unwrap();
+    let plan = w.plan();
+    assert_eq!(transfers(&plan), ["delete-local /d"]);
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+}
+
+/// The kept local copy of a folder left out of syncing is kept with its
+/// parent when the server deletes that.
+#[test]
+fn a_folder_deleted_on_the_server_keeps_the_local_copy_of_an_excluded_folder() {
+    let mut w = synced(&["keep", "photos/", "photos/a", "photos/raw/", "photos/raw/r"]);
+    // Left out, local copy kept (as `selective::exclude` with `Keep`).
+    w.excluded = vec![p("photos/raw")];
+    w.journal.remove_tree(&p("photos/raw")).unwrap();
+    w.sync_until_quiet(4).unwrap();
+    w.remote.remove(&p("photos")).unwrap();
+    let plan = w.plan();
+    assert_eq!(transfers(&plan), ["delete-local /photos/a"]);
+    assert_eq!(
+        problem_at(&plan, "photos"),
+        Some(ProblemKind::HoldsIgnored {
+            kept_on: Side::Local
+        })
+    );
+    settle(&mut w, &["photos"]);
+    assert_eq!(
+        local_content(&w, "photos/raw/r").as_deref(),
+        Some("content of photos/raw/r")
+    );
+}
+
+#[test]
+fn a_folder_deleted_here_keeps_ignored_server_files() {
+    let mut w = synced(&["keep", "trip/", "trip/a.jpg", "trip/sub/", "trip/sub/b.jpg"]);
+    w.skip_unchanged = true;
+    w.ignore = engine::ignore::IgnoreRules::with_case("*.mov", false).unwrap();
+    w.remote
+        .write(&p("trip/clip.mov"), "only on the server")
+        .unwrap();
+    w.sync_until_quiet(4).unwrap();
+    // `trip` is recorded with its ETag: the next run doesn't list it.
+    assert_eq!(
+        w.journal
+            .get(&p("trip"))
+            .unwrap()
+            .remote
+            .as_ref()
+            .unwrap()
+            .etag,
+        w.remote.get(&p("trip")).unwrap().etag
+    );
+    w.local.remove(&p("trip")).unwrap();
+    let plan = w.plan();
+    assert_eq!(
+        transfers(&plan),
+        ["delete-remote /trip/a.jpg", "delete-remote /trip/sub"],
+        "{:?}",
+        ops(&plan)
+    );
+    assert_eq!(
+        problem_at(&plan, "trip"),
+        Some(ProblemKind::HoldsIgnored {
+            kept_on: Side::Remote
+        })
+    );
+    settle(&mut w, &["trip"]);
+    assert_eq!(
+        remote_content(&w, "trip/clip.mov").as_deref(),
+        Some("only on the server")
+    );
+    assert_eq!(remote_content(&w, "trip/a.jpg"), None);
+}
+
+/// Moved into `a` on the server, somewhere else here: the move waits for
+/// the user. `a`'s ETag (with `d` inside) must not be recorded while the
+/// journal still has `d` at its old place.
+#[test]
+fn a_held_move_into_a_folder_keeps_the_folder_unrecorded() {
+    let mut w = synced(&["keep", "a/", "a/x", "d/", "d/f"]);
+    w.skip_unchanged = true;
+    w.local.rename(&p("d"), &p("b")).unwrap();
+    w.remote.rename(&p("d"), &p("a/d")).unwrap();
+    let first = w.plan();
+    assert!(
+        matches!(&first.conflicts[..], [c] if matches!(c.kind, ConflictKind::BothMoved { .. })),
+        "{:?}",
+        conflict_kinds(&first)
+    );
+    assert!(
+        !ops(&first).contains(&"record /a".to_owned()),
+        "{:?}",
+        ops(&first)
+    );
+    assert!(w.apply(&first).is_empty());
+    let second = w.plan();
+    assert_eq!(conflict_kinds(&second), conflict_kinds(&first));
+}
+
+/// The server folder was deleted and created again (a new file id: `rm -rf
+/// proj && git clone … proj` elsewhere), and the local copy holds ignored
+/// items. The new server folder takes the place of the old one: no
+/// conflict, the old files go, the new ones come, the ignored ones stay.
+#[test]
+fn a_folder_recreated_on_the_server_merges_with_a_local_copy_holding_ignored_items() {
+    let mut w = synced(&[
+        "keep",
+        "proj/",
+        "proj/a",
+        "proj/old",
+        "proj/src/",
+        "proj/src/m",
+    ]);
+    w.skip_unchanged = true;
+    w.ignore = engine::ignore::IgnoreRules::with_case("node_modules/\n.env", false).unwrap();
+    w.local.mkdir(&p("proj/node_modules")).unwrap();
+    w.local.write(&p("proj/node_modules/x"), "dep").unwrap();
+    w.local.write(&p("proj/.env"), "secret").unwrap();
+    w.sync_until_quiet(4).unwrap();
+    let old_id = w.remote.get(&p("proj")).unwrap().file_id.clone();
+    w.remote.remove(&p("proj")).unwrap();
+    w.remote.mkdir(&p("proj")).unwrap();
+    w.remote.write(&p("proj/a"), "content of proj/a").unwrap();
+    w.remote.write(&p("proj/new"), "new").unwrap();
+    w.remote.mkdir(&p("proj/src")).unwrap();
+    w.remote.write(&p("proj/src/m"), "changed").unwrap();
+    assert_ne!(w.remote.get(&p("proj")).unwrap().file_id, old_id);
+    let plan = w.plan();
+    assert!(plan.conflicts.is_empty(), "{:?}", conflict_kinds(&plan));
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(
+        transfers(&plan),
+        [
+            "delete-local /proj/old",
+            "download /proj/a (replace)",
+            "download /proj/new",
+            "download /proj/src/m (replace)"
+        ]
+    );
+    let last = settle(&mut w, &[]);
+    assert!(last.conflicts.is_empty() && last.problems.is_empty());
+    assert_eq!(local_content(&w, "proj/.env").as_deref(), Some("secret"));
+    assert_eq!(
+        local_content(&w, "proj/node_modules/x").as_deref(),
+        Some("dep")
+    );
+    assert_eq!(local_content(&w, "proj/new").as_deref(), Some("new"));
+    assert_eq!(local_content(&w, "proj/src/m").as_deref(), Some("changed"));
+    assert_eq!(local_content(&w, "proj/old"), None);
+    assert!(w.local.get(&p("proj")).is_some());
+}
+
+/// The same, created again under a name that differs only in case, on a
+/// disk that ignores case: the local folder (with its ignored items) is
+/// renamed to the new name, not kept beside it.
+#[test]
+fn a_folder_recreated_on_the_server_in_another_case_merges_with_a_local_copy_holding_ignored_items()
+{
+    let mut w = synced_with(World::new(true), &["keep", "proj/", "proj/a", "proj/old"]);
+    w.ignore = engine::ignore::IgnoreRules::with_case(".env", true).unwrap();
+    w.local.write(&p("proj/.env"), "secret").unwrap();
+    w.sync_until_quiet(4).unwrap();
+    w.remote.remove(&p("proj")).unwrap();
+    w.remote.mkdir(&p("Proj")).unwrap();
+    w.remote.write(&p("Proj/a"), "content of proj/a").unwrap();
+    let plan = w.plan();
+    assert!(plan.conflicts.is_empty(), "{:?}", conflict_kinds(&plan));
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    let last = settle(&mut w, &[]);
+    assert!(last.conflicts.is_empty() && last.problems.is_empty());
+    assert_eq!(w.local.get(&p("proj")).unwrap().path, p("Proj"));
+    assert_eq!(local_content(&w, "Proj/.env").as_deref(), Some("secret"));
+    assert_eq!(
+        local_content(&w, "Proj/a").as_deref(),
+        Some("content of proj/a")
+    );
+    assert_eq!(local_content(&w, "Proj/old"), None);
+}

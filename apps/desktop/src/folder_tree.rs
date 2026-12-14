@@ -17,7 +17,7 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::{ActiveTheme, Disableable, IconName, Sizable};
 
 use engine::selective::{FolderState, Subfolder};
-use engine::supervisor::EngineError;
+use engine::supervisor::{EngineError, EngineStatus, SyncState};
 use sync_path::SyncPath;
 
 use crate::latest::Latest;
@@ -76,8 +76,18 @@ impl FolderTree {
         self.excluded.iter().cloned().collect()
     }
 
-    /// Point a new-folder tree at another server folder.
+    /// Point a new-folder tree at another server folder. The same one
+    /// again (back in the wizard and on) keeps what the user chose.
     pub(crate) fn set_source(&mut self, source: Source, cx: &mut Context<Self>) {
+        if same_source(&self.source, &source) {
+            // Try a listing that failed again; keep the rest.
+            let root = SyncPath::root();
+            if matches!(self.listings.get(&root), Some(Listing::Failed(_))) {
+                self.listings.remove(&root);
+                self.load(root, cx);
+            }
+            return;
+        }
         self.source = source;
         self.listings.clear();
         self.loading.forget_all();
@@ -176,10 +186,18 @@ impl FolderTree {
 
     /// Exclude or include a folder of a synced folder. A local copy without
     /// unsynced changes goes to the trash; one with changes stays.
+    ///
+    /// Excluding waits for a sync in progress to end; the engine checks the
+    /// local copy only then, so a file changed while waiting stays.
     fn change(&mut self, folder: String, path: SyncPath, sync: bool, cx: &mut Context<Self>) {
         let engine = app::engine(cx);
         self.busy = Some(path.clone());
-        self.message = None;
+        self.message = (!sync && syncing(&engine.status_now(), &folder)).then(|| {
+            (
+                true,
+                "Waiting for the sync in progress to finish…".to_owned(),
+            )
+        });
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome: Result<String, EngineError> = async {
@@ -187,9 +205,11 @@ impl FolderTree {
                     engine.include(folder.clone(), path.clone()).await?;
                     return Ok(format!("{path} will be downloaded."));
                 }
-                let check = engine.check_exclude(folder.clone(), path.clone()).await?;
+                // The engine checks the local copy once no sync runs, right
+                // before leaving it out, and keeps it if anything in it
+                // isn't synced.
+                let check = engine.exclude(folder.clone(), path.clone(), true).await?;
                 let trash = check.local_exists && check.unsynced.is_empty();
-                engine.exclude(folder.clone(), path.clone(), trash).await?;
                 Ok(if !check.local_exists {
                     format!("{path} is no longer synced.")
                 } else if trash {
@@ -200,7 +220,7 @@ impl FolderTree {
                 } else {
                     format!(
                         "{path} is no longer synced. Its local copy stays where it is: {} \
-                         file(s) in it have changes that aren't on the server.",
+                         item(s) in it aren't on the server (new, changed or ignored).",
                         check.unsynced.len()
                     )
                 })
@@ -293,21 +313,33 @@ impl FolderTree {
                                     })),
                             )
                             .child(
-                                Checkbox::new(ElementId::Name(format!("c-{key}").into()))
-                                    .checked(checked)
-                                    .disabled(!enabled)
-                                    .label(f.path.name().to_owned())
-                                    .on_click(cx.listener(move |tree, on: &bool, _, cx| {
-                                        tree.set(path.clone(), *on, cx);
-                                    })),
+                                // A long name gives way to the size and buttons.
+                                div().flex_1().min_w_0().overflow_hidden().child(
+                                    Checkbox::new(ElementId::Name(format!("c-{key}").into()))
+                                        .checked(checked)
+                                        .disabled(!enabled)
+                                        .label(f.path.name().to_owned())
+                                        .on_click(cx.listener(move |tree, on: &bool, _, cx| {
+                                            tree.set(path.clone(), *on, cx);
+                                        })),
+                                ),
                             )
-                            .child(div().flex_1())
                             .when(waiting, |row| {
+                                let path = f.path.clone();
                                 row.child(
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().warning)
                                         .child("waiting for you"),
+                                )
+                                .child(
+                                    Button::new(ElementId::Name(format!("d-{key}").into()))
+                                        .xsmall()
+                                        .label("Download")
+                                        .disabled(self.busy.is_some())
+                                        .on_click(cx.listener(move |tree, _, _, cx| {
+                                            tree.set(path.clone(), true, cx);
+                                        })),
                                 )
                             })
                             .when(self.busy.as_ref() == Some(&f.path), |row| {
@@ -367,6 +399,31 @@ impl Render for FolderTree {
                 )
             })
     }
+}
+
+/// Whether `a` and `b` are the same server folder of the same account.
+fn same_source(a: &Source, b: &Source) -> bool {
+    match (a, b) {
+        (
+            Source::New {
+                account: a,
+                remote_path: p,
+            },
+            Source::New {
+                account: b,
+                remote_path: q,
+            },
+        ) => a == b && p == q,
+        (Source::Folder(a), Source::Folder(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether a sync of `folder` is going on, as far as the status shows.
+fn syncing(status: &EngineStatus, folder: &str) -> bool {
+    status
+        .folder(folder)
+        .is_some_and(|f| f.state == SyncState::Syncing)
 }
 
 /// A new tree for `source`.

@@ -21,6 +21,9 @@ use crate::format;
 use crate::latest::Latest;
 
 /// Open the conflicts window.
+/// The most room a message takes before it scrolls.
+const MESSAGE_MAX: f32 = 120.;
+
 pub(crate) fn open_conflicts(cx: &mut App) {
     let options = app::window_options("Conflicts", 720., 560., cx);
     app::show(Kind::Conflicts, options, cx, |_, cx| {
@@ -235,6 +238,7 @@ fn side(
         .flex()
         .flex_col()
         .flex_1()
+        .min_w_0()
         .gap_1()
         .p_2()
         .rounded_md()
@@ -323,6 +327,7 @@ impl Issues {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .font_semibold()
                             .truncate()
                             .child(c.path.to_string()),
@@ -356,8 +361,9 @@ impl Issues {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .justify_end()
                     .gap_2()
-                    .child(div().flex_1())
                     .child(button("mine", "Keep mine", Resolution::KeepLocal, cx))
                     .child(button(
                         "server",
@@ -529,6 +535,7 @@ fn not_synced_rows(f: &engine::supervisor::FolderStatus, cx: &App) -> AnyElement
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_sm()
                         .font_semibold()
                         .child(format!("Not synced ({})", f.not_synced_total)),
@@ -649,6 +656,10 @@ impl Render for Issues {
             .when_some(self.message.clone(), |el, (ok, text)| {
                 el.child(
                     div()
+                        .id("issues-message")
+                        .flex_shrink_0()
+                        .max_h(px(MESSAGE_MAX))
+                        .overflow_y_scroll()
                         .px_3()
                         .py_2()
                         .rounded_md()

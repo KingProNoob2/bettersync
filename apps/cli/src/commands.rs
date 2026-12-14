@@ -615,6 +615,26 @@ async fn put(
     chunk_mib: u64,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
+    let bulk = args.len() > 2
+        && client
+            .capabilities()
+            .await
+            .context("reading server capabilities")?
+            .supports_bulk_upload();
+    upload(client, args, chunk_mib, bulk, out).await
+}
+
+/// `put`, with bulk upload for small files when `bulk` (more than one file,
+/// and the server supports it). Every file is tried; any that failed make
+/// it an error, so `bsync put … && rm …` never removes a file that isn't on
+/// the server.
+async fn upload(
+    client: &Client,
+    args: &[String],
+    chunk_mib: u64,
+    bulk: bool,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     let (remote, locals) = args.split_last().expect("clap requires two or more");
     let into_dir = locals.len() > 1
         || remote.ends_with('/')
@@ -652,8 +672,9 @@ async fn put(
     let chunk_size = chunk_mib.max(1) * 1024 * 1024;
     let (small, rest): (Vec<_>, Vec<_>) = files
         .into_iter()
-        .partition(|f| f.len <= BULK_MAX_FILE_SIZE && locals.len() > 1);
+        .partition(|f| bulk && f.len <= BULK_MAX_FILE_SIZE && locals.len() > 1);
 
+    let mut failed = 0usize;
     for batch in small.chunks(BULK_MAX_FILES) {
         let mut items = Vec::with_capacity(batch.len());
         for f in batch {
@@ -666,30 +687,47 @@ async fn put(
         for o in client.bulk_upload(&items).await? {
             match o.result {
                 Ok(_) => writeln!(out, "/{}", o.path)?,
-                Err(msg) => writeln!(out, "/{}: FAILED: {msg}", o.path)?,
+                Err(msg) => {
+                    failed += 1;
+                    writeln!(out, "/{}: FAILED: {msg}", o.path)?;
+                }
             }
         }
     }
 
     for f in rest {
-        if f.len > chunk_size {
-            put_chunked(client, &f, chunk_size).await?;
+        let sent = if f.len > chunk_size {
+            put_chunked(client, &f, chunk_size).await
         } else {
-            let data = Bytes::from(tokio::fs::read(&f.path).await?);
-            let opts = PutOptions {
-                mtime: f.mtime,
-                checksum: Some(Checksum::new("SHA1", &Sha1::digest(&data))),
-                ..Default::default()
-            };
-            client.put(&f.dest, data, &opts).await?;
+            put_one(client, &f).await
+        };
+        let shown = nc_api::client::normalize_path(&f.dest);
+        match sent {
+            Ok(()) => writeln!(out, "/{shown} ({})", format::size(f.len))?,
+            Err(e) if locals.len() == 1 => return Err(e),
+            Err(e) => {
+                failed += 1;
+                writeln!(out, "/{shown}: FAILED: {e:#}")?;
+            }
         }
-        writeln!(
-            out,
-            "/{} ({})",
-            nc_api::client::normalize_path(&f.dest),
-            format::size(f.len)
-        )?;
     }
+    if failed > 0 {
+        bail!(
+            "{failed} of {} file(s) failed to upload; see above",
+            locals.len()
+        );
+    }
+    Ok(())
+}
+
+async fn put_one(client: &Client, f: &LocalFile) -> anyhow::Result<()> {
+    let data = Bytes::from(tokio::fs::read(&f.path).await?);
+    let opts = PutOptions {
+        mtime: f.mtime,
+        checksum: Some(Checksum::new("SHA1", &Sha1::digest(&data))),
+        ..Default::default()
+    };
+    client.put(&f.dest, data, &opts).await?;
     Ok(())
 }
 
@@ -770,4 +808,63 @@ async fn watch(client: &Client, out: &mut impl Write) -> anyhow::Result<()> {
         out.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::upload;
+
+    async fn bulk_server(answer: serde_json::Value) -> (MockServer, nc_api::Client) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/remote.php/dav/bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+        let url = nc_api::Url::parse(&server.uri()).unwrap();
+        let creds = nc_api::Credentials {
+            login_name: "alice".into(),
+            app_password: "secret".into(),
+        };
+        let client = nc_api::Client::new(&url, creds, "alice").unwrap();
+        (server, client)
+    }
+
+    async fn put_two(answer: serde_json::Value) -> (anyhow::Result<()>, String) {
+        let (_server, client) = bulk_server(answer).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut args = Vec::new();
+        for name in ["a.txt", "b.txt"] {
+            let file = tmp.path().join(name);
+            std::fs::write(&file, name).unwrap();
+            args.push(file.display().to_string());
+        }
+        args.push("Archive/".into());
+        let mut out = Vec::new();
+        let result = upload(&client, &args, 10, true, &mut out).await;
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_file_the_bulk_upload_refused_fails_the_command() {
+        let (result, out) = put_two(serde_json::json!({
+            "/Archive/a.txt": {"error": false, "etag": "\"e1\"", "fileid": "00000001oc"},
+            "/Archive/b.txt": {"error": true, "message": "Parent folder doesn't exist"},
+        }))
+        .await;
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("1 of 2"), "{err}");
+        assert!(out.contains("/Archive/b.txt: FAILED"), "{out}");
+
+        let (result, out) = put_two(serde_json::json!({
+            "/Archive/a.txt": {"error": false, "etag": "\"e1\"", "fileid": "00000001oc"},
+            "/Archive/b.txt": {"error": false, "etag": "\"e2\"", "fileid": "00000002oc"},
+        }))
+        .await;
+        result.unwrap();
+        assert!(!out.contains("FAILED"), "{out}");
+    }
 }

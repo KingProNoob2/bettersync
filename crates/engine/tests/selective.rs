@@ -307,7 +307,9 @@ async fn new_large_server_folders_wait_for_the_user() {
     let mut s = Site::new();
     s.opts.new_folder_limit = Some(100);
     let large = "x".repeat(150);
+    // Synced once already: the limit doesn't apply to a first sync.
     s.server_write("small/a.txt", "a");
+    s.settle().await;
     s.server_write("large/deep/b.bin", &large);
     // Also present locally: not a download, so not held.
     s.server_write("mine/c.bin", &large);
@@ -351,6 +353,39 @@ async fn new_large_server_folders_wait_for_the_user() {
     assert_eq!(s.selection(), [("small/huge".into(), Selection::Excluded)]);
     s.settle().await;
     assert!(!s.path("small/huge").exists());
+}
+
+#[tokio::test]
+async fn a_first_sync_downloads_large_folders_the_user_chose() {
+    let mut s = Site::new();
+    s.opts.new_folder_limit = Some(100);
+    let large = "x".repeat(150);
+    s.server_write("large/b.bin", &large);
+    // A folder never synced: the user just chose it.
+    let r = s.sync().await;
+    assert!(r.new_large_folders.is_empty());
+    s.settle().await;
+    assert_eq!(s.read("large/b.bin").as_deref(), Some(large.as_str()));
+
+    // Added by the app, but its first sync didn't get through: still the
+    // first sync until one does.
+    s.journal
+        .write(vec![journal::Op::SetMeta {
+            key: engine::sync::FIRST_SYNC_META.into(),
+            value: Some("added".into()),
+        }])
+        .await
+        .unwrap();
+    s.server_write("more/c.bin", &large);
+    let r = s.sync().await;
+    assert!(r.new_large_folders.is_empty());
+    assert_eq!(s.read("more/c.bin").as_deref(), Some(large.as_str()));
+    assert_eq!(s.journal.meta(engine::sync::FIRST_SYNC_META).unwrap(), None);
+
+    // From then on, new large folders wait.
+    s.server_write("later/d.bin", &large);
+    let r = s.sync().await;
+    assert_eq!(r.new_large_folders, [(p("later"), 150)]);
 }
 
 #[tokio::test]
@@ -445,4 +480,26 @@ async fn an_excluded_folder_follows_its_parent_when_renamed() {
         assert_eq!(s.server_read("Work/Video/v.txt").as_deref(), Some("big"));
         assert_eq!(s.selection(), [("Work/Video".into(), Selection::Excluded)]);
     }
+}
+
+/// Ignored files are never on the server: removing the local copy would
+/// take the only one, so the check lists them. Deletable ones (`]`, like
+/// `.DS_Store`) don't count.
+#[tokio::test]
+async fn the_exclude_check_counts_ignored_files_as_unsynced() {
+    let mut s = Site::new();
+    s.rules = IgnoreRules::new("*.sqlite\n.env\nbuild/").unwrap();
+    s.write("proj/a.txt", "a");
+    s.settle().await;
+    s.write("proj/data.sqlite", "only here");
+    s.write("proj/sub/.env", "secret");
+    s.write("proj/build/out", "built");
+    s.write("proj/.DS_Store", "junk");
+    let check = s.check("proj");
+    let unsynced: Vec<&str> = check.unsynced.iter().map(SyncPath::as_str).collect();
+    assert_eq!(
+        unsynced,
+        ["proj/build", "proj/data.sqlite", "proj/sub/.env"],
+        "{check:#?}"
+    );
 }

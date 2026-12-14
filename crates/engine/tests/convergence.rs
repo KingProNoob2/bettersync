@@ -297,6 +297,9 @@ fn check_agreement(w: &World, skip: &[SyncPath]) -> Result<(), String> {
 
 fn run(case: &Case) -> Result<(), TestCaseError> {
     let mut w = World::new(case.case_insensitive);
+    // Plan as the engine does, skipping server folders whose ETag didn't
+    // change: the journal must know everything in them.
+    w.skip_unchanged = true;
     let mut c = Content(0);
     // Initial state, created locally and synced.
     seed(&mut w, &case.initial, &mut c);
@@ -308,7 +311,8 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
     apply_local(&mut w, &case.both, &mut c);
     apply_remote(&mut w, &case.both, &mut c);
     let fresh: BTreeSet<String> = contents_now(&w).difference(&before).cloned().collect();
-    // Leaving out settled folders changes nothing.
+    // Leaving out settled folders, and not listing unchanged server
+    // folders, changes nothing.
     prop_assert_eq!(w.plan_with(true), w.plan_with(false));
 
     let plan = w.sync_until_quiet(6).map_err(TestCaseError::fail)?;

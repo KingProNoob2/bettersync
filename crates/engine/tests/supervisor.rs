@@ -402,6 +402,70 @@ async fn new_folders_can_leave_server_folders_out() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_large_folders_are_listed_and_downloaded_at_once() {
+    let mut env = Env::new(&[]);
+    env.opts.runner.sync.new_folder_limit = Some(100);
+    let large = "x".repeat(150);
+    server_write(&env.server(), "big/a.bin", &large);
+    let engine = env.start();
+    wait_for(&engine, "the account", |s| s.accounts.len() == 1).await;
+    let id = engine
+        .add_folder(NewFolder {
+            account_id: ACCOUNT.into(),
+            local_path: env.path("new"),
+            remote_path: "/".into(),
+            adopt: false,
+            exclude: vec![],
+        })
+        .await
+        .unwrap();
+    // The first sync takes what the user chose, large or not.
+    wait_for(&engine, "the first sync", idle(&id)).await;
+    wait_file(&env.path("new/big/a.bin"), Some(&large)).await;
+
+    // Later, new large folders wait, are announced, and are listed.
+    let mut events = engine.events();
+    server_write(&env.server(), "more/b.bin", &large);
+    server_write(&env.server(), "more2/c.bin", &large);
+    engine.sync_now(Some(&id));
+    let s = wait_for(&engine, "two waiting folders", |s| {
+        s.folder(&id).is_some_and(|f| f.waiting == 2)
+    })
+    .await;
+    let waiting: Vec<&str> = s
+        .folder(&id)
+        .unwrap()
+        .waiting_folders
+        .iter()
+        .map(|w| w.path.as_str())
+        .collect();
+    assert_eq!(waiting, ["more", "more2"]);
+    assert_eq!(s.folder(&id).unwrap().waiting_folders[0].size, Some(150));
+    let announced = loop {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Ok(engine::supervisor::EngineEvent::NewLargeFolders { folder, folders })) => {
+                break (folder, folders.len());
+            }
+            Ok(Ok(_)) => {}
+            other => panic!("no announcement: {other:?}"),
+        }
+    };
+    assert_eq!(announced, (id.clone(), 2));
+
+    // One click takes them all.
+    assert_eq!(engine.include_waiting(id.clone()).await.unwrap(), 2);
+    wait_for(&engine, "none waiting", |s| {
+        s.folder(&id)
+            .is_some_and(|f| f.waiting == 0 && f.waiting_folders.is_empty())
+    })
+    .await;
+    wait_file(&env.path("new/more/b.bin"), Some(&large)).await;
+    wait_file(&env.path("new/more2/c.bin"), Some(&large)).await;
+    assert_eq!(engine.include_waiting(id.clone()).await.unwrap(), 0);
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paused_folders_wait() {
     let env = Env::new(&["f"]);
     let engine = env.start();
@@ -1111,4 +1175,58 @@ async fn stopping_ends_runs_and_cleans_up_before_exiting() {
     let lock = engine::local_folder::FolderLock::try_acquire(&env.opts.data_dir, &folder).unwrap();
     assert!(lock.is_some(), "the folder is still locked");
     assert!(!folder.join("big.bin").exists());
+}
+
+/// The server can't be reached at startup and the retry delay has grown:
+/// "Sync now" tries again at once instead of after the delay, and the run
+/// it asked for goes ahead although syncs are held back for power.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_now_ends_the_wait_to_connect_again() {
+    let mut env = Env::new(&["f"]);
+    env.opts.runner.retry = Duration::from_secs(60);
+    env.opts.runner.max_retry = Duration::from_secs(600);
+    env.opts.runner.power =
+        engine::runner::PowerCheck::new(|| Some("the battery is low".to_owned()));
+    server_write(&env.server(), "hello.txt", "hi");
+    env.set_mode(Mode::Unreachable);
+    let engine = env.start();
+    wait_for(&engine, "retrying", |s| {
+        s.folder("f")
+            .is_some_and(|f| matches!(f.state, SyncState::Retrying(_)))
+    })
+    .await;
+    env.set_mode(Mode::Up);
+    engine.sync_now(Some("f"));
+    wait_file(&env.path("f/hello.txt"), Some("hi")).await;
+    engine.shutdown();
+}
+
+/// An ignore file that can't be read (here: not UTF-8) stops the folder
+/// with an error, instead of syncing without the user's patterns. Fixed,
+/// the folder syncs with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_ignore_file_stops_the_folder() {
+    let mut env = Env::new(&["f"]);
+    let file = env.path("sync-exclude.lst");
+    // "Entwürfe/" saved in Windows-1252.
+    std::fs::write(&file, b"Entw\xfcrfe/\nsecret.txt\n").unwrap();
+    env.opts.ignore_file = Some(file.clone());
+    std::fs::create_dir_all(env.path("f")).unwrap();
+    std::fs::write(env.path("f/secret.txt"), "s").unwrap();
+    server_write(&env.server(), "hello.txt", "hi");
+    let engine = env.start();
+    wait_for(&engine, "stopped", |s| {
+        s.folder("f")
+            .is_some_and(|f| matches!(&f.state, SyncState::Error(m) if m.contains("UTF-8")))
+    })
+    .await;
+    assert_eq!(read(&env.path("f/hello.txt")), None);
+    assert!(env.server().server().get(&p("secret.txt")).is_none());
+
+    std::fs::write(&file, "Entwürfe/\nsecret.txt\n").unwrap();
+    engine.sync_now(Some("f"));
+    wait_for(&engine, "synced", idle("f")).await;
+    assert_eq!(read(&env.path("f/hello.txt")).as_deref(), Some("hi"));
+    assert!(env.server().server().get(&p("secret.txt")).is_none());
+    engine.shutdown();
 }

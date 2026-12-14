@@ -1,6 +1,6 @@
 //! OS notifications for what needs the user: one per sync run that found
 //! conflicts (not one per file), a safety check that stopped a sync, a
-//! login that has to be renewed.
+//! login that has to be renewed, new large server folders waiting.
 
 use engine::supervisor::{EngineEvent, EngineHandle};
 use gpui::{App, SystemNotification, SystemNotificationAction};
@@ -17,6 +17,12 @@ pub(crate) fn install(engine: &EngineHandle, cx: &mut App) {
             crate::issues::open_conflicts(cx);
         } else if let Some(account) = tag.strip_prefix("login-") {
             crate::setup::open_login_again(Some(account), cx);
+        } else if let Some(folder) = tag.strip_prefix("large-") {
+            if response.action_id.as_deref() == Some("download") {
+                app::download_waiting(Some(folder), cx);
+            } else {
+                crate::settings::open(cx);
+            }
         } else if tag.starts_with("info-") {
             // Said all it had to say.
         } else {
@@ -87,6 +93,26 @@ fn show(event: &EngineEvent, cx: &mut App) {
             .into(),
             actions: Vec::new(),
         },
+        EngineEvent::NewLargeFolders { folder, folders } => {
+            let size: u64 = folders.iter().filter_map(|f| f.size).sum();
+            SystemNotification {
+                tag: format!("large-{folder}").into(),
+                title: match folders.as_slice() {
+                    [one] => format!("{} waits for you", one.path.name()).into(),
+                    _ => format!("{} new large folders wait for you", folders.len()).into(),
+                },
+                body: format!(
+                    "{} on the server, in {}. It isn't downloaded until you say so.",
+                    format::size(size),
+                    folder_name(folder, cx)
+                )
+                .into(),
+                actions: vec![SystemNotificationAction {
+                    id: "download".into(),
+                    label: "Download".into(),
+                }],
+            }
+        }
         EngineEvent::NeedsLogin { account } => SystemNotification {
             tag: format!("login-{account}").into(),
             title: "Log in again".into(),

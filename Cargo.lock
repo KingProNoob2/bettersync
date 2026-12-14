@@ -861,12 +861,15 @@ dependencies = [
  "open",
  "platform",
  "rpassword",
+ "serde_json",
  "sha1",
  "sync-path",
  "tempfile",
+ "testkit",
  "tokio",
  "tokio-util",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]

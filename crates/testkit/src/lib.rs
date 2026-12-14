@@ -675,6 +675,10 @@ pub struct World {
     pub local_kept: Vec<SyncPath>,
     /// Refuse names Windows can't store.
     pub windows_names: bool,
+    /// Plan like discovery lists: a server folder whose ETag and file id
+    /// match the journal isn't listed, and [`reconcile::trim`] fills in its
+    /// contents from the journal.
+    pub skip_unchanged: bool,
 }
 
 impl World {
@@ -691,6 +695,7 @@ impl World {
             remote_unknown: vec![],
             local_kept: vec![],
             windows_names: false,
+            skip_unchanged: false,
         }
     }
 
@@ -711,6 +716,39 @@ impl World {
             remote: self.remote.snapshot(),
         };
         let journal_total = sides.base.len();
+        let mut unchanged: Vec<SyncPath> = vec![];
+        if trim && self.skip_unchanged {
+            // Like the engine, list folders that may be deleted here in
+            // full, and the folders on the way to them.
+            let gone_here: Vec<SyncPath> = sides
+                .base
+                .iter()
+                .filter(|b| b.kind == Kind::Dir && b.local.is_some() && b.remote.is_some())
+                .filter(|b| self.local.get(&b.path).is_none_or(|l| l.kind != Kind::Dir))
+                .map(|b| b.path.clone())
+                .collect();
+            sides.remote.sort_by(|a, b| a.path.cmp(&b.path));
+            sides.remote.retain(|r| {
+                if unchanged.iter().any(|u| u.is_ancestor_of(&r.path)) {
+                    return false;
+                }
+                let forced = gone_here
+                    .iter()
+                    .any(|g| *g == r.path || r.path.is_ancestor_of(g) || g.is_ancestor_of(&r.path));
+                let same = !forced
+                    && r.kind == Kind::Dir
+                    && self.journal.get(&r.path).is_some_and(|b| {
+                        b.kind == Kind::Dir
+                            && b.remote.as_ref().is_some_and(|br| {
+                                !br.etag.is_empty() && br.etag == r.etag && br.file_id == r.file_id
+                            })
+                    });
+                if same {
+                    unchanged.push(r.path.clone());
+                }
+                true
+            });
+        }
         if trim {
             let frozen: Vec<SyncPath> = self
                 .local_unknown
@@ -721,7 +759,7 @@ impl World {
                 .collect();
             let known = Known {
                 local_scanned: &[SyncPath::root()],
-                remote_unchanged: &[],
+                remote_unchanged: &unchanged,
                 frozen: &frozen,
             };
             sides = reconcile::trim(sides, &known);
@@ -741,6 +779,7 @@ impl World {
                 base: &base,
                 local,
                 local_unknown: &self.local_unknown,
+                local_ignored: &[],
                 remote: &remote,
                 remote_unknown: &self.remote_unknown,
                 local_kept: &self.local_kept,
@@ -755,6 +794,7 @@ impl World {
                 base: &base,
                 local: &local,
                 local_unknown: &self.local_unknown,
+                local_ignored: &[],
                 remote: &remote,
                 remote_unknown: &self.remote_unknown,
                 local_kept: &self.local_kept,

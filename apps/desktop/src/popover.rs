@@ -2,6 +2,9 @@
 //! current transfers, recent activity, and the main actions. A borderless
 //! window that closes when it loses focus.
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use gpui::{
     App, Bounds, Context, Entity, IntoElement, ParentElement, Pixels, Render, SharedString, Styled,
     Window, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*, px, size,
@@ -17,12 +20,24 @@ use crate::format;
 
 const WIDTH: f32 = 360.;
 const HEIGHT: f32 = 470.;
+/// The most room the banners take before they scroll.
+const BANNERS_MAX: f32 = 190.;
+
+/// When the popover last closed itself because it lost the focus.
+static LOST_FOCUS: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Open the popover under the tray icon (its rectangle in physical pixels),
 /// or close it if it's open.
 pub(crate) fn toggle(icon: (f64, f64, f64, f64), cx: &mut App) {
     if app::window_of(Kind::Popover, cx).is_some() {
         app::close(Kind::Popover, cx);
+        return;
+    }
+    // Pressing the tray icon can take the focus from the popover (Windows,
+    // some Linux panels): it has closed itself by the time the click
+    // arrives, and that click was meant to close it, not open it again.
+    let lost = LOST_FOCUS.lock().ok().and_then(|mut l| l.take());
+    if lost.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
         return;
     }
     let bounds = place(icon, cx);
@@ -101,6 +116,9 @@ impl Popover {
         // A popover goes away when you click elsewhere.
         cx.observe_window_activation(window, |_, window, _| {
             if !window.is_window_active() {
+                if let Ok(mut lost) = LOST_FOCUS.lock() {
+                    *lost = Some(Instant::now());
+                }
                 window.remove_window();
             }
         })
@@ -156,7 +174,9 @@ fn header(s: &EngineStatus, cx: &App) -> impl IntoElement {
 /// What needs the user, one line each.
 fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
     let mut out = Vec::new();
-    let banner_for = |id: &'static str, key: SharedString, text: String, button: &'static str| {
+    // The text wraps in the room the buttons leave; the buttons keep their
+    // size.
+    let shell = |text: String| {
         div()
             .flex()
             .items_center()
@@ -168,24 +188,28 @@ fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
             .rounded_md()
             .bg(cx.theme().warning.opacity(0.15))
             .child(
-                Icon::new(IconName::TriangleAlert)
-                    .text_color(cx.theme().warning)
-                    .size_4(),
+                div().flex_shrink_0().child(
+                    Icon::new(IconName::TriangleAlert)
+                        .text_color(cx.theme().warning)
+                        .size_4(),
+                ),
             )
-            .child(div().flex_1().text_sm().child(text))
-            .child(
-                Button::new(key)
-                    .small()
-                    .label(button)
-                    .on_click(move |_, _, cx| match id {
-                        "conflicts" => crate::issues::open_conflicts(cx),
-                        "errors" | "not-synced" | "server-full" | "disk-full" => {
-                            crate::issues::open_errors(cx);
-                        }
-                        "login" => crate::setup::open_login_again(None, cx),
-                        _ => crate::settings::open(cx),
-                    }),
-            )
+            .child(div().flex_1().min_w_0().text_sm().child(text))
+    };
+    let buttons = || div().flex().flex_shrink_0().gap_1();
+    let banner_for = |id: &'static str, key: SharedString, text: String, button: &'static str| {
+        shell(text).child(
+            buttons().child(Button::new(key).small().label(button).on_click(
+                move |_, _, cx| match id {
+                    "conflicts" => crate::issues::open_conflicts(cx),
+                    "errors" | "not-synced" | "server-full" | "disk-full" => {
+                        crate::issues::open_errors(cx);
+                    }
+                    "login" => crate::setup::open_login_again(None, cx),
+                    _ => crate::settings::open(cx),
+                },
+            )),
+        )
     };
     let banner = |id: &'static str, text: String, button: &'static str| {
         banner_for(id, id.into(), text, button)
@@ -269,10 +293,19 @@ fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
             format!("{not_synced} item(s) can't be synced")
         };
         out.push(
-            banner("not-synced", text, "Details…")
-                .when(symlinks > 0, |el| {
-                    el.child(ignore_symlinks_button("ignore-symlinks"))
-                })
+            shell(text)
+                .child(
+                    buttons()
+                        .when(symlinks > 0, |el| {
+                            el.child(ignore_symlinks_button("ignore-symlinks"))
+                        })
+                        .child(
+                            Button::new("not-synced")
+                                .small()
+                                .label("Details…")
+                                .on_click(|_, _, cx| crate::issues::open_errors(cx)),
+                        ),
+                )
                 .into_any_element(),
         );
     }
@@ -285,13 +318,40 @@ fn banners(s: &EngineStatus, cx: &App) -> Vec<gpui::AnyElement> {
     }
     let waiting: usize = s.folders.iter().map(|f| f.waiting).sum();
     if waiting > 0 {
-        out.push(
-            banner(
-                "waiting",
-                format!("{waiting} new large folder(s) wait for you"),
-                "Choose…",
+        let size: u64 = s
+            .folders
+            .iter()
+            .flat_map(|f| f.waiting_folders.iter())
+            .filter_map(|w| w.size)
+            .sum();
+        let text = if size > 0 {
+            format!(
+                "{waiting} new large folder(s) wait for you ({})",
+                format::size(size)
             )
-            .into_any_element(),
+        } else {
+            format!("{waiting} new large folder(s) wait for you")
+        };
+        out.push(
+            shell(text)
+                .child(
+                    buttons()
+                        .child(
+                            Button::new("waiting")
+                                .small()
+                                .label("Choose…")
+                                .on_click(|_, _, cx| crate::settings::open(cx)),
+                        )
+                        .child(
+                            Button::new("download-waiting")
+                                .small()
+                                .primary()
+                                .label("Download")
+                                .tooltip("Download all of them")
+                                .on_click(|_, _, cx| app::download_waiting(None, cx)),
+                        ),
+                )
+                .into_any_element(),
         );
     }
     out
@@ -359,7 +419,13 @@ fn transfers(s: &EngineStatus, cx: &App) -> Option<impl IntoElement> {
                                 })
                                 .size_3(),
                             )
-                            .child(div().flex_1().truncate().child(t.path.name().to_owned()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(t.path.name().to_owned()),
+                            )
                             .child(div().text_color(cx.theme().muted_foreground).child(
                                 if t.batched {
                                     // Sent with other small files: no
@@ -426,7 +492,13 @@ fn activity(s: &EngineStatus, cx: &App) -> impl IntoElement {
                     } else {
                         cx.theme().muted_foreground
                     })
-                    .child(div().flex_1().truncate().child(format::activity(&a.what)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format::activity(&a.what)),
+                    )
                     .child(format::ago(a.at)),
             )
     }))
@@ -519,7 +591,18 @@ impl Render for Popover {
             .rounded_lg()
             .overflow_hidden()
             .child(header(&s, cx))
-            .children(banners(&s, cx))
+            .child(
+                // However many there are, they leave room for the rest: past
+                // this height they scroll.
+                div()
+                    .id("banners")
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .max_h(px(BANNERS_MAX))
+                    .overflow_y_scroll()
+                    .children(banners(&s, cx)),
+            )
             .children(transfers(&s, cx))
             .child(activity(&s, cx))
             .child(footer)

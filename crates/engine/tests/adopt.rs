@@ -110,8 +110,12 @@ impl Site {
     /// The official client's journal for what is on the server now, as if
     /// it had just synced it (checksums for every file).
     fn official_journal(&self, selective: &[(String, i64)]) -> PathBuf {
-        let items: Vec<OfficialItem> = self
-            .remote
+        self.write_official(&self.official_items(), selective)
+    }
+
+    /// The official client's rows for what is on the server now.
+    fn official_items(&self) -> Vec<OfficialItem> {
+        self.remote
             .server()
             .nodes()
             .map(|n| {
@@ -132,9 +136,12 @@ impl Site {
                     checksum: (n.kind == Kind::File).then(|| checksum(&n.content)),
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    fn write_official(&self, items: &[OfficialItem], selective: &[(String, i64)]) -> PathBuf {
         let db = self.root.join(".sync_0123456789ab.db");
-        write_for_tests(&db, &items, selective).unwrap();
+        write_for_tests(&db, items, selective).unwrap();
         db
     }
 
@@ -207,7 +214,11 @@ async fn the_official_journal_is_taken_over_without_transfers_or_hashing() {
     assert!(only_records(&r), "{:#?}", r.plan.ops);
     assert!(r.plan.conflicts.is_empty());
     assert!(!s.root.join("archive").exists());
+    // Listed once, since the official client's ignore rules aren't taken
+    // over (archive is excluded); nothing transferred.
+    assert_eq!(r.listed, 4, "{:?}", s.remote.log());
     // Folders the journal knows aren't listed again.
+    let r = s.sync().await;
     assert_eq!(r.listed, 1, "{:?}", s.remote.log());
 
     // From here on it syncs like any folder.
@@ -222,6 +233,132 @@ async fn the_official_journal_is_taken_over_without_transfers_or_hashing() {
         "edited"
     );
     assert_eq!(s.read("docs/deep/c.txt").as_deref(), Some("server edit"));
+}
+
+/// The official client's virtual files aren't here: not imported, and
+/// their folders (and those above them) lose the official ETag, so the
+/// first sync lists them and downloads the files. Suffix placeholders are
+/// never uploaded, and are deleted once their files are here. A file marked
+/// to be made virtual again, still here, is taken over like any other, not
+/// uploaded over the server's copy.
+#[tokio::test]
+async fn virtual_files_are_downloaded_and_their_placeholders_never_uploaded() {
+    let s = Site::new();
+    s.both("Docs/b.txt", "b", true);
+    s.both("Docs/hydrated.txt", "hydrated", true);
+    s.both("Deep/Sub/real.txt", "real", true);
+    s.both("Plain/x.txt", "x", true);
+    s.remote.with(|srv| {
+        srv.mkdir(&p("Other")).unwrap();
+        for (path, content) in [
+            ("Docs/a.pdf", "pdf"),
+            ("Docs/dehydrated.txt", "dehydrated"),
+            ("Deep/Sub/v.pdf", "v"),
+            ("Other/o.pdf", "o"),
+            ("top.pdf", "top"),
+        ] {
+            srv.write(&p(path), content).unwrap();
+        }
+    });
+    std::fs::create_dir(s.root.join("Other")).unwrap();
+    let placeholders = [
+        "Deep/Sub/v.pdf.nextcloud",
+        "Docs/a.pdf.nextcloud",
+        "Docs/dehydrated.txt.nextcloud",
+        "Other/o.pdf.nextcloud",
+    ];
+    for ph in placeholders {
+        std::fs::write(s.root.join(ph), " ").unwrap();
+    }
+    let mut items = s.official_items();
+    for item in &mut items {
+        match item.path.as_str() {
+            // Types 4 and 5: dehydrated (one named with its suffix), and to
+            // be downloaded; top.pdf has no placeholder here.
+            "Docs/a.pdf" | "top.pdf" => item.kind = OfficialType::VirtualFile,
+            "Deep/Sub/v.pdf" => {
+                item.kind = OfficialType::VirtualFile;
+                item.path.push_str(".nextcloud");
+            }
+            "Other/o.pdf" => item.kind = OfficialType::Other(5),
+            // Type 6: one still here, one already a placeholder again.
+            "Docs/hydrated.txt" | "Docs/dehydrated.txt" => item.kind = OfficialType::Dehydrating,
+            _ => {}
+        }
+    }
+    let db = s.write_official(&items, &[]);
+
+    let imported = s.import(&db).unwrap();
+    assert_eq!(
+        (
+            imported.files,
+            imported.unchanged,
+            imported.virtual_files,
+            imported.skipped
+        ),
+        (4, 4, 5, 0),
+        "{imported:?}"
+    );
+    assert_eq!(
+        imported
+            .placeholders
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
+        placeholders
+    );
+    let etag = |d: &str| s.journal.get(&p(d)).unwrap().unwrap().remote.unwrap().etag;
+    for d in ["Docs", "Deep", "Deep/Sub", "Other"] {
+        assert_eq!(etag(d), "", "{d} must be listed");
+    }
+    assert_ne!(etag("Plain"), "");
+    // Nothing is downloaded yet: the placeholders stay.
+    assert_eq!(
+        adopt::remove_placeholders(&s.root, &s.journal, &imported.placeholders).unwrap(),
+        0
+    );
+
+    let r = s.sync().await;
+    assert!(r.plan.conflicts.is_empty(), "{r:#?}");
+    // Every folder once, Plain included: the official client's ignore
+    // rules aren't taken over.
+    assert_eq!(r.listed, 6, "{:?}", s.remote.log());
+    assert_eq!(s.calls("get"), 5, "{:?}", s.remote.log());
+    assert_eq!(
+        s.calls("put") + s.calls("bulk") + s.calls("chunk_start"),
+        0,
+        "{:?}",
+        s.remote.log()
+    );
+    for (path, content) in [
+        ("Docs/a.pdf", "pdf"),
+        ("Docs/dehydrated.txt", "dehydrated"),
+        ("Docs/hydrated.txt", "hydrated"),
+        ("Deep/Sub/v.pdf", "v"),
+        ("Other/o.pdf", "o"),
+        ("top.pdf", "top"),
+    ] {
+        assert_eq!(s.read(path).as_deref(), Some(content), "{path}");
+    }
+    assert!(
+        !s.remote
+            .server()
+            .nodes()
+            .any(|n| n.path.as_str().ends_with(".nextcloud")),
+        "a placeholder was uploaded"
+    );
+
+    assert_eq!(
+        adopt::remove_placeholders(&s.root, &s.journal, &imported.placeholders).unwrap(),
+        4
+    );
+    for ph in placeholders {
+        assert!(!s.root.join(ph).exists(), "{ph}");
+    }
+    let r = s.sync().await;
+    assert!(only_records(&r), "{:#?}", r.plan.ops);
+    let r = s.sync().await;
+    assert!(r.plan.ops.is_empty(), "{:#?}", r.plan.ops);
 }
 
 #[tokio::test]
@@ -402,4 +539,73 @@ fn import_a_real_official_journal() {
         journal.count().unwrap(),
         (imported.files + imported.dirs) as u64
     );
+}
+
+#[tokio::test]
+async fn files_the_official_client_ignored_arrive_on_the_first_sync() {
+    let s = Site::new();
+    s.both("Trip/notes.txt", "notes", true);
+    // On the server, but never in the official client's journal: its
+    // ignore list (say `*.mov`) hid it, and BetterSync doesn't take that
+    // list over.
+    s.remote
+        .with(|srv| srv.put(&p("Trip/clip.mov"), "video", None, None))
+        .unwrap();
+    let items: Vec<OfficialItem> = s
+        .official_items()
+        .into_iter()
+        .filter(|i| i.path != "Trip/clip.mov")
+        .collect();
+    let db = s.write_official(&items, &[]);
+    s.import(&db).unwrap();
+
+    let r = s.sync().await;
+    assert!(r.plan.conflicts.is_empty(), "{r:#?}");
+    assert_eq!(s.read("Trip/clip.mov").as_deref(), Some("video"));
+    assert_eq!(s.calls("put") + s.calls("bulk"), 0, "{:?}", s.remote.log());
+    // Then unchanged folders are skipped again.
+    let r = s.sync().await;
+    assert_eq!(r.listed, 1, "{:?}", s.remote.log());
+}
+
+#[tokio::test]
+async fn placeholders_whose_files_have_not_arrived_stay_recorded() {
+    let s = Site::new();
+    s.both("a.pdf", "a", true);
+    let db = s.official_journal(&[]);
+    s.import(&db).unwrap();
+    s.sync().await;
+    for name in ["a.pdf.nextcloud", "b.pdf.nextcloud"] {
+        std::fs::write(s.root.join(name), "").unwrap();
+    }
+    s.journal
+        .write(vec![journal::Op::SetMeta {
+            key: adopt::PLACEHOLDERS_META.into(),
+            value: Some("a.pdf.nextcloud\nb.pdf.nextcloud".into()),
+        }])
+        .await
+        .unwrap();
+
+    // a.pdf is synced: its placeholder goes. b.pdf isn't here yet.
+    assert_eq!(
+        adopt::finish_placeholders(&s.root, &s.journal)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!s.root.join("a.pdf.nextcloud").exists());
+    assert!(s.root.join("b.pdf.nextcloud").exists());
+    assert_eq!(
+        s.journal.meta(adopt::PLACEHOLDERS_META).unwrap().as_deref(),
+        Some("b.pdf.nextcloud")
+    );
+    // Once none is left, the record goes too.
+    std::fs::remove_file(s.root.join("b.pdf.nextcloud")).unwrap();
+    assert_eq!(
+        adopt::finish_placeholders(&s.root, &s.journal)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(s.journal.meta(adopt::PLACEHOLDERS_META).unwrap(), None);
 }

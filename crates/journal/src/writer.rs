@@ -260,6 +260,20 @@ fn apply(tx: &Transaction<'_>, ops: &[Op]) -> Result<()> {
                      WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
                 )?
                 .execute([from.as_str(), to.as_str()])?;
+                // With no item at the destination, rows of `uploads` and
+                // `selective` there are stale: an excluded folder or an
+                // interrupted upload in a folder deleted since (`RemoveTree`
+                // removes only items). They'd make the moves below fail
+                // the whole write on their primary key, again every run;
+                // the moved folder's own rows replace them.
+                for table in ["uploads", "selective"] {
+                    tx.prepare_cached(&format!(
+                        "DELETE FROM {table}
+                         WHERE (path = ?2 OR (path >= ?2 || '/' AND path < ?2 || '0'))
+                           AND NOT (path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0'))"
+                    ))?
+                    .execute([from.as_str(), to.as_str()])?;
+                }
                 tx.prepare_cached(
                     "UPDATE uploads SET path = ?2 || substr(path, length(?1) + 1)
                      WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
