@@ -271,3 +271,134 @@ async fn a_folder_recreated_on_the_server_keeps_the_ignored_local_files() {
     assert_eq!(s.read("proj/old.rs"), None);
     assert_eq!(s.server_read("proj/old.rs"), None);
 }
+
+/// Build output (`engine::build_output`): a Rust project's `target` and a
+/// Gradle `build` folder are told by the file next to them. They are
+/// neither uploaded nor downloaded; folders of those names without the
+/// marker sync as usual.
+#[tokio::test]
+async fn build_output_is_neither_uploaded_nor_downloaded() {
+    let s = Site::new("");
+    s.write("proj/Cargo.toml", "[package]");
+    s.write("proj/src/main.rs", "fn main() {}");
+    s.write("proj/target/debug/app", "built here");
+    s.write("app/build.gradle.kts", "plugins {}");
+    s.write("app/build/outputs/app.apk", "apk");
+    s.write("app/.gradle/cache.bin", "cache");
+    s.write("photos/target/goal.jpg", "a photo");
+    s.write("docs/build/report.txt", "a report");
+    s.server_write("srv/Cargo.toml", "[package]");
+    s.server_write("srv/src/lib.rs", "pub fn f() {}");
+    s.server_write("srv/target/release/lib", "built there");
+    s.settle().await;
+
+    assert_eq!(
+        s.server_read("proj/Cargo.toml").as_deref(),
+        Some("[package]")
+    );
+    assert!(s.server_read("proj/src/main.rs").is_some());
+    assert!(s.server_read("proj/target").is_none());
+    assert!(s.server_read("app/build.gradle.kts").is_some());
+    assert!(s.server_read("app/build").is_none());
+    assert!(s.server_read("app/.gradle").is_none());
+    // No marker next to these: ordinary folders.
+    assert_eq!(
+        s.server_read("photos/target/goal.jpg").as_deref(),
+        Some("a photo")
+    );
+    assert_eq!(
+        s.server_read("docs/build/report.txt").as_deref(),
+        Some("a report")
+    );
+    // The server's project comes down without its build output.
+    assert_eq!(s.read("srv/src/lib.rs").as_deref(), Some("pub fn f() {}"));
+    assert!(!s.root.join("srv/target").exists());
+    // And the local build output is still there.
+    assert_eq!(
+        s.read("proj/target/debug/app").as_deref(),
+        Some("built here")
+    );
+
+    // A build changes it: nothing to do.
+    s.write("proj/target/debug/app", "built again");
+    s.write("proj/target/debug/new", "new");
+    assert!(s.sync().await.plan.ops.is_empty());
+}
+
+/// A folder that was synced becomes build output (a Cargo.toml appears
+/// next to it). It is left as it is on both sides, never deleted.
+#[tokio::test]
+async fn a_synced_folder_that_becomes_build_output_is_left_alone() {
+    let s = Site::new("");
+    s.write("proj/target/debug/app", "v1");
+    s.settle().await;
+    assert_eq!(
+        s.server_read("proj/target/debug/app").as_deref(),
+        Some("v1")
+    );
+
+    s.write("proj/Cargo.toml", "[package]");
+    let r = s.settle().await;
+    assert!(r.plan.ops.is_empty());
+    assert_eq!(
+        s.server_read("proj/Cargo.toml").as_deref(),
+        Some("[package]")
+    );
+    assert_eq!(
+        s.server_read("proj/target/debug/app").as_deref(),
+        Some("v1")
+    );
+    assert_eq!(s.read("proj/target/debug/app").as_deref(), Some("v1"));
+
+    // From now on, changes in it aren't synced.
+    s.write("proj/target/debug/app", "v2");
+    s.settle().await;
+    assert_eq!(
+        s.server_read("proj/target/debug/app").as_deref(),
+        Some("v1")
+    );
+}
+
+/// A project is deleted here. Its build output on the server (uploaded
+/// before it was told apart) doesn't keep the project folder there.
+#[tokio::test]
+async fn deleting_a_project_takes_its_build_output_along() {
+    let s = Site::new("");
+    s.write("keep.txt", "k");
+    s.write("proj/Cargo.toml", "[package]");
+    s.write("proj/src/main.rs", "fn main() {}");
+    s.settle().await;
+    s.server_write("proj/target/debug/app", "old build");
+    s.settle().await;
+    std::fs::remove_dir_all(s.root.join("proj")).unwrap();
+    s.settle().await;
+    assert!(s.server_read("proj").is_none());
+    assert_eq!(s.server_read("keep.txt").as_deref(), Some("k"));
+}
+
+/// Cargo marks its target folder with a CACHEDIR.TAG: one moved away from
+/// its Cargo.toml is still build output. A scan that starts inside build
+/// output (a watcher event there) finds nothing, and names the folder.
+#[tokio::test]
+async fn a_tagged_target_folder_is_build_output_anywhere() {
+    let s = Site::new("");
+    s.write("out/target/debug/app", "built");
+    s.write(
+        "out/target/CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    s.write("out/notes.txt", "n");
+    s.settle().await;
+    assert_eq!(s.server_read("out/notes.txt").as_deref(), Some("n"));
+    assert!(s.server_read("out/target").is_none());
+
+    let snap = engine::local::scan(
+        &s.root,
+        &p("out/target/debug"),
+        &s.rules,
+        &engine::local::ScanOptions::default(),
+    )
+    .unwrap();
+    assert!(snap.entries.is_empty());
+    assert_eq!(snap.build_output, vec![p("out/target")]);
+}

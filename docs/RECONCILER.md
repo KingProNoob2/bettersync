@@ -17,7 +17,7 @@ let plan = reconcile(&Input { scope, base, local, local_unknown, local_kept, loc
 - **`scope`**: the directory being reconciled (the root for a full run). All three sides cover it completely, so an item missing from `remote` really is gone from the server. One exception: the contents of a folder that is *settled* all the way down may be left out of all three sides together (see Trimming).
 - **`local_unknown` / `remote_unknown`**: subtrees that couldn't be read (unreadable folders, failed listings, symlinks and other scanner problems). Nothing at or below them changes on either side, and the plan is not `complete`.
 - **`local_kept`**: local folders holding names the scanner can't use. **`local_ignored`**: local folders directly holding items the ignore rules skip and that aren't marked deletable (`]`); the scanner doesn't return those as entries. Both keep a folder from being deleted here with them (see Fates).
-- **`Options`**: ignore rules, selective-sync exclusions, whether the local disk is case-insensitive, whether to refuse names Windows can't store, `trust_size_and_mtime` (for adopting folders in Phase 6), and the mass-delete thresholds.
+- **`Options`**: ignore rules, selective-sync exclusions, build output folders (hidden on every side, deletable), whether the local disk is case-insensitive, whether to refuse names Windows can't store, `trust_size_and_mtime` (for adopting folders in Phase 6), and the mass-delete thresholds.
 
 The plan:
 
@@ -232,6 +232,7 @@ Every cell has a named test in `crates/engine/tests/decision_table.rs`. "Here" i
 | item that can't be synced (no node) | its folders' ETags not recorded, plan not complete | `a_server_item_that_cant_be_synced_keeps_its_folder_unrecorded`, `a_local_item_that_cant_be_synced_keeps_its_folder_unrecorded` |
 | ignored files, and files ignored after syncing | never synced or deleted | `ignored_files_are_never_synced_or_deleted` |
 | selective-sync excluded folder | invisible | `excluded_folders_are_invisible` |
+| build output (`target` next to `Cargo.toml`, `build` next to `build.gradle`, a tagged `target`) | invisible on every side, never uploaded or downloaded; a synced folder that becomes build output is left alone; it doesn't keep a deleted project | `tests/ignored.rs`: `build_output_is_neither_uploaded_nor_downloaded`, `a_synced_folder_that_becomes_build_output_is_left_alone`, `deleting_a_project_takes_its_build_output_along`, `a_tagged_target_folder_is_build_output_anywhere` |
 | folder deleted on the server, ignored files in it here | the rest deleted; the folder stays with them, `HoldsIgnored` | `a_folder_deleted_on_the_server_keeps_ignored_local_files` |
 | the same, only deletable (`]`) ignored files | folder deleted with them | `a_folder_deleted_on_the_server_takes_deletable_ignored_files_along` |
 | folder deleted on the server, kept local copy of an excluded folder in it | the rest deleted; the folder stays with it, `HoldsIgnored` | `a_folder_deleted_on_the_server_keeps_the_local_copy_of_an_excluded_folder` |

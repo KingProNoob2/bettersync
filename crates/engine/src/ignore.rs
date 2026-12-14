@@ -110,6 +110,18 @@ System Volume Information
 .symform
 .symform-store
 *.unison
+
+# Build output and tool caches, written and rewritten by the thousand:
+# Swift Package Manager's .build (with Xcode's index store), Gradle's and
+# Kotlin's caches, the Android NDK's native builds. Deletable: they can be
+# built again, so they never keep a deleted folder alive. (A Rust project's
+# `target` and a Gradle `build` folder are told by what's next to them:
+# see `build_output`.)
+].build/
+].gradle/
+].kotlin/
+].cxx/
+].externalNativeBuild/
 ";
 
 #[derive(Debug, Clone, Copy)]
@@ -146,6 +158,9 @@ impl IgnoreRules {
         let mut path_meta = Vec::new();
         let mut print = Sha1::new();
         print.update(if case_insensitive { b"i\n" } else { b"s\n" });
+        // How build output is recognised (`build_output`): a change there
+        // changes what is hidden too.
+        print.update(b"build-output 1\n");
         for (text, is_builtin) in [(BUILTIN, true), (user, false)] {
             for (i, raw) in text.lines().enumerate() {
                 let Some(p) = parse_line(raw) else { continue };
@@ -339,6 +354,17 @@ mod tests {
         ] {
             assert!(ignored(&r, path, false), "{path} should be ignored");
         }
+        // SwiftPM's build folder, Gradle's and Kotlin's caches, the NDK's
+        // builds, and everything in them.
+        for dir in [".gradle", "app/.cxx", "app/.externalNativeBuild", ".kotlin"] {
+            assert!(ignored(&r, dir, true), "{dir} should be ignored");
+        }
+        assert!(ignored(&r, "Packages/Kit/.build", true));
+        assert!(ignored(&r, ".build", true));
+        // A file of that name, and folders merely like it, are synced.
+        assert!(!ignored(&r, "notes/.build", false));
+        assert!(!ignored(&r, "src/build", true));
+        assert!(!ignored(&r, "src/.builds", true));
         for path in [
             "readme.md",
             "partial.txt",

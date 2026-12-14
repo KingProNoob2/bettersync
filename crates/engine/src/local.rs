@@ -189,6 +189,9 @@ pub struct Snapshot {
     pub problems: Vec<Problem>,
     /// What the ignore rules skipped.
     pub ignored: Vec<Ignored>,
+    /// Build output folders skipped ([`crate::build_output`]), also listed
+    /// in `ignored` (deletable). Unsorted.
+    pub build_output: Vec<SyncPath>,
     /// How long the scan took.
     pub elapsed: Duration,
 }
@@ -286,6 +289,15 @@ pub fn scan(
             ..Snapshot::default()
         });
     }
+    // Inside build output: nothing in it is synced. Report the folder, so
+    // it is hidden on every side.
+    if let Some(dir) = crate::build_output::containing_on_disk(root, start, true) {
+        return Ok(Snapshot {
+            build_output: vec![dir],
+            elapsed: began.elapsed(),
+            ..Snapshot::default()
+        });
+    }
     let start_local = start.to_local(root);
     let meta = std::fs::metadata(&start_local).map_err(|source| ScanError::Root {
         path: start_local.clone(),
@@ -330,6 +342,7 @@ pub fn scan(
         entries,
         problems,
         ignored,
+        build_output,
     } = out;
     let mut entries = entries
         .into_inner()
@@ -338,6 +351,9 @@ pub fn scan(
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ignored = ignored
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let build_output = build_output
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     pool.install(|| {
@@ -349,6 +365,7 @@ pub fn scan(
         entries,
         problems,
         ignored,
+        build_output,
         elapsed: began.elapsed(),
     })
 }
@@ -386,6 +403,7 @@ struct Collector {
     entries: Mutex<Vec<LocalEntry>>,
     problems: Mutex<Vec<Problem>>,
     ignored: Mutex<Vec<Ignored>>,
+    build_output: Mutex<Vec<SyncPath>>,
 }
 
 fn push_all<T>(target: &Mutex<Vec<T>>, items: Vec<T>) {
@@ -426,7 +444,11 @@ impl<'a> Walker<'a> {
         let mut entries = Vec::new();
         let mut problems = Vec::new();
         let mut ignored = Vec::new();
+        let mut build_output = Vec::new();
         let mut subdirs = Vec::new();
+        // Every name here, ignored or not: build output is told by what's
+        // next to it.
+        let mut listed: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         let local = self.root.join(&dir.rel);
         let unreadable = |e: io::Error| Problem::Unreadable {
@@ -454,6 +476,7 @@ impl<'a> Walker<'a> {
             };
             let os_name = item.file_name();
             let lossy = os_name.to_string_lossy();
+            listed.insert(lossy.clone().into_owned());
             // The file type comes from the directory listing on most
             // systems; fall back to lstat when it doesn't.
             let is_dir = item.file_type().is_ok_and(|t| t.is_dir());
@@ -519,6 +542,20 @@ impl<'a> Walker<'a> {
                 });
                 continue;
             } else if ft.is_dir() {
+                let name = c.path.name();
+                if crate::build_output::candidate(name)
+                    && (crate::build_output::by_siblings(name, |m| listed.contains(m))
+                        || (name == "target" && crate::build_output::has_cache_tag(&child_local)))
+                {
+                    ignored.push(Ignored {
+                        parent: dir.path.clone(),
+                        name: name.to_owned(),
+                        is_dir: true,
+                        deletable: true,
+                    });
+                    build_output.push(c.path.clone());
+                    continue;
+                }
                 Kind::Dir
             } else if ft.is_file() {
                 Kind::File
@@ -561,6 +598,7 @@ impl<'a> Walker<'a> {
         push_all(&self.out.entries, entries);
         push_all(&self.out.problems, problems);
         push_all(&self.out.ignored, ignored);
+        push_all(&self.out.build_output, build_output);
         for sub in subdirs {
             scope.spawn(move |s| self.visit(s, sub));
         }

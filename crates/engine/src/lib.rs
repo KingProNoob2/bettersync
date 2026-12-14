@@ -20,6 +20,7 @@
 
 pub mod adopt;
 pub mod backend;
+pub mod build_output;
 pub mod config;
 pub mod conflicts;
 pub mod discovery;

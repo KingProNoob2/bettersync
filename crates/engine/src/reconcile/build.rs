@@ -202,6 +202,8 @@ fn visible<'a, T>(
         }
         let keeps_parent = if opts.excluded.iter().any(|e| e == p || e.is_ancestor_of(p)) {
             Some(true)
+        } else if kind(i) == Kind::Dir && opts.build_output.binary_search(p).is_ok() {
+            Some(false)
         } else {
             match opts.ignore.check(&parent, p.name(), kind(i) == Kind::Dir) {
                 Verdict::Keep => None,

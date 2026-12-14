@@ -194,6 +194,9 @@ pub struct Options<'a> {
     /// Selective sync: remote paths that aren't synced (and everything in
     /// them). Invisible on every side.
     pub excluded: &'a [SyncPath],
+    /// Build output folders ([`crate::build_output`]), sorted: invisible on
+    /// every side, and deletable like ignored items marked `]`.
+    pub build_output: &'a [SyncPath],
     /// The local file system ignores case (APFS and NTFS by default).
     pub case_insensitive: bool,
     /// Refuse remote names Windows can't store.
@@ -214,6 +217,7 @@ impl<'a> Options<'a> {
         Self {
             ignore,
             excluded: &[],
+            build_output: &[],
             case_insensitive: cfg!(any(target_os = "macos", target_os = "windows")),
             windows_names: cfg!(windows),
             server_names: None,

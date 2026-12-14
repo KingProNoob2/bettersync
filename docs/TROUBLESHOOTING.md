@@ -178,6 +178,16 @@ The limit is under **Large new folders** in the settings.
 This only applies to folders that appear later. When you add a folder, its
 first sync downloads everything you chose in the setup, however large.
 
+### A project's build folder isn't synced
+
+Build output is left out, so a build doesn't upload thousands of files:
+Swift's `.build`, Gradle's `.gradle`, `.kotlin`, `.cxx` and
+`.externalNativeBuild`, a Rust project's `target` (next to its
+`Cargo.toml`), and a Gradle or Android `build` folder (next to its
+`build.gradle` or `build.gradle.kts`). A folder named `target` or `build`
+anywhere else syncs as usual. Build output already on the server stays
+there; delete it in the browser if you don't need it.
+
 ### Conflicts
 
 When a file changed both here and on the server, BetterSync doesn't pick

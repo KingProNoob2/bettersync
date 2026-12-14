@@ -355,6 +355,26 @@ pub async fn sync_once<R: Remote>(
     let local_unknown: Vec<SyncPath> = unknown.iter().map(|p| p.path().clone()).collect();
     let local_kept: Vec<SyncPath> = kept.iter().map(|p| p.path().clone()).collect();
 
+    // Build output (a Rust project's target, a Gradle build folder),
+    // recognised on any side, is hidden on all of them.
+    let build_output: Vec<SyncPath> = {
+        let mut found = crate::build_output::find(
+            base.iter()
+                .map(|i| (&i.path, i.kind == Kind::Dir))
+                .chain(local_items.iter().map(|i| (&i.path, i.kind == Kind::Dir)))
+                .chain(
+                    remote_snap
+                        .items
+                        .iter()
+                        .map(|i| (&i.path, i.kind == Kind::Dir)),
+                ),
+        );
+        found.extend(scan.build_output.iter().cloned());
+        let mut v: Vec<SyncPath> = found.into_iter().collect();
+        v.sort();
+        v
+    };
+
     // New large server folders wait for the user, except in the folder's
     // first sync: the user just chose what to sync.
     let first_sync =
@@ -370,6 +390,15 @@ pub async fn sync_once<R: Remote>(
         ),
         _ => Vec::new(),
     };
+    // Build output isn't synced, so it doesn't wait either.
+    let new_large_folders: Vec<_> = new_large_folders
+        .into_iter()
+        .filter(|(path, _)| {
+            !build_output
+                .iter()
+                .any(|b| b == path || b.is_ancestor_of(path))
+        })
+        .collect();
     if !new_large_folders.is_empty() {
         for (path, size) in &new_large_folders {
             tracing::info!(folder = %path, size, "new large server folder: waiting for the user");
@@ -392,6 +421,7 @@ pub async fn sync_once<R: Remote>(
 
     let mut ropts = Options::new(folder.ignore);
     ropts.excluded = &excluded;
+    ropts.build_output = &build_output;
     ropts.case_insensitive = case_insensitive;
     ropts.trust_size_and_mtime = opts.adopt;
     ropts.mass_delete = opts.mass_delete;
@@ -627,6 +657,8 @@ struct LocalScan {
     /// Folders directly holding ignored items not marked deletable (`]`),
     /// sorted, without duplicates.
     ignored_in: Vec<SyncPath>,
+    /// Build output folders the scanner skipped.
+    build_output: Vec<SyncPath>,
 }
 
 /// A temporary download file this old is left over from a run that
@@ -711,6 +743,7 @@ async fn scan_local(
             case_sensitive: false,
             temps: Vec::new(),
             ignored_in: Vec::new(),
+            build_output: Vec::new(),
         };
         for (dir, expected) in dirs.iter().zip(expected) {
             // A few more than last time, so some new files fit too.
@@ -727,6 +760,7 @@ async fn scan_local(
                     scan.problems.extend(snap.problems);
                     scan.temps.extend(temps_in(&snap.ignored));
                     scan.ignored_in.extend(ignored_in(&snap.ignored));
+                    scan.build_output.extend(snap.build_output);
                 }
                 Err(e) if dir.is_root() => return Err(e.into()),
                 Err(e) => {
@@ -737,6 +771,7 @@ async fn scan_local(
                     scan.problems = snap.problems;
                     scan.temps = temps_in(&snap.ignored).collect();
                     scan.ignored_in = ignored_in(&snap.ignored).collect();
+                    scan.build_output = snap.build_output;
                     scan.dirs = vec![SyncPath::root()];
                     break;
                 }

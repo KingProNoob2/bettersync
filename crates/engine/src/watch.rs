@@ -87,7 +87,9 @@ impl LocalWatcher {
                 return;
             }
             for path in &event.paths {
-                if let Some(dir) = dirty_dir(&roots, path, &rules) {
+                if let Some(dir) = dirty_dir(&roots, path, &rules)
+                    && !in_build_output(&roots, &dir)
+                {
                     let _ = tx.send(Trigger::Local(dir));
                 }
             }
@@ -104,6 +106,15 @@ fn matters(kind: &EventKind) -> bool {
         EventKind::Access(_) => false,
         _ => true,
     }
+}
+
+/// Whether `dir` is inside build output ([`crate::build_output`]), or is
+/// build output: a build writes thousands of files there, none of them
+/// synced.
+fn in_build_output(roots: &[PathBuf], dir: &SyncPath) -> bool {
+    roots
+        .first()
+        .is_some_and(|root| crate::build_output::containing_on_disk(root, dir, true).is_some())
 }
 
 /// The folder to rescan for a change at `path`: its parent, unless the

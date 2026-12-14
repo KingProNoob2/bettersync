@@ -50,8 +50,10 @@ From the command line, `bsync adopt LOCAL REMOTE` does the same, and
 - The `.sync_*.db` file can stay. BetterSync doesn't use it after the
   takeover. Delete it once you're sure you won't go back.
 - **Ignored files:** BetterSync doesn't import the official client's ignore
-  list. It ignores the usual temporary files by itself; add your own patterns
-  in **Settings → Ignored files → Edit the patterns…**.
+  list. It ignores the usual temporary files and build output (a Rust
+  project's `target`, Gradle and Android `build` folders, Swift's `.build`)
+  by itself; add your own patterns in **Settings → Ignored files → Edit the
+  patterns…**.
 
 ## What's different
 
